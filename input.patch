@@ -444,6 +444,36 @@ diff --git a/devices/xhci.h b/devices/xhci.h
  void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
  /* The same, by Linux input key code (what the host UI produces). */
  void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
+diff --git a/host/share.c b/host/share.c
+--- a/host/share.c
++++ b/host/share.c
+@@ -791,8 +791,26 @@
+     return respond(c, r, 204, "No Content", headers, NULL, 0);
+ }
+ 
++// Touch Link sends no coordinates, identifiers, filenames or other payload.
++// A later ready retry cannot replace an unprocessed mapping acknowledgement.
++static int touch_link_event;
++int henge_touch_link_take(void) {
++    return __atomic_exchange_n(&touch_link_event, 0, __ATOMIC_ACQ_REL);
++}
++
+ static int serve_henge(Conn *c, Request *r, size_t prefix_len) {
+     const char *what = r->path + prefix_len;
++    if (prefix_len == 9 && !strcmp(r->method, "PUT") &&
++        (!strcmp(what, "touch/ready") || !strcmp(what, "touch/mapped"))) {
++        if (body_discard(c, r) != 0) return -1;
++        if (!strcmp(what, "touch/mapped")) {
++            __atomic_store_n(&touch_link_event, 2, __ATOMIC_RELEASE);
++        } else {
++            int idle = 0;
++            __atomic_compare_exchange_n(&touch_link_event, &idle, 1, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++        }
++        return respond_empty(c, r, 204, "No Content");
++    }
+     if (!strcmp(what, "install") && !strcmp(r->method, "GET")) {
+         if (body_discard(c, r) != 0) return -1;
+         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", install_script, sizeof install_script - 1);
 diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
 --- a/ios/Henge/BootDisplay.swift
 +++ b/ios/Henge/BootDisplay.swift
@@ -964,10 +994,11 @@ diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
 diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
 --- a/ios/Henge/Native/henge-vm.h
 +++ b/ios/Henge/Native/henge-vm.h
-@@ -119,6 +119,12 @@
+@@ -119,6 +119,13 @@
  void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
  void henge_vm_touch_button(int down); /* the pad's full press (a click) */
  void henge_vm_absolute_pointer(int px, int py, int buttons); /* 0..32767 absolute touch pointer */
++int henge_touch_link_take(void);
 +void henge_vm_touch_panel(int enabled, const uint8_t *frame);
 +void henge_vm_display_tick(void);
 +uint64_t henge_vm_guest_swaps(void);
@@ -1079,11 +1110,38 @@ new file mode 100644
 diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 --- a/ios/Henge/SessionView.swift
 +++ b/ios/Henge/SessionView.swift
-@@ -47,7 +47,20 @@
+@@ -1,5 +1,24 @@
+ import SwiftUI
+ import GameController
++
++enum TouchStartup: Equatable {
++    case waiting, attaching, native, manual
++    enum Step: Equatable { case none, attach, activate }
++    mutating func receive(_ message: Int32, enabled: Bool) -> Step {
++        guard enabled else { return .none }
++        switch (self, message) {
++        case (.waiting, 1):
++            self = .attaching
++            return .attach
++        case (.attaching, 2), (.waiting, 2):
++            // A panel restored from a saved state may already be connected.
++            self = .native
++            return .activate
++        default:
++            return .none
++        }
++    }
++}
+ 
+ /// A running Mac. Upright, its screen sits above a trackpad; on its side the screen fills the device
+ /// and is its own trackpad. Zoomed in, the screen fills the device either way and follows the pointer.
+@@ -47,7 +66,22 @@
      @State private var controlsHidden = false
      @State private var showRevealHint = false
      @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
 -    @State private var pointerRefused = false
++    @AppStorage("henge.autoNativeTouch") private var autoNativeTouch = true
++    @State private var touchStartup = TouchStartup.waiting
 +    @State private var loginPointer = Device.isPad
 +    @State private var nativeTouch = false
 +    @AppStorage("henge.insetDesktop") private var protectMenu = false
@@ -1101,7 +1159,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
      @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
      @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
      /// Once per install: macOS's moving wallpapers and aerial screen saver are video, decoded by the emulated
-@@ -65,7 +78,9 @@
+@@ -65,7 +99,9 @@
  
  
      private var touchMode: TrackpadTouchMode {
@@ -1112,7 +1170,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
      }
  
      private var systemIMEBinding: Binding<Bool> {
-@@ -114,7 +129,9 @@
+@@ -114,7 +150,9 @@
                  typing: keyboard == .systemIME,
                  sillKeyboardOpen: false,
                  centre: zoomCentre,
@@ -1123,7 +1181,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              )
              ZStack(alignment: .topLeading) {
                  (landscape || zoomed ? Color.black : Desk.page)
-@@ -184,15 +201,22 @@
+@@ -184,15 +222,22 @@
                          floatingControls(layout)
                              .zIndex(10)
                      }
@@ -1155,7 +1213,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      }
                      if showRevealHint {
                          Label(L10n.text("Tap with four fingers to show the toolbar"), systemImage: "hand.tap")
-@@ -204,7 +228,7 @@
+@@ -204,7 +249,7 @@
                              .transition(.opacity)
                              .allowsHitTesting(false)
                      }
@@ -1164,7 +1222,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                          Label(L10n.text("Tip: Switch to a solid static wallpaper and set Screen Saver to \"Never\" in macOS System Settings for noticeably smoother performance."), systemImage: "speedometer")
                              .font(.system(size: 15, weight: .medium))
                              .foregroundStyle(.white)
-@@ -225,6 +249,7 @@
+@@ -225,6 +270,7 @@
                  }
                  if let error { errorCard(error, layout) }
                  KeyboardCatcher(
@@ -1172,7 +1230,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      active: systemIMEBinding,
                      switchToSill: {
                          keyboard = .sill
-@@ -238,21 +263,17 @@
+@@ -238,21 +284,17 @@
              .animation(.easeInOut(duration: 0.22), value: controlsHidden)
              .animation(.easeInOut(duration: 0.25), value: showRevealHint)
              .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
@@ -1198,11 +1256,20 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          .confirmationDialog(L10n.format("Force shut down \"%@\"?", String(describing: mac.name)), isPresented: $confirmStop, titleVisibility: .visible) {
              Button(L10n.text("Force Shut Down"), role: .destructive) { finish() }
          } message: {
-@@ -262,12 +283,18 @@
+@@ -262,12 +304,27 @@
              zoomFollowing?.cancel()
              zoomFollowing = on ? Task { await followPointer() } : nil
          }
 -        .onChange(of: pointerNeeded) { PointerLock.set(!$0) }
++        .onChange(of: autoNativeTouch) { on in
++            if !on {
++                if touchStartup == .attaching { henge_vm_touch_panel(0, nil) }
++                if touchStartup == .native { selectTouchMode(.directPointer) }
++                touchStartup = .manual
++            } else {
++                touchStartup = .waiting
++            }
++        }
 +        .onChange(of: adaptiveCooling) { _ in applyHostHeat(ProcessInfo.processInfo.thermalState) }
 +        .onChange(of: pointerNeeded) { needsPointer in
 +            PointerLock.captureEnabled = lockMouse
@@ -1218,7 +1285,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  return
              }
              HardwareKeys.releaseAll()
-@@ -275,6 +302,7 @@
+@@ -275,6 +332,7 @@
              HardwareMouse.shared.releaseButtons()
              henge_vm_absolute_cancel()
              VolumeClicks.shared.releaseButtons()
@@ -1226,7 +1293,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              if phase == .inactive { InstantResume.pause() }
              if phase == .background && bootRAM > 0 { InstantResume.suspend(currentMac, ramMB: bootRAM, cpus: bootCPUs) }
          }
-@@ -288,6 +316,7 @@
+@@ -288,6 +346,7 @@
          .onChange(of: cursorScale) { value in henge_vm_set_cursor_style(Int32(value), sharpCursor ? 1 : 0) }
          .onChange(of: sharpCursor) { value in henge_vm_set_cursor_style(Int32(cursorScale), value ? 1 : 0) }
          .onAppear {
@@ -1234,7 +1301,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              UIApplication.shared.isIdleTimerDisabled = true
              henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
              HardwareMouse.shared.start(scrollSpeed: scrollSpeed)
-@@ -295,6 +324,7 @@
+@@ -295,6 +354,7 @@
          }
          .onDisappear {
              UIApplication.shared.isIdleTimerDisabled = false
@@ -1242,7 +1309,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              zoomFollowing?.cancel()
              StickyKeys.shared.releaseAll()
              HardwareKeys.releaseAll()
-@@ -332,21 +362,38 @@
+@@ -332,21 +392,38 @@
              CGSize(width: min(touch.width / max(screen.width, 1), 1), height: min(touch.height / max(screen.height, 1), 1))
          }
  
@@ -1283,7 +1350,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              } else if landscape, big {
                  // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
                  let bar: CGFloat = 62
-@@ -382,7 +429,7 @@
+@@ -382,7 +459,7 @@
              } else {
                  let width = full.width - 16
                  let height = width / aspect
@@ -1292,7 +1359,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  touch = screen
                  fillsPhone = false
                  toolsY = screen.maxY + 10
-@@ -427,7 +474,7 @@
+@@ -427,7 +504,7 @@
          return VStack(spacing: 0) {
              ZStack {
                  Trackpad(
@@ -1301,9 +1368,13 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      pointerSpeed: mouseSpeed,
                      scrollSpeed: scrollSpeed,
                      reverseScrolling: reverseScrolling,
-@@ -492,7 +539,10 @@
+@@ -491,8 +568,14 @@
+     }
  
      private func selectTouchMode(_ mode: TrackpadTouchMode) {
++        // A toolbar choice always wins, even if a mapping reply is in flight.
++        if touchStartup == .attaching && mode != .nativePanel { henge_vm_touch_panel(0, nil) }
++        touchStartup = .manual
          guard touchMode != mode else { return }
 -        touchModeRaw = mode.rawValue
 +        loginPointer = false
@@ -1313,7 +1384,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          UIImpactFeedbackGenerator(style: .light).impactOccurred()
      }
  
-@@ -510,6 +560,9 @@
+@@ -510,6 +593,9 @@
                  label: "Direct Touch Pointer",
                  onGlass: onGlass
              )
@@ -1323,12 +1394,15 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          }
          .padding(3)
          .background(onGlass ? Color.white.opacity(0.12) : Desk.raised, in: Capsule())
-@@ -683,6 +736,30 @@
+@@ -683,6 +769,33 @@
      private var details: some View {
          NavigationStack {
              List {
 +                Section("Input & Display") {
 +                    if Device.isPad {
++                        Toggle("Automatic native touch", isOn: $autoNativeTouch)
++                        Text("Touch Link 274 can switch from direct taps to native touch after Mac login. Picking any hand yourself takes priority for the rest of this session.")
++                            .font(.footnote).foregroundStyle(.secondary)
 +                        Toggle("Inset desktop below iPad status bar", isOn: $protectMenu)
 +                        Toggle("Capture trackpad or mouse", isOn: $lockMouse)
 +                        LabeledContent("Last pointer state", value: pointerSummary)
@@ -1348,13 +1422,13 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                    LabeledContent("Mac frame swaps", value: "\(swapFPS)/s")
 +                    LabeledContent("Waiting for a drawable", value: "\(waitPercent)%")
 +                    LabeledContent("Metal presentations", value: "\(presentedFPS) FPS")
-+                    Text("Use the middle hand for touch at login. After signing in, open Touch Link and select the drawing hand for native multitouch.")
++                    Text("If automatic setup is unavailable, open Touch Link, then tap the drawing hand. The middle hand restores direct clicks.")
 +                        .font(.footnote).foregroundStyle(.secondary)
 +                }
                  Section(phase) {
                      let ramText = bootRAM % 1024 == 0
                          ? "\(bootRAM / 1024) GB"
-@@ -875,7 +952,8 @@
+@@ -875,7 +988,8 @@
      }
  
      private func applyHostHeat(_ state: ProcessInfo.ThermalState) {
@@ -1364,10 +1438,12 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          henge_vm_set_host_thermal_pressure(high ? 1 : 0)
          thermalState = state
          HengeLog.log("session", "thermal state: \(Self.thermalLabel(state))")
-@@ -897,6 +975,10 @@
+@@ -897,6 +1011,12 @@
          controlsHidden = false
          keyboard = .none
          sillKeyboard.releaseAll()
++        _ = henge_touch_link_take()
++        touchStartup = .waiting
 +        if Device.isPad {
 +            nativeTouch = false
 +            loginPointer = true
@@ -1375,7 +1451,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          showRevealHint = false
          zoomCentre = CGPoint(x: 0.5, y: 0.5)
          map = nil
-@@ -1028,6 +1110,12 @@
+@@ -1028,6 +1148,12 @@
          var lastTime = ProcessInfo.processInfo.systemUptime
          var lastGPUSample = lastTime
          var lastGPUFrames = henge_vm_gpu_frames()
@@ -1388,8 +1464,23 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          var tick = 0
          while !Task.isCancelled {
              state = henge_vm_state()
-@@ -1058,6 +1146,31 @@
+@@ -1056,8 +1182,46 @@
+                 }
+                 break
              }
++            if Device.isPad && state == 1 {
++                let action = touchStartup.receive(henge_touch_link_take(), enabled: autoNativeTouch)
++                switch action {
++                case .attach:
++                    // Let the guest bind the panel while direct clicks still work.
++                    henge_vm_touch_panel(1, nil)
++                case .activate:
++                    henge_vm_touch_panel(1, nil)
++                    loginPointer = false
++                    nativeTouch = true
++                case .none: break
++                }
++            }
              tick += 1
              let report = tick % 10 == 0
 +            let sampled = ProcessInfo.processInfo.systemUptime

@@ -34,7 +34,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-273-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-274-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -69,7 +69,7 @@ jobs:
           git diff --check
           git diff --stat
           test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
-          echo '6ee6a2346aa32994998fabfbdf26b9d684d6d04eb43744398880fff7ea2251f3  ../Recipe/input.patch' | shasum -a 256 -c -
+          echo '6b07d221d23201c1749109dd204515614a6b3d926204bee84fe29452e3af4642  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
           git diff --check
@@ -99,6 +99,38 @@ jobs:
           fi
           xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library ios/Henge/{SillKeyboardModel,SillTouchEngine,SessionHUDPolicy}.swift "$RUNNER_TEMP/Controls.swift" -o "$RUNNER_TEMP/controls"
           "$RUNNER_TEMP/controls"
+          # Exercise both notification types against the route code with a stub HTTP transport.
+          {
+            cat <<'C'
+          #include <string.h>
+          #include <assert.h>
+          #include <stdio.h>
+          typedef int Conn;
+          typedef struct {const char *path, *method;} Request;
+          static int body_discard(Conn *c, Request *r) {return *c;}
+          static int respond_empty(Conn *c, Request *r, int code, const char *text) {return code;}
+          C
+            sed -n '/^static int touch_link_event;/,/^    if (!strcmp(what, "install")/p' host/share.c | sed '$d'
+            cat <<'C'
+              return 404;
+          }
+          int main(void) {
+              Conn c = 0;
+              Request ready = {"/.idream/touch/ready","PUT"}, mapped = {"/.idream/touch/mapped","PUT"};
+              assert(serve_henge(&c,&ready,9)==204 && henge_touch_link_take()==1);
+              assert(henge_touch_link_take()==0);
+              assert(serve_henge(&c,&mapped,9)==204 && serve_henge(&c,&ready,9)==204);
+              assert(henge_touch_link_take()==2 && henge_touch_link_take()==0);
+              ready.method="GET";
+              assert(serve_henge(&c,&ready,9)==404 && henge_touch_link_take()==0);
+              c=1;
+              assert(serve_henge(&c,&mapped,9)==-1 && henge_touch_link_take()==0);
+              puts("PASS local touch notifications");
+          }
+          C
+          } > "$RUNNER_TEMP/link.c"
+          xcrun clang "$RUNNER_TEMP/link.c" -o "$RUNNER_TEMP/touch-check"
+          "$RUNNER_TEMP/touch-check"
           # Exercise the actual responder predicate with a small model of the UIKit hierarchy.
           {
             cat <<'SWIFT'
@@ -162,6 +194,7 @@ jobs:
             echo 'import SwiftUI'
             echo 'enum Device { static let isPad = true }'
             sed -n '/^struct DisplayBudget {/,/^}$/p' ios/Henge/BootDisplay.swift
+            sed -n '/^enum TouchStartup:/,/^}$/p' ios/Henge/SessionView.swift
             sed -n '/^    private struct Layout {/,/^    }$/p' ios/Henge/SessionView.swift | sed 's/private struct Layout/struct Layout/'
             cat <<'SWIFT'
           for aspect in [CGFloat(4)/3, CGFloat(16)/9, CGFloat(1.6)] {
@@ -205,13 +238,26 @@ jobs:
               precondition(budget.target == limit)
           }
           print("PASS 21 cooling checks")
+          var startup = TouchStartup.waiting
+          precondition(startup.receive(1, enabled: false) == .none)
+          precondition(startup.receive(1, enabled: true) == .attach)
+          precondition(startup.receive(1, enabled: true) == .none)
+          precondition(startup == .attaching)
+          precondition(startup.receive(2, enabled: true) == .activate)
+          precondition(startup.receive(2, enabled: true) == .none)
+          startup = .manual
+          precondition(startup.receive(1, enabled: true) == .none)
+          precondition(startup.receive(2, enabled: true) == .none)
+          startup = .waiting
+          precondition(startup.receive(2, enabled: true) == .activate)
+          print("PASS automatic touch transitions")
           SWIFT
           } > "$RUNNER_TEMP/Geometry.swift"
           xcrun swift "$RUNNER_TEMP/Geometry.swift"
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 273' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 274' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -274,7 +320,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 273
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 274
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
@@ -314,22 +360,24 @@ jobs:
           plutil -insert CFBundlePackageType -string APPL "$plist"
           plutil -insert CFBundleExecutable -string TouchLink "$plist"
           plutil -insert CFBundleShortVersionString -string 1.0 "$plist"
-          plutil -insert CFBundleVersion -string 270 "$plist"
+          plutil -insert CFBundleVersion -string 274 "$plist"
+          plutil -insert LSUIElement -bool true "$plist"
+          plutil -insert NSLocalNetworkUsageDescription -string "Tell iDream inside this virtual Mac when Touch Link is ready and the display has been mapped." "$plist"
           plutil -insert LSMinimumSystemVersion -string 27.0 "$plist"
           plutil -insert NSHighResolutionCapable -bool YES "$plist"
           plutil -insert NSPrincipalClass -string NSApplication "$plist"
           min=27.0
           if [ "${{ inputs.compatibility }}" = true ]; then min=15.0; fi
-          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min="$min" -O2 -fobjc-arc -fblocks -Wall -Wextra -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit -framework QuartzCore TouchLink.m -o "$app/Contents/MacOS/TouchLink"
+          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min="$min" -O2 -fobjc-arc -fblocks -Wall -Wextra -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit -framework QuartzCore -framework ServiceManagement TouchLink.m -o "$app/Contents/MacOS/TouchLink"
           codesign --force --sign - --timestamp=none "$app"
           codesign --verify --strict --verbose=2 "$app"
-          ditto -c -k --keepParent "$app" Touch-Link-270.zip
-          shasum -a 256 Touch-Link-270.zip
+          ditto -c -k --keepParent "$app" Touch-Link-274.zip
+          shasum -a 256 Touch-Link-274.zip
       - name: Upload guest helper
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Touch-Link
-          path: Touch-Link-270.zip
+          path: Touch-Link-274.zip
           if-no-files-found: error
           retention-days: 1
           compression-level: 0

@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// macOS display binding for the iDream USB panel. No event taps, network,
-// launch items, saved identifiers, virtual-device creation or privileged code.
+// macOS display binding for the iDream USB panel. Optional launch at login.
+// Only two fixed, bodyless messages to the VM's local share service.
 // See meganemura/touchbind for the service matching technique and
 // kduma-OSS/SWIFT-Virtual-Touch-Driver for the hand report experiments.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
+#import <ServiceManagement/ServiceManagement.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <string.h>
 
 static IONotificationPortRef port;
 static io_iterator_t found, gone;
@@ -18,6 +24,8 @@ static NSWindow *window;
 static NSTextField *headline, *note, *test;
 static BOOL assigned;
 static int taps;
+static NSButton *loginButton;
+static dispatch_queue_t senderQueue;
 
 static int number(io_service_t device, CFStringRef key) {
     id value = CFBridgingRelease(IORegistryEntryCreateCFProperty(device,key,NULL,0));
@@ -28,6 +36,61 @@ static BOOL ours(io_service_t service) {
            number(service,CFSTR("ProductID")) == 0x2770 &&
            number(service,CFSTR("PrimaryUsagePage")) == 13 &&
            number(service,CFSTR("PrimaryUsage")) == 4;
+}
+
+// The built-in iPac Touch Pointer identifies the intended guest even while
+// the optional touch panel is disconnected. No account or VM IDs are read.
+static BOOL hasGuestPointer(void) {
+    const char *classes[]={"IOUSBHostDevice","IOHIDDevice","AppleUserHIDEventService"};
+    for (int i=0; i<3; i++) {
+        io_iterator_t it=0;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching(classes[i]),&it)!=KERN_SUCCESS) continue;
+        io_service_t service;
+        BOOL foundDevice=NO;
+        while ((service=IOIteratorNext(it))) {
+            int vid=number(service,i ? CFSTR("VendorID") : CFSTR("idVendor"));
+            int pid=number(service,i ? CFSTR("ProductID") : CFSTR("idProduct"));
+            IOObjectRelease(service);
+            if (vid==0x1209 && (pid==1 || pid==0x2770)) { foundDevice=YES; break; }
+        }
+        IOObjectRelease(it);
+        if (foundDevice) return YES;
+    }
+    return NO;
+}
+
+// iDream routes 10.0.2.4:80 to its in-process virtual share via a Unix socket.
+// No DNS, proxy, redirects, cookies, payloads or persistent connection.
+static BOOL sendStatus(BOOL mapped) {
+    if (!hasGuestPointer()) return NO;
+    int fd=socket(AF_INET,SOCK_STREAM,0);
+    if(fd<0) return NO;
+    struct timeval limit={.tv_sec=2};
+    int on=1;
+    setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on);
+    setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof limit);
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&limit,sizeof limit);
+    struct sockaddr_in addr={.sin_len=sizeof(addr),.sin_family=AF_INET,.sin_port=htons(80)};
+    inet_pton(AF_INET,"10.0.2.4",&addr.sin_addr);
+    const char *request=mapped
+        ? "PUT /.idream/touch/mapped HTTP/1.1\r\nHost: 10.0.2.4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        : "PUT /.idream/touch/ready HTTP/1.1\r\nHost: 10.0.2.4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    char response[12];
+    BOOL ok=connect(fd,(struct sockaddr *)&addr,sizeof addr)==0 &&
+        send(fd,request,strlen(request),0)==(ssize_t)strlen(request) &&
+        recv(fd,response,sizeof response,MSG_WAITALL)==(ssize_t)sizeof response &&
+        !memcmp(response,"HTTP/1.",7) && !memcmp(response+8," 204",4);
+    close(fd);
+    return ok;
+}
+static void signalHost(BOOL mapped, int remaining) {
+    dispatch_async(senderQueue,^{
+        if (!sendStatus(mapped) && remaining>0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),queue,^{
+                if (mapped == (panel!=0)) signalHost(mapped,remaining-1);
+            });
+        }
+    });
 }
 static void show(NSString *title, NSString *detail, BOOL ok) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -41,7 +104,7 @@ static void show(NSString *title, NSString *detail, BOOL ok) {
 }
 static void waiting(void) {
     show(@"Waiting for the USB panel",
-         @"Choose the drawing hand in the iDream toolbar. If it is selected already, switch to the pointer for two seconds, then select the hand again.",NO);
+         @"iDream 274 connects the panel after login. If it stays disconnected, select the drawing hand in the iDream toolbar.",NO);
 }
 static void matched(void *ref, io_iterator_t it) {
     @autoreleasepool {
@@ -53,12 +116,18 @@ static void matched(void *ref, io_iterator_t it) {
                 if (rid && rid==panel) { panel=0; waiting(); }
             } else if (ours(service)) {
                 panel=rid;
+                CFUUIDRef uuid=CGDisplayCreateUUIDFromDisplayID(CGMainDisplayID());
+                if(uuid) {
+                    displayID=CFBridgingRelease(CFUUIDCreateString(NULL,uuid));
+                    CFRelease(uuid);
+                }
                 if (!displayID.length) {
                     show(@"No display found",@"Reopen Touch Link after the Mac desktop appears.",NO);
                 } else {
                     kern_return_t result=IORegistryEntrySetCFProperty(service,CFSTR("displayUUID"),(__bridge CFStringRef)displayID);
                     if (result == KERN_SUCCESS) {
-                        show(@"Display mapping written",@"Try the two-finger test below, then pinch in a photo. If touch is inactive, switch to the pointer for two seconds and back to the drawing hand.",YES);
+                        signalHost(YES,8);
+                        show(@"Display mapping written",@"No test is required. To check native touch, tap below with two fingers. If needed, select the middle hand for two seconds and then the drawing hand.",YES);
                     } else {
                         show(@"Display mapping refused",[NSString stringWithFormat:@"macOS returned 0x%08x. Return to Direct Touch Pointer in iDream and keep the current security settings.",(unsigned)result],NO);
                     }
@@ -79,7 +148,25 @@ static NSTextField *label(NSString *text, CGFloat y, CGFloat height, CGFloat siz
 @interface TouchLink : NSObject <NSApplicationDelegate>
 @end
 @implementation TouchLink
+- (void)loginChanged:(NSButton *)sender {
+    SMAppService *service=SMAppService.mainAppService;
+    NSError *error=nil;
+    BOOL enable=sender.state==NSControlStateValueOn;
+    BOOL ok=enable ? [service registerAndReturnError:&error] : [service unregisterAndReturnError:&error];
+    sender.state=service.status==SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!ok || (enable && service.status!=SMAppServiceStatusEnabled)) {
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=@"Check Login Items in System Settings";
+        alert.informativeText=@"Keep Touch Link in Applications. In General → Login Items & Extensions, add or remove Touch Link under Open at Login. The app can still be opened manually.";
+        [alert addButtonWithTitle:@"Open Settings"];
+        [alert addButtonWithTitle:@"Later"];
+        [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+            if (response==NSAlertFirstButtonReturn) [SMAppService openSystemSettingsLoginItems];
+        }];
+    }
+}
 - (void)open:(id)sender {
+    loginButton.state=SMAppService.mainAppService.status==SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [NSApp activateIgnoringOtherApps:YES];
     [window makeKeyAndOrderFront:nil];
 }
@@ -118,7 +205,9 @@ static NSTextField *label(NSString *text, CGFloat y, CGFloat height, CGFloat siz
     g.numberOfTouchesRequired=2;
     g.allowedTouchTypes=NSTouchTypeMaskDirect;
     [pad addGestureRecognizer:g];
-    label(@"Close this window to keep Touch Link in the menu bar. Use Touch → Quit to stop listening for a panel.",11,42,12,NO);
+    loginButton=[NSButton checkboxWithTitle:@"Open quietly at login" target:self action:@selector(loginChanged:)];
+    loginButton.frame=NSMakeRect(24,20,230,26);
+    [window.contentView addSubview:loginButton];
     item=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     item.button.title=@"Touch";
     NSMenu *menu=[NSMenu new];
@@ -126,12 +215,11 @@ static NSTextField *label(NSString *text, CGFloat y, CGFloat height, CGFloat siz
     open.target=self;
     [menu addItemWithTitle:@"Quit Touch Link" action:@selector(terminate:) keyEquivalent:@"q"];
     item.menu=menu;
-    [self open:nil];
-    CFUUIDRef uuid=CGDisplayCreateUUIDFromDisplayID(CGMainDisplayID());
-    if(uuid) {
-        displayID=CFBridgingRelease(CFUUIDCreateString(NULL,uuid));
-        CFRelease(uuid);
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"didShowTouchSetup274"]) {
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"didShowTouchSetup274"];
+        [self open:nil];
     }
+    senderQueue=dispatch_queue_create("TouchLink.status",DISPATCH_QUEUE_SERIAL);
     queue=dispatch_queue_create("TouchLink.display",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
     port=IONotificationPortCreate(kIOMainPortDefault);
     if (!port) {show(@"Service unavailable",@"Return to Direct Touch Pointer.",NO);return;}
@@ -143,7 +231,10 @@ static NSTextField *label(NSString *text, CGFloat y, CGFloat height, CGFloat siz
         if(r==KERN_SUCCESS)matched(NULL,gone);
         r=IOServiceAddMatchingNotification(port,kIOFirstMatchNotification,
               IOServiceMatching("AppleUserHIDEventService"),matched,NULL,&found);
-        if(r==KERN_SUCCESS)matched(NULL,found);
+        if(r==KERN_SUCCESS) {
+            matched(NULL,found);
+            if (!panel) signalHost(NO,12);
+        }
         else show(@"Could not monitor the panel",@"Return to Direct Touch Pointer. No security changes are needed.",NO);
     });
 }
