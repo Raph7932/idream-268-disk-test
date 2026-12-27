@@ -677,7 +677,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                        VStack(alignment: .leading, spacing: 4) {
 +                            if nativeTouch { Label("USB Touch", systemImage: "hand.draw.fill") }
 +                            if showFrameMeter {
-+                                Text("\(hostHz) Hz link Â· \(presentedFPS) FPS").monospacedDigit()
++                                Text("\(hostHz) Hz link · \(presentedFPS) FPS").monospacedDigit()
 +                                Text(PointerLock.relativeInput ? "Pointer locked" : "Pointer follows iPad")
 +                            }
 +                        }

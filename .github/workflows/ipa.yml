@@ -69,7 +69,7 @@ jobs:
           git diff --check
           git diff --stat
           test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
-          echo '480bdf08f068f6831f5211f3d58f9bc39393858f2d7c969bbdee34a3f3c99381  ../Recipe/input.patch' | shasum -a 256 -c -
+          echo '5e8c1db00ac7861f8f321df7cf90e9a2114e84e60f4890669a63c17c4d4dee06  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
           git diff --check
@@ -184,6 +184,8 @@ jobs:
       - name: Build standalone display binding utility for macOS
         run: |
           set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
           app="Touch Link.app"
           mkdir -p "$app/Contents/MacOS"
           plist="$app/Contents/Info.plist"
