@@ -10,17 +10,25 @@ on:
         description: Also support the standard macOS 26 image when Xcode 27 runners are busy
         type: boolean
         default: false
+      target:
+        description: Build only the component that needs a retry
+        type: choice
+        options:
+          - both
+          - helper
+          - package
+        default: both
 
 permissions:
   contents: read
 
 concurrency:
-  group: storage-ipa-${{ inputs.compatibility && 'compatibility' || 'current' }}
+  group: storage-ipa-${{ inputs.target }}-${{ inputs.compatibility && 'compatibility' || 'current' }}
   cancel-in-progress: false
 
 jobs:
   package:
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && inputs.target != 'helper'
     runs-on: ${{ inputs.compatibility && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 55
     env:
@@ -163,8 +171,8 @@ jobs:
           compression-level: 0
           if-no-files-found: error
   helper:
-    if: github.event.repository.private == false
-    runs-on: ${{ inputs.compatibility && 'macos-26' || 'xcode-27' }}
+    if: github.event.repository.private == false && inputs.target != 'package'
+    runs-on: ${{ inputs.compatibility && inputs.target == 'helper' && 'macos-15' || inputs.compatibility && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 12
     permissions:
       contents: read
@@ -190,7 +198,7 @@ jobs:
           plutil -insert NSHighResolutionCapable -bool YES "$plist"
           plutil -insert NSPrincipalClass -string NSApplication "$plist"
           min=27.0
-          if [ "${{ inputs.compatibility }}" = true ]; then min=26.0; fi
+          if [ "${{ inputs.compatibility }}" = true ]; then min=15.0; fi
           xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min="$min" -O2 -fobjc-arc -fblocks -Wall -Wextra -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit -framework QuartzCore TouchLink.m -o "$app/Contents/MacOS/TouchLink"
           codesign --force --sign - --timestamp=none "$app"
           codesign --verify --strict --verbose=2 "$app"
