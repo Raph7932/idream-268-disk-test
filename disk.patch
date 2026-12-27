@@ -1,0 +1,57 @@
+diff --git a/devices/virtio_blk.c b/devices/virtio_blk.c
+--- a/devices/virtio_blk.c
++++ b/devices/virtio_blk.c
+@@ -159,7 +159,8 @@
+         HvVblkReq *r = &b->ring[b->claimed % HV_VBLK_RING];
+         uint32_t type = 0;
+         hv_virtq_read(&b->vio, &r->e, 0, &type, 4);
+-        int fence = (type == T_FLUSH && hv_knob[HV_K_FLUSH] != 1) || type == T_APPLE_BARRIER;
++        /* Even a fast host flush must wait for all preceding writes. */
++        int fence = type == T_FLUSH || type == T_APPLE_BARRIER;
+         b->claimed++;
+         if (fence) {
+             b->fence = 1;
+diff --git a/host/disk.c b/host/disk.c
+--- a/host/disk.c
++++ b/host/disk.c
+@@ -134,12 +134,11 @@
+     return rc;
+ }
+ 
+-/* HV_FLUSH: 0 fsync; 1 nothing here, what was written is safe in the host's cache as long as the
+-   host runs; 2 fcntl(F_BARRIERFSYNC). */
++/* Mode 2 requests ordered writes. Mode 0 and the legacy mode 1
++   both use fsync so a flush can report an actual sync failure. */
+ int hv_disk_flush(HvDisk *d) {
+     if (d->readonly) return 0;
+     switch (hv_knob[HV_K_FLUSH]) {
+-    case 1: return 0;
+     case 2: return fcntl(d->fd, F_BARRIERFSYNC) == -1 ? -1 : 0;
+     default: return hv_disk_sync(d);
+     }
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -47,8 +47,8 @@
+         } else if d.object(forKey: wfiSpinKey) == nil {
+             env["HV_WFI_SPIN"] = "20"
+         }
+-        if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
+-        else if d.object(forKey: fastFlushKey) == nil { env["HV_FLUSH"] = "1" }
++        // Require an explicit choice to use a barrier instead of fsync.
++        env["HV_FLUSH"] = d.bool(forKey: fastFlushKey) ? "2" : "0"
+ #else
+         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
+         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -22,7 +22,7 @@
+     @AppStorage(PhysicalMouseButtons.swapKey) private var swapMouseButtons = false
+     @AppStorage(TrackpadTouchMode.storageKey) private var sillTouchMode = TrackpadTouchMode.trackpad.rawValue
+     @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
+-    @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = true
++    @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = false
+     @AppStorage(EngineTuning.pCoreQosKey) private var pCoreQos = false
+     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
+     @AppStorage(EngineTuning.superblocksKey) private var superblocks = true

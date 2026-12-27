@@ -1,0 +1,138 @@
+# Unofficial disk write ordering test. This changes storage only.
+# GPL-3.0. Corresponding sources are the two public revisions below,
+# the patch in this repository and the build commands in this workflow.
+# Use a clean macOS shutdown before switching builds. Snapshots are build-specific.
+name: iDream disk ordering test
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storage-ipa
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.event.repository.private == false
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      HUSK: ${{ github.workspace }}/Husk
+      IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-269-DiskTest.ipa
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+    steps:
+      - name: Check out storage change
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - name: Check out original build 268
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JacobSalih/iDream
+          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
+          persist-credentials: false
+          path: Henge
+      - name: Check out Husk
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Leviidev/Husk
+          ref: 4710df853a6b4b691e1a954e183441cdc6063617
+          persist-credentials: false
+          path: Husk
+      - name: Apply and check disk patch
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          echo '4cd6748998b25ba193f675495b8f73566f5603feb6f21fb3ddc7541f45d1d66b  ../Recipe/disk.patch' | shasum -a 256 -c -
+          git apply --check ../Recipe/disk.patch
+          git apply ../Recipe/disk.patch
+          git diff --check
+          git diff --stat
+          test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
+          find . -name '*.sh' -exec chmod +x {} +
+          for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 269' "$plist"
+          done
+          plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
+          plutil -replace CFBundleDisplayName -string "iDream Disk Test" ios/Henge/Info.plist
+      - name: Set up XcodeGen and build tools
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip' | shasum -a 256 -c -
+          unzip -qo xcodegen.zip -d xcodegen-pkg
+          python3 -m venv tools
+          tools/bin/pip install --quiet meson packaging ninja
+          command -v pkg-config || brew install pkg-config
+          RUSTBIN="$(dirname "$(command -v rustup)")"
+          for bindir in "$RUNNER_TEMP/xcodegen-pkg/xcodegen/bin" "$RUNNER_TEMP/tools/bin" "$RUSTBIN"; do
+            echo "$bindir" >> "$GITHUB_PATH"
+            export PATH="$bindir:$PATH"
+          done
+          xcodegen --version
+          meson --version
+          rustup target add aarch64-apple-ios
+          rustc --print sysroot
+      - name: Fetch and verify network dependencies
+        working-directory: Husk
+        run: |
+          set -euo pipefail
+          source scripts/sources.sh
+          mkdir -p third_party/build
+          fetch() {
+            local url="$1" hash="$2" file
+            file="$RUNNER_TEMP/$(basename "$url")"
+            curl -fsSL --retry 4 -o "$file" "$url"
+            echo "$hash  $file" | shasum -a 256 -c -
+            tar -xf "$file" -C third_party/build
+          }
+          fetch "$FFI_SRC" 8c72678628a5dd8782f08ad421d5a441e42c1c5c1b33e0bc211cbfcf1f3b3978
+          fetch "$GLIB_SRC" a07d9e1a57a4279c5ece71c26dc44eea12bd518ea9ff695d53e722997032b614
+          fetch "$SLIRP_SRC" 3970542143b7c11e6a09a4d2b50f30a133473c41f15ed0bdcc3b7a1c450d9a5c
+      - name: Compile network dependencies
+        working-directory: Husk
+        run: bash scripts/build_ios.sh libffi glib libslirp
+      - name: Compile pairing library
+        working-directory: Husk
+        run: bash scripts/build_rppairing_ios.sh
+      - name: Compile restore stack and emulator
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          zsh ios/scripts/fetch_deps.sh
+          zsh tools/build_ios_restore.sh
+          make -j 3 ios-lib
+      - name: Package ad hoc IPA
+        working-directory: Henge
+        run: zsh ios/scripts/package_ipa.sh
+      - name: Verify executable and signatures
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/review"
+          ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
+          APP="$RUNNER_TEMP/review/Payload/Henge.app"
+          test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 269
+          test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
+          xcrun lipo -verify_arch arm64 "$APP/Henge"
+          codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
+          codesign --verify --strict --verbose=2 "$APP/PlugIns/HengeJITHelper.appex"
+          codesign --verify --strict --verbose=2 "$APP"
+          shasum -a 256 "$HENGE_IPA_OUT"
+      - name: Upload test IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iDream-DiskTest
+          path: out/*.ipa
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
