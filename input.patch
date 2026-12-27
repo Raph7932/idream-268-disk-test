@@ -1,0 +1,959 @@
+diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -60,6 +60,10 @@
+ #define MAX_CHANNELS 16
+ 
+ struct HvPvgLite {
++    _Atomic int display_tick;
++    _Atomic int wants_tick;
++    int link_driven;
++    uint64_t blank_period, blank_next;
+     HvMachine *m;
+     HvGic *gic;
+     int gfx_irq, iosfc_irq;
+@@ -731,24 +735,29 @@
+ }
+ 
+ /* Device work no doorbell took care of: a channel that had to wait for another one's work. */
+-/* Experiment (HV_PVG_VBLANK=1): the display's refresh event. The guest asks for event 8 in its mask (+104) while
+-   something waits on the display's timing (a display link); without it a video wallpaper stops when nothing else
+-   draws. Sent at the mode's rate while asked for. */
++/* A physical display tick can wake an idle CPU. Only the device thread touches
++   guest memory. Missed frames are coalesced, never replayed as a burst. */
++void hv_pvg_lite_tick(HvPvgLite *p) {
++    if (!p || !p->link_driven || !atomic_load_explicit(&p->wants_tick,memory_order_relaxed)) return;
++    if (!atomic_exchange_explicit(&p->display_tick,1,memory_order_release))
++        hv_machine_wake(p->m);
++}
++
+ static void vblank(HvPvgLite *p) {
+-    static int on = -1;
+-    static uint64_t period, next;
+-    if (on < 0) {
+-        on = getenv("HV_PVG_VBLANK") && atoi(getenv("HV_PVG_VBLANK"));
+-        const char *hz = getenv("HV_HZ");
+-        uint64_t r = hz && atoi(hz) > 0 ? (uint64_t)atoi(hz) : 60;
+-        period = 24000000ull / r; /* host counter ticks (24 MHz) */
+-    }
+-    if (!on || !p->display_pa) return;
+-    uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
+-    if (!d || !(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
+-    uint64_t now = mach_absolute_time();
+-    if (now < next) return;
+-    next = now + period;
++    if ((!p->link_driven && !p->blank_period) || !p->display_pa) return;
++    uint8_t *d = hv_phys_ptr(p->m,p->display_pa,0x4000);
++    int wants = d && (__atomic_load_n((uint32_t *)(d + 0x104),__ATOMIC_ACQUIRE) & 8);
++    if (p->link_driven) {
++        if (atomic_load_explicit(&p->wants_tick,memory_order_relaxed) != wants)
++            atomic_store_explicit(&p->wants_tick,wants,memory_order_relaxed);
++        if (!atomic_load_explicit(&p->display_tick,memory_order_relaxed)) return;
++        if (!atomic_exchange_explicit(&p->display_tick,0,memory_order_acquire) || !wants) return;
++    } else {
++        if (!wants) return;
++        uint64_t now = mach_absolute_time();
++        if (now < p->blank_next) return;
++        p->blank_next = now + p->blank_period;
++    }
+     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
+     p->vblanks++;
+     hv_gicv3_pend(p->gic, p->gfx_irq);
+@@ -819,6 +828,16 @@
+ 
+ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
+     HvPvgLite *p = calloc(1, sizeof *p);
++    atomic_init(&p->display_tick,0);
++    atomic_init(&p->wants_tick,0);
++    const char *hz = getenv("HV_HZ"), *opt = getenv("HV_PVG_VBLANK");
++    int frequency = hz && atoi(hz) > 0 ? atoi(hz) : 60;
++    p->link_driven = frequency == 120 && (!opt || atoi(opt) != 0);
++    if (opt && atoi(opt) && !p->link_driven) {
++        mach_timebase_info_data_t scale;
++        mach_timebase_info(&scale);
++        p->blank_period = 1000000000ull * scale.denom / scale.numer / frequency;
++    }
+     p->layer_lock = OS_UNFAIR_LOCK_INIT;
+     atomic_init(&p->metal, NULL);
+     p->m = m;
+diff --git a/devices/pvg_lite.h b/devices/pvg_lite.h
+--- a/devices/pvg_lite.h
++++ b/devices/pvg_lite.h
+@@ -14,6 +14,7 @@
+ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq);
+ void hv_pvg_lite_destroy(HvPvgLite *p);
+ /* Completes doorbells rung since the last call. Device lock held. */
++void hv_pvg_lite_tick(HvPvgLite *p);
+ void hv_pvg_lite_poll(HvPvgLite *p);
+ /* The newest frame, BGRA, width * 4 bytes per row, if drawing has produced one. Returns 0 if so. */
+ int hv_pvg_lite_frame(HvPvgLite *p, const uint8_t **pixels, uint32_t *width, uint32_t *height);
+diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -18,6 +18,11 @@
+ #include <sys/utsname.h>
+ 
+ /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
++/* Count only drawables that reached a presentation, including cursor updates. */
++static _Atomic uint64_t hv_shown;
++uint64_t henge_vm_presented_frames(void) {
++    return atomic_load_explicit(&hv_shown,memory_order_relaxed);
++}
+ static _Atomic int hv_cursor_scale_val = 0;
+ static _Atomic int hv_cursor_sharp_val = -1;
+ 
+@@ -2743,6 +2748,10 @@
+         // returned must not be followed by a commit to its old target.
+         os_unfair_lock_lock(&screen_lock);
+         if (layer_generation == generation && layer == target) {
++            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++                if (shown.presentedTime > 0)
++                    atomic_fetch_add_explicit(&hv_shown,1,memory_order_relaxed);
++            }];
+             [cb presentDrawable:drawable];
+             [cb commit];
+             gpu_frames++;
+diff --git a/devices/xhci.c b/devices/xhci.c
+--- a/devices/xhci.c
++++ b/devices/xhci.c
+@@ -271,11 +271,42 @@
+     9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof abs_report_desc, 0, 7, 5, 0x81, 3, 8, 0, 4
+ };
+ static const char *const abs_strings[] = {NULL, "iPac", "iPac Touch Pointer", "3"};
++/* Port 5. A USB HID Touch Screen, distinct from both existing pointer devices.
++   One report is one scan, with one stable identifier per actual contact. */
++#define PANEL_SLOT \
++    0x05,0x0d,0x09,0x22,0xa1,0x02, /* Finger, logical collection */ \
++    0x09,0x42,0x09,0x32,0x09,0x47, /* tip, in range, confidence */ \
++    0x15,0,0x25,1,0x75,1,0x95,3,0x81,2,0x95,5,0x81,3, \
++    0x09,0x51,0x26,0xff,0,0x75,8,0x95,1,0x81,2, /* contact ID */ \
++    0x05,1,0x09,0x30,0x26,0xff,0x7f,0x75,16,0x95,1, \
++    0x55,0x0e,0x65,0x11,0x35,0,0x46,0x28,0x0a,0x81,2, /* X, 260 mm */ \
++    0x09,0x31,0x46,0x9e,0x07,0x81,2, /* Y, 195 mm */ \
++    0x45,0,0x55,0,0x65,0,0xc0
++static const uint8_t panel_hid[] = {
++    0x05,0x0d,0x09,4,0xa1,1,0x85,1,
++    PANEL_SLOT,PANEL_SLOT,PANEL_SLOT,PANEL_SLOT,PANEL_SLOT,
++    PANEL_SLOT,PANEL_SLOT,PANEL_SLOT,PANEL_SLOT,PANEL_SLOT,
++    0x05,0x0d,0x09,0x56,0x15,0,0x27,0xff,0xff,0,0,0x55,0x0c,0x66,1,0x10,
++    0x75,16,0x95,1,0x81,2, /* scan time in units of 100 microseconds */
++    0x55,0,0x65,0,0x09,0x54,0x25,10,0x75,8,0x95,1,0x81,2,
++    0x85,2,0x09,0x55,0x25,10,0x75,8,0x95,1,0xb1,2,0xc0
++};
++#undef PANEL_SLOT
++static const uint8_t panel_device[18] = {
++    18,1,0,2,0,0,0,64,0x09,0x12,0x70,0x27,0,1,1,2,3,1
++};
++static const uint8_t panel_config[34] = {
++    9,2,34,0,1,1,0,0x80,1, 9,4,0,0,1,3,0,0,0,
++    9,0x21,0x11,1,0,1,0x22,sizeof panel_hid & 255,sizeof panel_hid >> 8,
++    7,5,0x81,3,64,0,1
++};
++static const char *const panel_names[] = {NULL,"iDream","iDream Touch Panel","TouchPanel01"};
+ static const struct HvXhciDev devs[HV_XHCI_DEVICES] = {
+     {kbd_strings, kbd_device_desc, kbd_config_desc, sizeof kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc},
+     {tp_strings, tp_device_desc, tp_config_desc, sizeof tp_config_desc, tp_report_desc, sizeof tp_report_desc},
+     {abs_strings, abs_device_desc, abs_config_desc, sizeof abs_config_desc, abs_report_desc, sizeof abs_report_desc},
+     {cam_strings, cam_device_desc, cam_config_desc, sizeof cam_config_desc, NULL, 0},
++    {panel_names,panel_device,panel_config,sizeof panel_config,panel_hid,sizeof panel_hid},
+ };
+ 
+ static int xlog(void) {
+@@ -530,6 +561,17 @@
+         }
+     } else if (type == 0xa1 && req == 1) { /* GET_REPORT: wValue is (type << 8) | report ID */
+         if (x->slots[slot].dev == 0) src = x->state, len = 8;
++        else if (x->slots[slot].dev == 4) {
++            if (value == 0x0302) {
++                tmp[0] = 2; tmp[1] = 10; len = 2;
++            } else if (value == 0x0101) {
++                pthread_mutex_lock(&x->mu);
++                memcpy(tmp, x->panel_last, 64);
++                pthread_mutex_unlock(&x->mu);
++                tmp[0] = 1; len = 64;
++            } else return -1;
++            src = tmp;
++        }
+         else if (x->slots[slot].dev == 2) {
+             int rtype = value >> 8, rid = value & 0xff;
+             if (rtype != 1) return -1;
+@@ -721,6 +763,16 @@
+             x->abs_head++;
+             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
+         }
++    } else if (s->dev == 4) {
++        while (x->panel_head != x->panel_tail && ring_peek(x,r,trb,&at)) {
++            ring_advance(r);
++            if (((trb[3] >> 10) & 0x3f) != TRB_NORMAL) continue;
++            uint32_t want = trb[2] & 0x1ffff;
++            uint32_t n = want < 64 ? want : 64;
++            wr(x, ((uint64_t)trb[1] << 32) | trb[0], x->panel[x->panel_head % 64], n);
++            __atomic_add_fetch(&x->panel_head,1,__ATOMIC_RELEASE);
++            transfer_event(x,at,n < want ? CC_SHORT_PACKET : CC_SUCCESS,want-n,slot,dci);
++        }
+     } else if (s->dev == 3) {
+         uint32_t max_payload = (uint32_t)x->uvc_probe[22] | ((uint32_t)x->uvc_probe[23] << 8) |
+                                ((uint32_t)x->uvc_probe[24] << 16) | ((uint32_t)x->uvc_probe[25] << 24);
+@@ -985,7 +1037,7 @@
+ /* Port 1 is the full-speed keyboard; port 2 is the high-speed trackpad, as the real
+    Magic Trackpad 2 is. */
+ static void port_connect(HvXhci *x) {
+-    for (int p = 0; p < HV_XHCI_PORTS; p++) {
++    for (int p = 0; p < 4; p++) {
+         x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 3 ? 3 : (p == 1 ? SPEED_HIGH : SPEED_FULL)) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+         port_event(x, p);
+     }
+@@ -1050,7 +1102,12 @@
+     x->cam_len = x->cam_off = 0;
+     x->cam_fid = 0;
+     uvc_init_probe(x->uvc_probe);
+-    for (int p = 0; p < HV_XHCI_PORTS; p++)
++    x->portsc[4] = PORT_PP | (5u << PORT_PLS_SHIFT);
++    pthread_mutex_lock(&x->mu);
++    x->panel_head = x->panel_tail = 0;
++    memset(x->panel_last,0,sizeof x->panel_last);
++    pthread_mutex_unlock(&x->mu);
++    for (int p = 0; p < 4; p++)
+         x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 3 ? 3 : (p == 1 ? SPEED_HIGH : SPEED_FULL)) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+     update_irq(x);
+ }
+@@ -1279,6 +1336,7 @@
+ /* ---- the Magic Trackpad 2's reports ---- */
+ 
+ int hv_xhci_input_state_valid(const HvXhci *x) {
++    if (x->panel_tail - x->panel_head > 64) return 0;
+     if (x->rtail - x->rhead > HV_XHCI_REPORTS || x->abs_tail - x->abs_head > HV_XHCI_REPORTS ||
+         x->tp_rtail - x->tp_rhead > HV_TP_REPORTS ||
+         x->tp_f1_len < 0 || (size_t)x->tp_f1_len > sizeof x->tp_f1) return 0;
+@@ -1591,19 +1649,47 @@
+     return 1;
+ }
+ 
++void hv_xhci_panel(HvXhci *x, int enabled, const uint8_t *frame) {
++    if (!x) return;
++    pthread_mutex_lock(&x->mu);
++    if (!enabled) {
++        __atomic_store_n(&x->panel_head,x->panel_tail,__ATOMIC_RELEASE);
++        memset(x->panel_last,0,64);
++    } else if (frame && frame[0] == 1 && frame[63] <= 10) {
++        if (x->panel_tail - x->panel_head >= 64)
++            __atomic_add_fetch(&x->panel_head,1,__ATOMIC_RELEASE);
++        memcpy(x->panel_last,frame,64);
++        memcpy(x->panel[x->panel_tail % 64],frame,64);
++        __atomic_add_fetch(&x->panel_tail,1,__ATOMIC_RELEASE);
++    }
++    __atomic_store_n(&x->panel_requested,!!enabled,__ATOMIC_RELEASE);
++    pthread_mutex_unlock(&x->mu);
++    if (x->m) hv_machine_wake(x->m);
++}
++
+ void hv_xhci_poll(HvXhci *x) {
+     if (!x) return;
++    int want_panel = __atomic_load_n(&x->panel_requested,__ATOMIC_ACQUIRE);
++    if ((x->usbcmd & 1) && want_panel != !!(x->portsc[4] & PORT_CCS)) {
++        x->portsc[4] = PORT_PP | PORT_CSC | (want_panel
++            ? (PORT_CCS | (SPEED_FULL << PORT_SPEED_SHIFT) | (7u << PORT_PLS_SHIFT))
++            : (5u << PORT_PLS_SHIFT));
++        port_event(x,4);
++    }
++    int have_panel = want_panel && __atomic_load_n(&x->panel_head,__ATOMIC_RELAXED) !=
++                      __atomic_load_n(&x->panel_tail,__ATOMIC_ACQUIRE);
+     int have_kbd = __atomic_load_n(&x->rhead, __ATOMIC_RELAXED) != __atomic_load_n(&x->rtail, __ATOMIC_ACQUIRE);
+     int have_tp = __atomic_load_n(&x->tp_rhead, __ATOMIC_RELAXED) != __atomic_load_n(&x->tp_rtail, __ATOMIC_ACQUIRE);
+     int have_abs = __atomic_load_n(&x->abs_head, __ATOMIC_RELAXED) != __atomic_load_n(&x->abs_tail, __ATOMIC_ACQUIRE);
+     int have_cam = x->uvc_streaming && (x->cam_off < x->cam_len);
+-    if (!have_kbd && !have_tp && !have_abs && !have_cam) return;
++    if (!have_kbd && !have_tp && !have_abs && !have_cam && !have_panel) return;
+     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
+         int dev = x->slots[slot].dev;
+         if (dev == 0 && have_kbd) run_ep_in(x, slot);
+         else if (dev == 1 && have_tp) run_ep_in(x, slot);
+         else if (dev == 2 && have_abs) run_ep_in(x, slot);
+         else if (dev == 3 && have_cam) run_ep_in(x, slot);
++        else if (dev == 4 && have_panel) run_ep_in(x, slot);
+     }
+ }
+ 
+diff --git a/devices/xhci.h b/devices/xhci.h
+--- a/devices/xhci.h
++++ b/devices/xhci.h
+@@ -13,8 +13,8 @@
+    any thread (hv_xhci_key, hv_xhci_touch); the CPU thread delivers them
+    (hv_xhci_poll). */
+ #define HV_XHCI_SLOTS 8
+-#define HV_XHCI_PORTS 4
+-#define HV_XHCI_DEVICES 4
++#define HV_XHCI_PORTS 5
++#define HV_XHCI_DEVICES 5
+ #define HV_XHCI_INTRS 4
+ #define HV_XHCI_EPS 32 /* device context index 1..31 */
+ #define HV_XHCI_REPORTS 256
+@@ -66,6 +66,10 @@
+     uint8_t abs_reports[HV_XHCI_REPORTS][5];
+     uint32_t abs_head, abs_tail;
+     uint8_t abs_state[5];
++    uint8_t panel[64][64], panel_last[64];
++    uint32_t panel_head, panel_tail;
++    int panel_requested;
++
+     /* Magic Trackpad 2: the fingers on the pad and their reports (Apple
+        multitouch format, report ID 2: 12-byte prefix plus 9 bytes a finger). */
+     struct HvTpFinger {
+@@ -107,6 +111,7 @@
+ /* Validate the saved input payload before publishing it to the live controller. */
+ int hv_xhci_input_state_valid(const HvXhci *x);
+ /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
++void hv_xhci_panel(HvXhci *x, int enabled, const uint8_t *frame);
+ void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
+ /* The same, by Linux input key code (what the host UI produces). */
+ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -75,6 +75,31 @@
+ }
+ 
+ /// A layer the engine draws the Mac's frames into, with the GPU, without the main thread.
++@MainActor final class GuestRefresh: NSObject {
++    static private(set) var ticks: UInt64 = 0
++    private var link: CADisplayLink?
++
++    func start(on screen: UIScreen) {
++        stop()
++        let choice = UserDefaults.standard.integer(forKey: EngineTuning.refreshKey)
++        let wanted = [30,60,120].contains(choice) ? choice : Device.maxDisplayRefreshHz
++        let hz = min(wanted, screen.maximumFramesPerSecond)
++        let rate = Float(max(1,hz))
++        let clock = CADisplayLink(target: self, selector: #selector(fired))
++        clock.preferredFrameRateRange = CAFrameRateRange(minimum: min(80,rate), maximum: rate, preferred: rate)
++        clock.add(to: .main, forMode: .common)
++        link = clock
++    }
++    func stop() {
++        link?.invalidate()
++        link = nil
++    }
++    @objc private func fired() {
++        Self.ticks &+= 1
++        henge_vm_display_tick()
++    }
++}
++
+ private struct GPUScreen: UIViewRepresentable {
+     let display: DisplayRouter
+     let role: DisplayTargetSelection.Role
+@@ -92,6 +117,7 @@
+         private let role: DisplayTargetSelection.Role
+         private var attached = false
+         private var lastSize: CGSize = .zero
++        private let cadence = GuestRefresh()
+ 
+         init(display: DisplayRouter, role: DisplayTargetSelection.Role, surface: UUID) {
+             self.id = surface
+@@ -123,6 +149,9 @@
+                 attached = true
+                 lastSize = bounds.size
+                 display.connect(id, layer: metal, role: role)
++                if role == .device, let screen = window?.windowScene?.screen {
++                    cadence.start(on: screen)
++                }
+             } else if lastSize != bounds.size {
+                 lastSize = bounds.size
+                 display.refresh(id)
+@@ -132,6 +161,7 @@
+         func detach() {
+             guard attached else { return }
+             attached = false
++            cadence.stop()
+             display.disconnect(id)
+         }
+     }
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -31,8 +31,9 @@
+ #else
+         env["HV_COMPACT_JIT_METADATA"] = d.bool(forKey: compactJitMetadataKey) ? "1" : "0"
+ #endif
+-        if [30, 120].contains(d.integer(forKey: refreshKey)) {
+-            let requestedHz = d.integer(forKey: refreshKey)
++        let savedRefresh = d.integer(forKey: refreshKey)
++        let requestedHz = [30,60,120].contains(savedRefresh) ? savedRefresh : Device.maxDisplayRefreshHz
++        if [30, 120].contains(requestedHz) {
+             if requestedHz == 120 && Device.maxDisplayRefreshHz < 120 {
+                 env["HV_HZ"] = "60"
+                 HengeLog.log("tuning", "HV_HZ capped to 60 for this \(Device.maxDisplayRefreshHz) Hz display")
+diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
+--- a/ios/Henge/Hardware.swift
++++ b/ios/Henge/Hardware.swift
+@@ -178,6 +178,18 @@
+     private static var wanted = false
+     private static var patched: Set<ObjectIdentifier> = []
+     static var isWanted: Bool { wanted }
++    static weak var guestWindow: UIWindow?
++    static var relativeInput: Bool {
++        guard wanted else { return false }
++        if !Device.isPad { return true }
++        guard let scene = guestWindow?.windowScene else { return isLocked }
++        return scene.activationState == .foregroundActive && scene.pointerLockState?.isLocked == true
++    }
++    static func updateGuestLock() {
++        guard wanted, guestWindow?.windowScene?.activationState == .foregroundActive else { return }
++        set(true)
++    }
++
+     static var isLocked: Bool {
+         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+         return scenes.contains { $0.pointerLockState?.isLocked == true }
+@@ -185,7 +197,8 @@
+ 
+     static func set(_ on: Bool) {
+         wanted = on
+-        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
++        if !on { HardwareMouse.shared.releaseButtons() }
++        let windows = guestWindow.map { [$0] } ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+         for window in windows {
+             var vc = window.rootViewController
+             while let current = vc {
+@@ -262,6 +275,7 @@
+         GCMouse.mice().forEach(attach)
+         observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] note in
+             if let mouse = note.object as? GCMouse { self?.attach(mouse) }
++            PointerLock.updateGuestLock()
+         })
+         observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidDisconnect, object: nil, queue: .main) { [weak self] note in
+             guard let self, let mouse = note.object as? GCMouse else { return }
+@@ -269,6 +283,9 @@
+             self.mice.removeAll { $0 === mouse }
+         })
+         observers.append(NotificationCenter.default.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { note in
++            HardwareMouse.shared.releaseButtons()
++            HardwareMouse.shared.discardPendingMoves()
++            henge_vm_absolute_cancel()
+             let scene = note.userInfo?[UIPointerLockState.sceneUserInfoKey] as? UIScene
+             let locked = scene?.pointerLockState?.isLocked ?? false
+             HengeLog.log("input", "pointer lock: \(locked ? "on" : "off")")
+@@ -326,6 +343,7 @@
+ 
+     /// GameController's Y runs upward. Deliver deltas directly without buffering or smoothing lag.
+     private func moved(_ dx: Float, _ dy: Float) {
++        guard PointerLock.relativeInput else { return }
+         let now = CACurrentMediaTime()
+         let dtMs = lastMoveTime > 0 ? Int(((now - lastMoveTime) * 1000.0).rounded()) : -1
+         lastMoveTime = now
+@@ -347,6 +365,7 @@
+     }
+ 
+     private func button(_ physicalButton: Int32, _ pressed: Bool) {
++        guard PointerLock.relativeInput else { return }
+         guard let guestButton = buttons.event(physicalButton, pressed: pressed) else { return }
+         let now = CACurrentMediaTime()
+         let sinceMoveMs = lastMoveTime > 0 ? Int(((now - lastMoveTime) * 1000.0).rounded()) : -1
+@@ -400,6 +419,7 @@
+     /// `GCMouseInput.scroll` reports `(dpad, xValue, yValue)` where `xValue` is horizontal and
+     /// `yValue` is vertical. `henge_vm_mouse_scroll(dx, dy)` forwards both axes over USB HID.
+     private func scrolled(_ xValue: Float, _ yValue: Float) {
++        guard PointerLock.relativeInput else { return }
+         guard xValue.isFinite, yValue.isFinite else { return }
+ 
+         let xChanged = xValue != lastScrollX
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -529,6 +529,12 @@
+     hv_vm_absolute_pointer(px, py, buttons);
+     pthread_rwlock_unlock(&api_lock);
+ }
++void henge_vm_touch_panel(int enabled, const uint8_t *frame) {
++    if (!lock_running()) return;
++    HvVmapple *b = hv_vm_board();
++    if (b && b->usb) hv_xhci_panel(b->usb, enabled, frame);
++    pthread_rwlock_unlock(&api_lock);
++}
+ void henge_vm_absolute_cancel(void) {
+     if (!lock_running()) return;
+     hv_vm_absolute_cancel();
+@@ -538,6 +544,11 @@
+     /* vm.c serializes this with unpublishing the old display before free.
+        Main-thread layer detachment need not wait for disk/GPU teardown. */
+     hv_vm_set_display_layer(layer);
++}
++void henge_vm_display_tick(void) {
++    if (state != 1 || pthread_rwlock_tryrdlock(&api_lock) != 0) return;
++    if (state == 1) hv_pvg_lite_tick(hv_vm_board()->pvg);
++    pthread_rwlock_unlock(&api_lock);
+ }
+ uint64_t henge_vm_gpu_frames(void) {
+     if (!lock_running()) return 0;
+diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -119,6 +119,9 @@
+ void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
+ void henge_vm_touch_button(int down); /* the pad's full press (a click) */
+ void henge_vm_absolute_pointer(int px, int py, int buttons); /* 0..32767 absolute touch pointer */
++void henge_vm_touch_panel(int enabled, const uint8_t *frame);
++void henge_vm_display_tick(void);
++uint64_t henge_vm_presented_frames(void);
+ void henge_vm_absolute_cancel(void);
+ /* Where the guest has its pointer, in display pixels. 0, or -1 before it has one. */
+ int henge_vm_pointer(int *x, int *y);
+diff --git a/ios/Henge/PanelContacts.swift b/ios/Henge/PanelContacts.swift
+new file mode 100644
+--- /dev/null
++++ b/ios/Henge/PanelContacts.swift
+@@ -0,0 +1,94 @@
++import UIKit
++
++// Consecutive reports carry active fingers plus explicit lift and out-of-range
++// transitions. IDs never depend on the order in which UIKit enumerates a set.
++struct PanelContacts {
++    private struct Finger {
++        var id: Int
++        var point: CGPoint
++        var start: CGPoint
++    }
++    private var live: [ObjectIdentifier: Finger] = [:]
++    private var origin = CGPoint.zero
++    private var t0: TimeInterval = 0
++    private var peak = 0
++    private var moved = false
++    private var scan = 0
++    private var rect = CGRect.zero
++
++    mutating func update(_ touches: Set<UITouch>, phase: Int, view: UIView, screen: CGRect) -> Bool {
++        guard screen.width > 0, screen.height > 0 else { releaseAll(); return false }
++        if screen != rect { releaseAll(); rect = screen }
++        if live.isEmpty {
++            t0 = ProcessInfo.processInfo.systemUptime
++            peak = 0
++            moved = false
++        }
++        var lift = Set<Int>()
++        var changed = false
++        for touch in touches {
++            let token = ObjectIdentifier(touch)
++            let p = touch.location(in: view)
++            guard p.x.isFinite && p.y.isFinite else { continue }
++            if phase == 0, live[token] == nil, screen.contains(p),
++               let id = (1...9).first(where: { id in !live.values.contains(where: { $0.id == id }) }) {
++                if live.isEmpty { origin = p }
++                live[token] = Finger(id: id, point: p, start: p)
++            }
++            guard var contact = live[token] else { continue }
++            contact.point = p
++            if hypot(p.x - contact.start.x, p.y - contact.start.y) > 20 { moved = true }
++            live[token] = contact
++            if phase == 2 { lift.insert(contact.id) }
++            changed = true
++        }
++        guard changed else { return false }
++        peak = max(peak,live.count)
++        transmit(lift)
++        if !lift.isEmpty {
++            live = live.filter { !lift.contains($0.value.id) }
++            if live.isEmpty && peak == 4 && !moved && ProcessInfo.processInfo.systemUptime - t0 < 0.65 {
++                return true
++            }
++        }
++        return false
++    }
++
++    mutating func releaseAll() {
++        guard !live.isEmpty else { return }
++        transmit(Set(live.values.map(\.id)))
++        live.removeAll()
++    }
++
++    private mutating func transmit(_ lift: Set<Int>) {
++        let contacts = live.values.sorted { $0.id < $1.id }
++        var bytes = [UInt8](repeating: 0, count: 64)
++        bytes[0] = 1
++        for i in 0..<10 { bytes[2+i*6] = UInt8(200+i) }
++        func put(_ offset: Int, _ value: Int) {
++            bytes[offset] = UInt8(truncatingIfNeeded: value)
++            bytes[offset+1] = UInt8(truncatingIfNeeded: value >> 8)
++        }
++        func slot(_ index: Int, _ id: Int, _ p: CGPoint, _ bits: UInt8) {
++            let off = 1+index*6
++            let xy = SillTouchEngine.absolutePoint(location: p, in: rect, fallbackSize: rect.size)
++            bytes[off] = bits
++            bytes[off+1] = UInt8(id)
++            put(off+2, Int(xy.x))
++            put(off+4, Int(xy.y))
++        }
++        for (i,f) in contacts.enumerated() { slot(i,f.id,f.point,lift.contains(f.id) ? 6 : 7) }
++        // A proximity-only contact lets the HID stack group single touches as a hand.
++        slot(contacts.count, 100, origin, 6)
++        bytes[63] = UInt8(contacts.count+1)
++        scan = max(scan+1, Int(ProcessInfo.processInfo.systemUptime*10_000))
++        put(61,scan)
++        bytes.withUnsafeBufferPointer { henge_vm_touch_panel(1,$0.baseAddress) }
++        if lift.isEmpty { return }
++        for (i,f) in contacts.enumerated() where lift.contains(f.id) { bytes[1+i*6] = 4 }
++        if contacts.count == lift.count { bytes[1+contacts.count*6] = 4 }
++        scan += 1
++        put(61,scan)
++        bytes.withUnsafeBufferPointer { henge_vm_touch_panel(1,$0.baseAddress) }
++    }
++}
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -47,7 +47,11 @@
+     @State private var controlsHidden = false
+     @State private var showRevealHint = false
+     @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
+-    @State private var pointerRefused = false
++    @State private var nativeTouch = false
++    @State private var presentedFPS = 0
++    @State private var hostHz = 0
++    @AppStorage("henge.showFrameMeter") private var showFrameMeter = false
++
+     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
+     @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
+     /// Once per install: macOS's moving wallpapers and aerial screen saver are video, decoded by the emulated
+@@ -65,7 +69,7 @@
+ 
+ 
+     private var touchMode: TrackpadTouchMode {
+-        TrackpadTouchMode(rawValue: touchModeRaw) ?? .trackpad
++        nativeTouch ? .nativePanel : (TrackpadTouchMode(rawValue: touchModeRaw) ?? .trackpad)
+     }
+ 
+     private var systemIMEBinding: Binding<Bool> {
+@@ -184,15 +188,19 @@
+                         floatingControls(layout)
+                             .zIndex(10)
+                     }
+-                    if pointerRefused && !showRevealHint {
+-                        Label(L10n.text("Set iDream to full screen to pass trackpad or mouse input to the virtual Mac"), systemImage: "cursorarrow.rays")
+-                            .font(.system(size: 15, weight: .medium))
+-                            .foregroundStyle(.white)
+-                            .padding(.horizontal, 18).padding(.vertical, 12)
+-                            .deskGlass(in: Capsule())
+-                            .position(x: full.width / 2, y: insets.top + 40)
+-                            .transition(.opacity)
+-                            .allowsHitTesting(false)
++                    if (showFrameMeter || nativeTouch) && !controlsHidden && !showRevealHint && Device.isPad {
++                        VStack(alignment: .leading, spacing: 4) {
++                            if nativeTouch { Label("USB Touch", systemImage: "hand.draw.fill") }
++                            if showFrameMeter {
++                                Text("\(hostHz) Hz link Â· \(presentedFPS) FPS").monospacedDigit()
++                                Text(PointerLock.relativeInput ? "Pointer locked" : "Pointer follows iPad")
++                            }
++                        }
++                        .font(.caption.weight(.medium)).foregroundStyle(.white)
++                        .padding(10).background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 12))
++                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
++                        .padding(.leading, 16).padding(.bottom, insets.bottom + 16)
++                        .allowsHitTesting(false)
+                     }
+                     if showRevealHint {
+                         Label(L10n.text("Tap with four fingers to show the toolbar"), systemImage: "hand.tap")
+@@ -204,7 +212,7 @@
+                             .transition(.opacity)
+                             .allowsHitTesting(false)
+                     }
+-                    if showWallpaperTip && !showRevealHint && !pointerRefused {
++                    if showWallpaperTip && !showRevealHint && !nativeTouch {
+                         Label(L10n.text("Tip: Switch to a solid static wallpaper and set Screen Saver to \"Never\" in macOS System Settings for noticeably smoother performance."), systemImage: "speedometer")
+                             .font(.system(size: 15, weight: .medium))
+                             .foregroundStyle(.white)
+@@ -238,12 +246,6 @@
+             .animation(.easeInOut(duration: 0.22), value: controlsHidden)
+             .animation(.easeInOut(duration: 0.25), value: showRevealHint)
+             .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
+-            .onReceive(NotificationCenter.default.publisher(for: UIPointerLockState.didChangeNotification)) { _ in
+-                pointerRefused = PointerLock.refused
+-            }
+-            .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidConnect)) { _ in
+-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pointerRefused = PointerLock.refused }
+-            }
+             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
+                 toggleControlsFromGesture()
+             }
+@@ -268,6 +270,7 @@
+             guard phase != .active else {
+                 display.refresh()
+                 InstantResume.cameBack(currentMac)
++                if !pointerNeeded { PointerLock.updateGuestLock() }
+                 return
+             }
+             HardwareKeys.releaseAll()
+@@ -275,6 +278,7 @@
+             HardwareMouse.shared.releaseButtons()
+             henge_vm_absolute_cancel()
+             VolumeClicks.shared.releaseButtons()
++            NotificationCenter.default.post(name: Trackpad.panelCancel, object: nil)
+             if phase == .inactive { InstantResume.pause() }
+             if phase == .background && bootRAM > 0 { InstantResume.suspend(currentMac, ramMB: bootRAM, cpus: bootCPUs) }
+         }
+@@ -295,6 +299,7 @@
+         }
+         .onDisappear {
+             UIApplication.shared.isIdleTimerDisabled = false
++            henge_vm_touch_panel(0, nil)
+             zoomFollowing?.cancel()
+             StickyKeys.shared.releaseAll()
+             HardwareKeys.releaseAll()
+@@ -427,7 +432,7 @@
+         return VStack(spacing: 0) {
+             ZStack {
+                 Trackpad(
+-                    touchMode: touchMode,
++                    touchMode: nativeTouch ? .trackpad : touchMode,
+                     pointerSpeed: mouseSpeed,
+                     scrollSpeed: scrollSpeed,
+                     reverseScrolling: reverseScrolling,
+@@ -492,7 +497,9 @@
+ 
+     private func selectTouchMode(_ mode: TrackpadTouchMode) {
+         guard touchMode != mode else { return }
+-        touchModeRaw = mode.rawValue
++        nativeTouch = mode == .nativePanel
++        if !nativeTouch { touchModeRaw = mode.rawValue }
++        if nativeTouch { henge_vm_touch_panel(1, nil) }
+         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+     }
+ 
+@@ -510,6 +517,9 @@
+                 label: "Direct Touch Pointer",
+                 onGlass: onGlass
+             )
++            if Device.isPad {
++                modeSegment(mode: .nativePanel, symbol: "hand.draw.fill", label: "Native USB Touch", onGlass: onGlass)
++            }
+         }
+         .padding(3)
+         .background(onGlass ? Color.white.opacity(0.12) : Desk.raised, in: Capsule())
+@@ -683,6 +693,13 @@
+     private var details: some View {
+         NavigationStack {
+             List {
++                Section("Input & Display") {
++                    Toggle("Show frame rate", isOn: $showFrameMeter)
++                    LabeledContent("Display link", value: "\(hostHz) Hz")
++                    LabeledContent("Metal presentations", value: "\(presentedFPS) FPS")
++                    Text("For Native USB Touch, launch Touch Link inside macOS 27.3 first. Then tap the drawing hand in the toolbar. Switch back to the pointer to disconnect.")
++                        .font(.footnote).foregroundStyle(.secondary)
++                }
+                 Section(phase) {
+                     let ramText = bootRAM % 1024 == 0
+                         ? "\(bootRAM / 1024) GB"
+@@ -1028,6 +1045,9 @@
+         var lastTime = ProcessInfo.processInfo.systemUptime
+         var lastGPUSample = lastTime
+         var lastGPUFrames = henge_vm_gpu_frames()
++        var meterTime = lastTime
++        var meterFrames = henge_vm_presented_frames()
++        var meterTicks = GuestRefresh.ticks
+         var tick = 0
+         while !Task.isCancelled {
+             state = henge_vm_state()
+@@ -1058,6 +1078,17 @@
+             }
+             tick += 1
+             let report = tick % 10 == 0
++            let sampled = ProcessInfo.processInfo.systemUptime
++            let seconds = max(sampled - meterTime, 0.001)
++            let total = henge_vm_presented_frames()
++            let ticks = GuestRefresh.ticks
++            if seconds > 0.4 {
++                presentedFPS = Int((Double(total &- meterFrames) / seconds).rounded())
++                hostHz = Int((Double(ticks &- meterTicks) / seconds).rounded())
++                meterFrames = total
++                meterTicks = ticks
++                meterTime = sampled
++            }
+             if showDetails || report {
+                 let now = ProcessInfo.processInfo.systemUptime, blocks = henge_vm_blocks()
+                 let rate = Double(blocks &- lastBlocks) / max(now - lastTime, 0.001)
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -21,7 +21,8 @@
+     @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
+     @AppStorage(PhysicalMouseButtons.swapKey) private var swapMouseButtons = false
+     @AppStorage(TrackpadTouchMode.storageKey) private var sillTouchMode = TrackpadTouchMode.trackpad.rawValue
+-    @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
++    @AppStorage(EngineTuning.refreshKey) private var refreshRate = Device.maxDisplayRefreshHz
++    @AppStorage("henge.showFrameMeter") private var showFrameMeter = false
+     @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = false
+     @AppStorage(EngineTuning.pCoreQosKey) private var pCoreQos = false
+     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
+@@ -156,6 +157,7 @@
+                     .pickerStyle(.segmented)
+                     Toggle(L10n.text("Boost Virtual CPU Scheduling Priority"), isOn: $pCoreQos)
+                     Toggle(L10n.text("Faster Virtual Disk Writes"), isOn: $fastFlush)
++                    Toggle("Show frame rate", isOn: $showFrameMeter)
+                     Toggle(L10n.text("Faster Idle Wakeup (Slightly Higher Power Use)"), isOn: $wfiSpin)
+                     Toggle(L10n.text("Superblocks Translation Optimization (Experimental)"), isOn: $superblocks)
+                     Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
+@@ -174,7 +176,7 @@
+                     }
+                     .help(L10n.text("Preserves code cache capacity and active blocks; applies on next Mac boot."))
+                     .accessibilityIdentifier("jit-compact-metadata-toggle")
+-                    Text(L10n.text("30 Hz saves power, 60 Hz is smoothest (non-120 Hz devices cap at 60 Hz). Changes apply on next Mac boot."))
++                    Text(L10n.text("120 Hz requests ProMotion on supported displays. Actual FPS depends on guest load and iPadOS. Restart the Mac after a change."))
+                         .font(.footnote).foregroundStyle(.secondary)
+                 }
+                 .listRowBackground(Desk.card)
+diff --git a/ios/Henge/SillTouchEngine.swift b/ios/Henge/SillTouchEngine.swift
+--- a/ios/Henge/SillTouchEngine.swift
++++ b/ios/Henge/SillTouchEngine.swift
+@@ -4,6 +4,7 @@
+ enum TrackpadTouchMode: String, CaseIterable, Identifiable {
+     case trackpad
+     case directPointer
++    case nativePanel
+ 
+     static let storageKey = "henge.trackpad.sillTouchMode"
+     var id: String { rawValue }
+diff --git a/ios/Henge/Trackpad.swift b/ios/Henge/Trackpad.swift
+--- a/ios/Henge/Trackpad.swift
++++ b/ios/Henge/Trackpad.swift
+@@ -10,6 +10,7 @@
+ struct Trackpad: UIViewRepresentable {
+     /// Four fingers tapped or held together: the session toggles its floating controls.
+     static let revealTap = Notification.Name("henge.trackpad.revealTap")
++    static let panelCancel = Notification.Name("henge.panel.cancel")
+ 
+     var touchMode: TrackpadTouchMode = .trackpad
+     var screenRect: CGRect = .zero
+@@ -41,6 +42,10 @@
+         private static let clickPulseDuration: TimeInterval = 0.020
+ 
+         private let engine = SillTouchEngine(mode: .trackpad)
++        private var panelActive = false
++        private var panelTouches = PanelContacts()
++        private var pointerButtons: Int32 = 0
++
+         private var holdTimer: Timer?
+         private var fourFingerHoldTimer: Timer?
+         private var pendingClickReleaseTimer: Timer?
+@@ -62,6 +67,17 @@
+             isMultipleTouchEnabled = true
+             backgroundColor = .clear
+             addInteraction(UIPointerInteraction(delegate: self))
++            let hover = UIHoverGestureRecognizer(target: self, action: #selector(pointed(_:)))
++            hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
++            addGestureRecognizer(hover)
++            let wheel = UIPanGestureRecognizer(target: self, action: #selector(wheelMoved(_:)))
++            wheel.allowedScrollTypesMask = .all
++            wheel.allowedTouchTypes = []
++            wheel.cancelsTouchesInView = false
++            addGestureRecognizer(wheel)
++            NotificationCenter.default.addObserver(self, selector: #selector(cancelPanel), name: Trackpad.panelCancel, object: nil)
++            NotificationCenter.default.addObserver(self, selector: #selector(cancelPointer), name: UIPointerLockState.didChangeNotification, object: nil)
++
+         }
+ 
+         /// Over the Mac there is only the Mac's pointer, if iPadOS hasn't locked its own away.
+@@ -70,10 +86,77 @@
+         required init?(coder: NSCoder) { fatalError("made in code") }
+ 
+         func setTouchMode(_ mode: TrackpadTouchMode) {
++            if panelActive != (mode == .nativePanel) {
++                flushPendingClickRelease()
++                cancelPanel()
++                cancelPointer()
++                panelActive = mode == .nativePanel
++                if !panelActive { henge_vm_touch_panel(0,nil) }
++            }
+             let result = engine.switchMode(to: mode, tsMs: SillTouchEngine.ms(ProcessInfo.processInfo.systemUptime))
+             if result.cancelHoldTimer { cancelHold() }
+             if result.cancelFourFingerHoldTimer { cancelFourFingerHold() }
+             execute(result.actions)
++        }
++
++        override func didMoveToWindow() {
++            super.didMoveToWindow()
++            guard let window else { cancelPanel(); cancelPointer(); return }
++            if screenRect.width > 1 {
++                PointerLock.guestWindow = window
++                DispatchQueue.main.async { PointerLock.updateGuestLock() }
++            }
++        }
++
++        @objc private func cancelPanel() {
++            if panelActive { panelTouches.releaseAll() }
++        }
++        @objc private func cancelPointer() {
++            if pointerButtons != 0 { henge_vm_absolute_cancel() }
++            pointerButtons = 0
++        }
++        private var mappedPointer: Bool {
++            Device.isPad && PointerLock.isWanted && !PointerLock.relativeInput &&
++                window?.windowScene?.activationState == .foregroundActive && screenRect.width > 1
++        }
++        private func sendPoint(_ p: CGPoint, _ buttons: Int32) {
++            let at = SillTouchEngine.absolutePoint(location: p, in: screenRect, fallbackSize: bounds.size)
++            henge_vm_absolute_pointer(at.x, at.y, buttons)
++        }
++        @objc private func pointed(_ g: UIHoverGestureRecognizer) {
++            guard mappedPointer, g.state == .began || g.state == .changed else { return }
++            let point = g.location(in: self)
++            if screenRect.contains(point) { sendPoint(point, pointerButtons) }
++        }
++        @objc private func wheelMoved(_ g: UIPanGestureRecognizer) {
++            let d = g.translation(in: self)
++            g.setTranslation(.zero, in: self)
++            guard mappedPointer, screenRect.contains(g.location(in: self)), g.numberOfTouches == 0 else { return }
++            let gain = CGFloat(scrollSpeed * (reverseScrolling ? 1.0 : -1.0))
++            func steps(_ x: CGFloat) -> Int32 {
++                if x == 0 { return 0 }
++                return Int32(max(-100,min(100,(x * gain).rounded(.awayFromZero))))
++            }
++            henge_vm_mouse_scroll(steps(d.x),steps(d.y))
++        }
++
++        private func route(_ touches: Set<UITouch>, event: UIEvent?, phase: Int) -> Bool {
++            if let mouse = touches.first(where: { $0.type == .indirectPointer }), mappedPointer {
++                let p = mouse.location(in: self)
++                if phase >= 2 { pointerButtons = 0 }
++                else if phase == 0 {
++                    let mask = event?.buttonMask ?? []
++                    pointerButtons = mask.contains(.secondary) ? 2 : (mask.rawValue & 4 != 0 ? 4 : 1)
++                }
++                sendPoint(p, pointerButtons)
++            }
++            guard panelActive else { return false }
++            if phase == 3 { cancelPanel(); return true }
++            let fingers = touches.filter { $0.type == .direct || $0.type == .pencil }
++            guard !fingers.isEmpty else { return true }
++            let toggle = panelTouches.update(fingers, phase: phase, view: self, screen: screenRect)
++            if toggle { onToggleHud?() }
++            return true
+         }
+ 
+         private func makeSamples(_ touches: Set<UITouch>) -> [SillTouchSample] {
+@@ -89,6 +172,7 @@
+         }
+ 
+         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
++            if route(touches, event: event, phase: 0) { return }
+             let samples = makeSamples(touches)
+             guard !samples.isEmpty else { return }
+             flushPendingClickRelease()
+@@ -111,6 +195,7 @@
+         }
+ 
+         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
++            if route(touches, event: event, phase: 1) { return }
+             let samples = makeSamples(touches)
+             guard !samples.isEmpty else { return }
+             let ts = event?.timestamp ?? samples[0].timestamp
+@@ -130,10 +215,12 @@
+         }
+ 
+         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
++            if route(touches, event: event, phase: 2) { return }
+             endTouches(touches)
+         }
+ 
+         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
++            if route(touches, event: event, phase: 3) { return }
+             endTouches(touches)
+         }
+ 

@@ -1,8 +1,8 @@
-# Unofficial disk write ordering test. This changes storage only.
+# Unofficial input and display test on top of the disk ordering patch.
 # GPL-3.0. Corresponding sources are the two public revisions below,
 # the patch in this repository and the build commands in this workflow.
 # Use a clean macOS shutdown before switching builds. Snapshots are build-specific.
-name: iDream disk ordering test
+name: iDream native touch and display test
 on:
   workflow_dispatch:
 
@@ -21,7 +21,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-269-DiskTest.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-270-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -56,13 +56,19 @@ jobs:
           git diff --check
           git diff --stat
           test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
+          echo 'f2c045be55884ba8d6af09a3fb55b274d0ec33bafde22a925e8877b89f84127c  ../Recipe/input.patch' | shasum -a 256 -c -
+          git apply --check ../Recipe/input.patch
+          git apply --whitespace=error ../Recipe/input.patch
+          git diff --check
+          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{SessionView,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine}.swift
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 269' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 270' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
-          plutil -replace CFBundleDisplayName -string "iDream Disk Test" ios/Henge/Info.plist
+          plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
+          plutil -replace CFBundleDisplayName -string "iDream Touch" ios/Henge/Info.plist
       - name: Set up XcodeGen and build tools
         run: |
           set -euo pipefail
@@ -121,7 +127,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 269
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 270
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo -verify_arch arm64 "$APP/Henge"
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
@@ -131,8 +137,48 @@ jobs:
       - name: Upload test IPA
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: iDream-DiskTest
+          name: iDream-Touch
           path: out/*.ipa
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+  helper:
+    if: github.event.repository.private == false
+    runs-on: xcode-27
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - name: Check out guest helper
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build standalone display binding utility for macOS
+        run: |
+          set -euo pipefail
+          app="Touch Link.app"
+          mkdir -p "$app/Contents/MacOS"
+          plist="$app/Contents/Info.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert CFBundleIdentifier -string org.idream.touchlink "$plist"
+          plutil -insert CFBundleName -string "Touch Link" "$plist"
+          plutil -insert CFBundlePackageType -string APPL "$plist"
+          plutil -insert CFBundleExecutable -string TouchLink "$plist"
+          plutil -insert CFBundleShortVersionString -string 1.0 "$plist"
+          plutil -insert CFBundleVersion -string 270 "$plist"
+          plutil -insert LSMinimumSystemVersion -string 27.0 "$plist"
+          plutil -insert NSHighResolutionCapable -bool YES "$plist"
+          plutil -insert NSPrincipalClass -string NSApplication "$plist"
+          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=27.0 -O2 -fobjc-arc -fblocks -Wall -Wextra -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit -framework QuartzCore TouchLink.m -o "$app/Contents/MacOS/TouchLink"
+          codesign --force --sign - --timestamp=none "$app"
+          codesign --verify --strict --verbose=2 "$app"
+          ditto -c -k --keepParent "$app" Touch-Link-270.zip
+          shasum -a 256 Touch-Link-270.zip
+      - name: Upload guest helper
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Touch-Link
+          path: Touch-Link-270.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
