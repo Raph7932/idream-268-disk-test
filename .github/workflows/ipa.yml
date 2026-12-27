@@ -34,7 +34,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-270-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-271-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -69,7 +69,7 @@ jobs:
           git diff --check
           git diff --stat
           test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
-          echo '5e8c1db00ac7861f8f321df7cf90e9a2114e84e60f4890669a63c17c4d4dee06  ../Recipe/input.patch' | shasum -a 256 -c -
+          echo '92bafc32880a274f266848f6977c1ed148ed2c8489187f08443e1681fe670707  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
           git diff --check
@@ -88,11 +88,34 @@ jobs:
           PY
             plutil -insert IDreamCompatibilitySDK -bool true ios/Henge/Info.plist
           fi
-          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{SessionView,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine,ExternalMacDisplay,LegacyExternalDisplay}.swift
+          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{HengeApp,MacSessionPresenter,SessionView,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine,ExternalMacDisplay,LegacyExternalDisplay}.swift
+          {
+            echo 'import SwiftUI'
+            echo 'enum Device { static let isPad = true }'
+            sed -n '/^    private struct Layout {/,/^    }$/p' ios/Henge/SessionView.swift | sed 's/private struct Layout/struct Layout/'
+            cat <<'SWIFT'
+          for aspect in [CGFloat(4)/3, CGFloat(16)/9, CGFloat(1.6)] {
+              for size in [CGSize(width: 1366, height: 1024), CGSize(width: 1024, height: 768)] {
+                  for protect in [false,true] {
+                      for toolbar in [false,true] {
+                          let l = Layout(full: size, insets: EdgeInsets(), landscape: true, zoomed: false, typing: false, centre: .zero, aspect: aspect, protect: protect, toolbar: toolbar)
+                          precondition(l.screen.minY >= (protect ? 40 : 0))
+                          precondition(l.screen.maxY <= size.height + 0.001)
+                          precondition(abs(l.screen.width/l.screen.height - aspect) < 0.0001)
+                          precondition(l.touch.size == size)
+                          if toolbar { precondition(l.barY! + 28 <= l.screen.minY) }
+                      }
+                  }
+              }
+          }
+          print("PASS 24 desktop geometry cases")
+          SWIFT
+          } > "$RUNNER_TEMP/Geometry.swift"
+          xcrun swift "$RUNNER_TEMP/Geometry.swift"
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 270' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 271' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -155,7 +178,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 270
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 271
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"

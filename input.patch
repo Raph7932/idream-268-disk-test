@@ -12,7 +12,7 @@ diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
      HvMachine *m;
      HvGic *gic;
      int gfx_irq, iosfc_irq;
-@@ -731,24 +735,29 @@
+@@ -731,26 +735,41 @@
  }
  
  /* Device work no doorbell took care of: a channel that had to wait for another one's work. */
@@ -21,6 +21,11 @@ diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
 -   draws. Sent at the mode's rate while asked for. */
 +/* A physical display tick can wake an idle CPU. Only the device thread touches
 +   guest memory. Missed frames are coalesced, never replayed as a burst. */
++static _Atomic uint64_t guest_pulses;
++uint64_t henge_vm_guest_pulses(void) {
++    return atomic_load_explicit(&guest_pulses, memory_order_relaxed);
++}
++
 +void hv_pvg_lite_tick(HvPvgLite *p) {
 +    if (!p || !p->link_driven || !atomic_load_explicit(&p->wants_tick,memory_order_relaxed)) return;
 +    if (!atomic_exchange_explicit(&p->display_tick,1,memory_order_release))
@@ -43,6 +48,10 @@ diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
 -    if (now < next) return;
 -    next = now + period;
 +    if ((!p->link_driven && !p->blank_period) || !p->display_pa) return;
++    // Avoid translating the display page on every CPU poll between refreshes.
++    // Recheck the guest mask before delivery. Keep polling while disarmed.
++    if (p->link_driven && atomic_load_explicit(&p->wants_tick,memory_order_relaxed) &&
++        !atomic_load_explicit(&p->display_tick,memory_order_relaxed)) return;
 +    uint8_t *d = hv_phys_ptr(p->m,p->display_pa,0x4000);
 +    int wants = d && (__atomic_load_n((uint32_t *)(d + 0x104),__ATOMIC_ACQUIRE) & 8);
 +    if (p->link_driven) {
@@ -58,8 +67,11 @@ diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
 +    }
      __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
      p->vblanks++;
++    atomic_fetch_add_explicit(&guest_pulses, 1, memory_order_relaxed);
      hv_gicv3_pend(p->gic, p->gfx_irq);
-@@ -819,6 +828,16 @@
+ }
+ 
+@@ -819,6 +838,16 @@
  
  HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
      HvPvgLite *p = calloc(1, sizeof *p);
@@ -90,11 +102,18 @@ diff --git a/devices/pvg_lite.h b/devices/pvg_lite.h
 diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
 --- a/devices/pvg_metal.m
 +++ b/devices/pvg_metal.m
-@@ -18,6 +18,11 @@
+@@ -18,6 +18,18 @@
  #include <sys/utsname.h>
  
  /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
 +/* Count only drawables that reached a presentation, including cursor updates. */
++static _Atomic uint64_t guest_swaps, drawable_wait_us;
++uint64_t henge_vm_guest_swaps(void) {
++    return atomic_load_explicit(&guest_swaps, memory_order_relaxed);
++}
++uint64_t henge_vm_drawable_wait_us(void) {
++    return atomic_load_explicit(&drawable_wait_us, memory_order_relaxed);
++}
 +static _Atomic uint64_t hv_shown;
 +uint64_t henge_vm_presented_frames(void) {
 +    return atomic_load_explicit(&hv_shown,memory_order_relaxed);
@@ -102,7 +121,56 @@ diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
  static _Atomic int hv_cursor_scale_val = 0;
  static _Atomic int hv_cursor_sharp_val = -1;
  
-@@ -2743,6 +2748,10 @@
+@@ -219,6 +231,9 @@
+     os_unfair_lock screen_lock; /* what to show, and the pointer as the presenter reads it */
+     id<MTLTexture> screen_tex;
+     BOOL screen_half, screen_dirty, presenter_running;
++    BOOL sampled_cursor;
++    uint32_t sampled_where;
++    uint8_t sampled_visible;
+     BOOL drawable_retry_pending;
+     double drawable_retry_cooldown; /* fresh work coalesces one wake at its expiry */
+     uint64_t screen_requests; /* fresh frames/cursor changes, not automatic retries */
+@@ -2637,7 +2652,11 @@
+             target.drawableSize = want;
+             [CATransaction commit];
+         }
++        double wait_start = now_seconds();
+         id<CAMetalDrawable> drawable = [target nextDrawable]; /* the wait is here */
++        double wait_elapsed = now_seconds() - wait_start;
++        if (wait_elapsed > 0)
++            atomic_fetch_add_explicit(&drawable_wait_us, (uint64_t)(wait_elapsed * 1e6), memory_order_relaxed);
+         if (!drawable) {
+             os_unfair_lock_lock(&screen_lock);
+             screen_dirty = YES;
+@@ -2674,8 +2693,14 @@
+         os_unfair_lock_lock(&screen_lock);
+         tex = screen_tex, half = screen_half, ctex = cursor_tex, shown = cursor_shown;
+         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
++        const uint8_t *cursor_page = hv_pvg_lite_display_page(lite);
++        uint32_t cursor_xy = cursor_page ? __atomic_load_n((const uint32_t *)(cursor_page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
++        uint8_t cursor_flag = cursor_page ? __atomic_load_n(cursor_page + 0xe04, __ATOMIC_ACQUIRE) : 0;
+         BOOL same_target = layer_generation == generation && layer == target;
+         BOOL same_size = screen_w == W && screen_h == H;
++        sampled_cursor = same_target && same_size && cursor_page;
++        sampled_where = cursor_xy;
++        sampled_visible = cursor_flag;
+         if (same_target && same_size) {
+             screen_dirty = NO;
+             drawable_retry_deadline = 0;
+@@ -2703,9 +2728,8 @@
+             [e setFragmentBytes:&half_mode length:sizeof half_mode atIndex:0];
+         }
+         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+-        const uint8_t *page = hv_pvg_lite_display_page(lite);
+-        uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
+-        if (ctex && where != 0xffffffff && (shown || page[0xe04])) {
++        uint32_t where = cursor_xy;
++        if (ctex && where != 0xffffffff && (shown || cursor_flag)) {
+             const float scale = cursor_scale();
+             float x = (float)(where & 0xffff) - hx * scale, y = (float)(where >> 16) - hy * scale;
+             float cw = cw0 * scale, ch = ch0 * scale;
+@@ -2743,6 +2767,10 @@
          // returned must not be followed by a commit to its old target.
          os_unfair_lock_lock(&screen_lock);
          if (layer_generation == generation && layer == target) {
@@ -113,6 +181,37 @@ diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
              [cb presentDrawable:drawable];
              [cb commit];
              gpu_frames++;
+@@ -2972,6 +3000,7 @@
+                     if (op == 8 && n >= 16) {
+                         uint64_t shown = (uint64_t)args[3] << 32 | args[2];
+                         if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
++                        atomic_fetch_add_explicit(&guest_swaps, 1, memory_order_relaxed);
+                         cp_note_swap(r, shown, args, n);
+                         [r present:shown];
+                     }
+@@ -3018,10 +3047,20 @@
+ void hv_pvg_metal_cursor_moved(HvPvgMetal *m) {
+     if (!m) return;
+     HvReplay *r = (__bridge HvReplay *)m;
+-    if ([r hasDisplayLayer]) { /* no need to queue behind the guest's GPU work */
+-        [r screenChanged];
++    os_unfair_lock_lock(&r->screen_lock);
++    if (r->layer) {
++        const uint8_t *page = hv_pvg_lite_display_page(r->lite);
++        BOOL duplicate = page && r->sampled_cursor &&
++            __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) == r->sampled_where &&
++            __atomic_load_n(page + 0xe04, __ATOMIC_ACQUIRE) == r->sampled_visible;
++        if (r->screen_tex && (!duplicate || r->screen_dirty)) {
++            r->screen_dirty = YES;
++            [r kickPresenter:YES];
++        }
++        os_unfair_lock_unlock(&r->screen_lock);
+         return;
+     }
++    os_unfair_lock_unlock(&r->screen_lock);
+     static _Atomic int queued;
+     if (atomic_exchange(&queued, 1)) return; /* one is already on its way, and it will read the newest position */
+     dispatch_async(r->worker, ^{
 diff --git a/devices/xhci.c b/devices/xhci.c
 --- a/devices/xhci.c
 +++ b/devices/xhci.c
@@ -424,7 +523,17 @@ diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
 diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
 --- a/ios/Henge/Hardware.swift
 +++ b/ios/Henge/Hardware.swift
-@@ -178,6 +178,18 @@
+@@ -171,13 +171,26 @@
+     }
+ }
+ 
+-/// Asks iPadOS to hand the pointer over, so a trackpad or mouse drives only the Mac's pointer. It does
+-/// that only for an app filling the screen. SwiftUI has no way to ask, so the answer is added to the
+-/// class of the window's root view controller, which is who iPadOS asks.
++/// The iPad VM owns a dedicated controller. The original fallback is for other app modes.
+ enum PointerLock {
++    static weak var host: UIViewController?
++    static var captureEnabled = true
      private static var wanted = false
      private static var patched: Set<ObjectIdentifier> = []
      static var isWanted: Bool { wanted }
@@ -432,6 +541,7 @@ diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
 +    static var relativeInput: Bool {
 +        guard wanted else { return false }
 +        if !Device.isPad { return true }
++        if host != nil && (!captureEnabled || guestWindow?.isKeyWindow != true) { return false }
 +        guard let scene = guestWindow?.windowScene else { return isLocked }
 +        return scene.activationState == .foregroundActive && scene.pointerLockState?.isLocked == true
 +    }
@@ -443,17 +553,27 @@ diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
      static var isLocked: Bool {
          let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
          return scenes.contains { $0.pointerLockState?.isLocked == true }
-@@ -185,7 +197,8 @@
+@@ -185,7 +198,18 @@
  
      static func set(_ on: Bool) {
          wanted = on
 -        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
 +        if !on { HardwareMouse.shared.releaseButtons() }
++        if let host {
++            host.setNeedsUpdateOfPrefersPointerLocked()
++            if on {
++                // When a sheet has just closed UIKit may still be completing its transition.
++                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak host] in
++                    if wanted, let host, host === PointerLock.host { host.setNeedsUpdateOfPrefersPointerLocked() }
++                }
++            }
++            return
++        }
 +        let windows = guestWindow.map { [$0] } ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
          for window in windows {
              var vc = window.rootViewController
              while let current = vc {
-@@ -262,6 +275,7 @@
+@@ -262,13 +286,18 @@
          GCMouse.mice().forEach(attach)
          observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] note in
              if let mouse = note.object as? GCMouse { self?.attach(mouse) }
@@ -461,8 +581,9 @@ diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
          })
          observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidDisconnect, object: nil, queue: .main) { [weak self] note in
              guard let self, let mouse = note.object as? GCMouse else { return }
-@@ -269,6 +283,9 @@
+             self.releaseButtons()
              self.mice.removeAll { $0 === mouse }
++            PointerLock.updateGuestLock()
          })
          observers.append(NotificationCenter.default.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { note in
 +            HardwareMouse.shared.releaseButtons()
@@ -471,7 +592,7 @@ diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
              let scene = note.userInfo?[UIPointerLockState.sceneUserInfoKey] as? UIScene
              let locked = scene?.pointerLockState?.isLocked ?? false
              HengeLog.log("input", "pointer lock: \(locked ? "on" : "off")")
-@@ -326,6 +343,7 @@
+@@ -326,6 +355,7 @@
  
      /// GameController's Y runs upward. Deliver deltas directly without buffering or smoothing lag.
      private func moved(_ dx: Float, _ dy: Float) {
@@ -479,7 +600,7 @@ diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
          let now = CACurrentMediaTime()
          let dtMs = lastMoveTime > 0 ? Int(((now - lastMoveTime) * 1000.0).rounded()) : -1
          lastMoveTime = now
-@@ -347,6 +365,7 @@
+@@ -347,6 +377,7 @@
      }
  
      private func button(_ physicalButton: Int32, _ pressed: Bool) {
@@ -487,7 +608,7 @@ diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
          guard let guestButton = buttons.event(physicalButton, pressed: pressed) else { return }
          let now = CACurrentMediaTime()
          let sinceMoveMs = lastMoveTime > 0 ? Int(((now - lastMoveTime) * 1000.0).rounded()) : -1
-@@ -400,6 +419,7 @@
+@@ -400,6 +431,7 @@
      /// `GCMouseInput.scroll` reports `(dpad, xValue, yValue)` where `xValue` is horizontal and
      /// `yValue` is vertical. `henge_vm_mouse_scroll(dx, dy)` forwards both axes over USB HID.
      private func scrolled(_ xValue: Float, _ yValue: Float) {
@@ -495,6 +616,123 @@ diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
          guard xValue.isFinite, yValue.isFinite else { return }
  
          let xChanged = xValue != lastScrollX
+diff --git a/ios/Henge/HengeApp.swift b/ios/Henge/HengeApp.swift
+--- a/ios/Henge/HengeApp.swift
++++ b/ios/Henge/HengeApp.swift
+@@ -63,9 +63,14 @@
+             }
+             .tint(Desk.accentLight)
+             if let running {
+-                SessionView(mac: running) { self.running = nil }
+-                    .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
+-                    .transition(.opacity)
++                if Device.isPad {
++                    MacSessionPresenter(mac: running) { self.running = nil }
++                        .id(running.id)
++                } else {
++                    SessionView(mac: running) { self.running = nil }
++                        .environment(\.colorScheme, .dark)
++                        .transition(.opacity)
++                }
+             }
+         }
+         .background(WindowStyle(style: running != nil ? .dark : appearance.style))
+diff --git a/ios/Henge/MacSessionPresenter.swift b/ios/Henge/MacSessionPresenter.swift
+new file mode 100644
+--- /dev/null
++++ b/ios/Henge/MacSessionPresenter.swift
+@@ -0,0 +1,91 @@
++import SwiftUI
++import UIKit
++import GameController
++
++/// Give UIKit a real full-screen responder for the lifetime of the virtual Mac.
++struct MacSessionPresenter: UIViewControllerRepresentable {
++    let mac: VirtualMac
++    let close: () -> Void
++
++    func makeUIViewController(context: Context) -> Anchor {
++        let anchor = Anchor()
++        anchor.start = { [weak anchor] in
++            let session = MacSessionController()
++            session.modalPresentationStyle = .fullScreen
++            session.isModalInPresentation = true
++            session.modalPresentationCapturesStatusBarAppearance = true
++            session.overrideUserInterfaceStyle = .dark
++            let content = AppLanguageScope {
++                SessionView(mac: mac) { [weak session] in
++                    guard let session, !session.isBeingDismissed else { return }
++                    session.dismiss(animated: false, completion: close)
++                }
++            }
++            session.content = UIHostingController(rootView: AnyView(content))
++            anchor?.session = session
++            anchor?.present(session, animated: false)
++        }
++        return anchor
++    }
++    func updateUIViewController(_ uiViewController: Anchor, context: Context) {}
++    static func dismantleUIViewController(_ anchor: Anchor, coordinator: ()) {
++        anchor.start = nil
++        if let session = anchor.session, !session.isBeingDismissed, session.presentingViewController != nil {
++            session.dismiss(animated: false)
++        }
++    }
++    final class Anchor: UIViewController {
++        var start: (() -> Void)?
++        weak var session: MacSessionController?
++        override func viewDidAppear(_ animated: Bool) {
++            super.viewDidAppear(animated)
++            launchWhenReady()
++        }
++        private func launchWhenReady() {
++            guard let start, viewIfLoaded?.window != nil else { return }
++            if presentedViewController != nil || transitionCoordinator != nil {
++                DispatchQueue.main.asyncAfter(deadline: .now()+0.15) { [weak self] in self?.launchWhenReady() }
++                return
++            }
++            self.start = nil
++            start()
++        }
++    }
++}
++
++final class MacSessionController: UIViewController {
++    var content: UIHostingController<AnyView>!
++    override var prefersStatusBarHidden: Bool { true }
++    override var prefersHomeIndicatorAutoHidden: Bool { false }
++    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
++    override var prefersPointerLocked: Bool {
++        PointerLock.isWanted && PointerLock.captureEnabled &&
++            viewIfLoaded?.window?.isKeyWindow == true && !GCMouse.mice().isEmpty
++    }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        view.backgroundColor = .black
++        PointerLock.host = self
++        addChild(content)
++        content.view.frame = view.bounds
++        content.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
++        view.addSubview(content.view)
++        content.didMove(toParent: self)
++        let center = NotificationCenter.default
++        center.addObserver(self, selector: #selector(refreshPreferences), name: UIWindow.didBecomeKeyNotification, object: nil)
++        center.addObserver(self, selector: #selector(refreshPreferences), name: UIScene.didActivateNotification, object: nil)
++    }
++    override func viewDidAppear(_ animated: Bool) {
++        super.viewDidAppear(animated)
++        refreshPreferences()
++    }
++    @objc private func refreshPreferences() {
++        guard let window = viewIfLoaded?.window, window.isKeyWindow else { return }
++        PointerLock.guestWindow = window
++        setNeedsStatusBarAppearanceUpdate()
++        setNeedsUpdateOfHomeIndicatorAutoHidden()
++        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
++        setNeedsUpdateOfPrefersPointerLocked()
++    }
++}
 diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
 --- a/ios/Henge/Native/henge-vm.c
 +++ b/ios/Henge/Native/henge-vm.c
@@ -526,12 +764,15 @@ diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
 diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
 --- a/ios/Henge/Native/henge-vm.h
 +++ b/ios/Henge/Native/henge-vm.h
-@@ -119,6 +119,9 @@
+@@ -119,6 +119,12 @@
  void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
  void henge_vm_touch_button(int down); /* the pad's full press (a click) */
  void henge_vm_absolute_pointer(int px, int py, int buttons); /* 0..32767 absolute touch pointer */
 +void henge_vm_touch_panel(int enabled, const uint8_t *frame);
 +void henge_vm_display_tick(void);
++uint64_t henge_vm_guest_swaps(void);
++uint64_t henge_vm_guest_pulses(void);
++uint64_t henge_vm_drawable_wait_us(void);
 +uint64_t henge_vm_presented_frames(void);
  void henge_vm_absolute_cancel(void);
  /* Where the guest has its pointer, in display pixels. 0, or -1 before it has one. */
@@ -638,20 +879,27 @@ new file mode 100644
 diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 --- a/ios/Henge/SessionView.swift
 +++ b/ios/Henge/SessionView.swift
-@@ -47,7 +47,11 @@
+@@ -47,7 +47,18 @@
      @State private var controlsHidden = false
      @State private var showRevealHint = false
      @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
 -    @State private var pointerRefused = false
 +    @State private var nativeTouch = false
++    @AppStorage("henge.menuClearance") private var protectMenu = true
++    @AppStorage("henge.lockMouse") private var lockMouse = true
++    @State private var pointerSummary = "Checking pointer"
++
 +    @State private var presentedFPS = 0
++    @State private var swapFPS = 0
++    @State private var pulseHz = 0
++    @State private var waitPercent = 0
 +    @State private var hostHz = 0
 +    @AppStorage("henge.showFrameMeter") private var showFrameMeter = false
 +
      @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
      @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
      /// Once per install: macOS's moving wallpapers and aerial screen saver are video, decoded by the emulated
-@@ -65,7 +69,7 @@
+@@ -65,7 +76,7 @@
  
  
      private var touchMode: TrackpadTouchMode {
@@ -660,7 +908,18 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
      }
  
      private var systemIMEBinding: Binding<Bool> {
-@@ -184,15 +188,19 @@
+@@ -114,7 +125,9 @@
+                 typing: keyboard == .systemIME,
+                 sillKeyboardOpen: false,
+                 centre: zoomCentre,
+-                aspect: mac.aspect
++                aspect: mac.aspect,
++                protect: Device.isPad && protectMenu,
++                toolbar: Device.isPad && !controlsHidden
+             )
+             ZStack(alignment: .topLeading) {
+                 (landscape || zoomed ? Color.black : Desk.page)
+@@ -184,15 +197,20 @@
                          floatingControls(layout)
                              .zIndex(10)
                      }
@@ -677,8 +936,9 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                        VStack(alignment: .leading, spacing: 4) {
 +                            if nativeTouch { Label("USB Touch", systemImage: "hand.draw.fill") }
 +                            if showFrameMeter {
-+                                Text("\(hostHz) Hz link · \(presentedFPS) FPS").monospacedDigit()
-+                                Text(PointerLock.relativeInput ? "Pointer locked" : "Pointer follows iPad")
++                                Text("\(hostHz) Hz link · \(pulseHz) pulses/s").monospacedDigit()
++                                Text("\(swapFPS) Mac/s · \(presentedFPS) shown/s · \(waitPercent)% wait").monospacedDigit()
++                                Text(pointerSummary)
 +                            }
 +                        }
 +                        .font(.caption.weight(.medium)).foregroundStyle(.white)
@@ -689,7 +949,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      }
                      if showRevealHint {
                          Label(L10n.text("Tap with four fingers to show the toolbar"), systemImage: "hand.tap")
-@@ -204,7 +212,7 @@
+@@ -204,7 +222,7 @@
                              .transition(.opacity)
                              .allowsHitTesting(false)
                      }
@@ -698,7 +958,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                          Label(L10n.text("Tip: Switch to a solid static wallpaper and set Screen Saver to \"Never\" in macOS System Settings for noticeably smoother performance."), systemImage: "speedometer")
                              .font(.system(size: 15, weight: .medium))
                              .foregroundStyle(.white)
-@@ -238,12 +246,6 @@
+@@ -238,20 +256,16 @@
              .animation(.easeInOut(duration: 0.22), value: controlsHidden)
              .animation(.easeInOut(duration: 0.25), value: showRevealHint)
              .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
@@ -711,7 +971,28 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
                  toggleControlsFromGesture()
              }
-@@ -268,6 +270,7 @@
+             .onAppear { shown = layout.shown }
+             .onChange(of: layout.shown) { shown = $0 }
+         }
++        .ignoresSafeArea(.container, edges: Device.isPad ? .all : [])
+         .statusBarHidden(zoomed || Device.isPad)
+-        .persistentSystemOverlays(.hidden)
++        .persistentSystemOverlays(Device.isPad ? .automatic : .hidden)
++        .defersSystemGestures(on: Device.isPad ? .all : [])
+         .sheet(isPresented: $showDetails) { details }
+         .confirmationDialog(L10n.format("Force shut down \"%@\"?", String(describing: mac.name)), isPresented: $confirmStop, titleVisibility: .visible) {
+             Button(L10n.text("Force Shut Down"), role: .destructive) { finish() }
+@@ -262,12 +276,16 @@
+             zoomFollowing?.cancel()
+             zoomFollowing = on ? Task { await followPointer() } : nil
+         }
+-        .onChange(of: pointerNeeded) { PointerLock.set(!$0) }
++        .onChange(of: pointerNeeded) { needsPointer in
++            PointerLock.captureEnabled = lockMouse
++            PointerLock.set(!needsPointer)
++        }
+         .onChange(of: scenePhase) { phase in
+             let currentMac = runningMac ?? mac
              guard phase != .active else {
                  display.refresh()
                  InstantResume.cameBack(currentMac)
@@ -719,7 +1000,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  return
              }
              HardwareKeys.releaseAll()
-@@ -275,6 +278,7 @@
+@@ -275,6 +293,7 @@
              HardwareMouse.shared.releaseButtons()
              henge_vm_absolute_cancel()
              VolumeClicks.shared.releaseButtons()
@@ -727,7 +1008,15 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              if phase == .inactive { InstantResume.pause() }
              if phase == .background && bootRAM > 0 { InstantResume.suspend(currentMac, ramMB: bootRAM, cpus: bootCPUs) }
          }
-@@ -295,6 +299,7 @@
+@@ -288,6 +307,7 @@
+         .onChange(of: cursorScale) { value in henge_vm_set_cursor_style(Int32(value), sharpCursor ? 1 : 0) }
+         .onChange(of: sharpCursor) { value in henge_vm_set_cursor_style(Int32(cursorScale), value ? 1 : 0) }
+         .onAppear {
++            PointerLock.captureEnabled = lockMouse
+             UIApplication.shared.isIdleTimerDisabled = true
+             henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
+             HardwareMouse.shared.start(scrollSpeed: scrollSpeed)
+@@ -295,6 +315,7 @@
          }
          .onDisappear {
              UIApplication.shared.isIdleTimerDisabled = false
@@ -735,7 +1024,56 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              zoomFollowing?.cancel()
              StickyKeys.shared.releaseAll()
              HardwareKeys.releaseAll()
-@@ -427,7 +432,7 @@
+@@ -332,21 +353,37 @@
+             CGSize(width: min(touch.width / max(screen.width, 1), 1), height: min(touch.height / max(screen.height, 1), 1))
+         }
+ 
+-        init(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, sillKeyboardOpen: Bool = false, centre: CGPoint, aspect: CGFloat) {
++        init(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, sillKeyboardOpen: Bool = false, centre: CGPoint, aspect: CGFloat, protect: Bool, toolbar: Bool) {
+             self.full = full
+             self.insets = insets
+             let big = full.height >= 600 // an iPad on its side, or a window on one
++            let topGuard: CGFloat = protect ? max(40, insets.top + 8) : 0
++            let menuY = toolbar ? max(topGuard, insets.top) + 60 : topGuard
+             if zoomed {
+                 // Upright, as tall as the device. On its side, bigger than it fits: a big screen needs less.
+                 let height = landscape ? full.height * (big ? 1.5 : 2) : max(full.height - insets.bottom, full.width / aspect)
+                 let width = height * aspect
+                 let x = min(0, max(full.width - width, full.width / 2 - centre.x * width))
+-                let y = min(0, max(full.height - height, full.height / 2 - centre.y * height))
++                let y = min(menuY, max(full.height - height, full.height / 2 - centre.y * height + menuY))
+                 screen = CGRect(x: x, y: y, width: width, height: height)
+                 touch = CGRect(origin: .zero, size: full)
+                 fillsPhone = true
+                 toolsY = 0
+                 pad = .zero
++                if toolbar { barY = menuY - 30 }
++            } else if landscape, Device.isPad {
++                let head = min(menuY, full.height / 3)
++                let foot = protect ? max(12, insets.bottom) : 0
++                let room = max(1, full.height - head - foot)
++                let width = max(1, full.width - 2 * max(insets.leading, insets.trailing))
++                let h = min(room, width / aspect)
++                let w = h * aspect
++                screen = CGRect(x: (full.width - w) / 2, y: head + (room - h) / 2, width: w, height: h)
++                touch = CGRect(origin: .zero, size: full)
++                fillsPhone = true
++                toolsY = 0
++                pad = .zero
++                if toolbar { barY = head - 30 }
+             } else if landscape, big {
+                 // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
+                 let bar: CGFloat = 62
+@@ -382,7 +419,7 @@
+             } else {
+                 let width = full.width - 16
+                 let height = width / aspect
+-                screen = CGRect(x: 8, y: insets.top + 6, width: width, height: height)
++                screen = CGRect(x: 8, y: max(topGuard, insets.top + 6), width: width, height: height)
+                 touch = screen
+                 fillsPhone = false
+                 toolsY = screen.maxY + 10
+@@ -427,7 +464,7 @@
          return VStack(spacing: 0) {
              ZStack {
                  Trackpad(
@@ -744,7 +1082,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      pointerSpeed: mouseSpeed,
                      scrollSpeed: scrollSpeed,
                      reverseScrolling: reverseScrolling,
-@@ -492,7 +497,9 @@
+@@ -492,7 +529,9 @@
  
      private func selectTouchMode(_ mode: TrackpadTouchMode) {
          guard touchMode != mode else { return }
@@ -755,7 +1093,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          UIImpactFeedbackGenerator(style: .light).impactOccurred()
      }
  
-@@ -510,6 +517,9 @@
+@@ -510,6 +549,9 @@
                  label: "Direct Touch Pointer",
                  onGlass: onGlass
              )
@@ -765,13 +1103,27 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          }
          .padding(3)
          .background(onGlass ? Color.white.opacity(0.12) : Desk.raised, in: Capsule())
-@@ -683,6 +693,13 @@
+@@ -683,6 +725,27 @@
      private var details: some View {
          NavigationStack {
              List {
 +                Section("Input & Display") {
++                    if Device.isPad {
++                        Toggle("Protect Mac menu bar", isOn: $protectMenu)
++                        Toggle("Capture trackpad or mouse", isOn: $lockMouse)
++                        LabeledContent("Last pointer state", value: pointerSummary)
++                        Button("Retry capture and close") {
++                            lockMouse = true
++                            showDetails = false
++                        }
++                        Text("Close this panel to use the Mac pointer. Four fingers toggle the toolbar. Menu protection keeps the desktop below the iPad status area.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
 +                    Toggle("Show frame rate", isOn: $showFrameMeter)
 +                    LabeledContent("Display link", value: "\(hostHz) Hz")
++                    LabeledContent("Guest refresh signals", value: "\(pulseHz)/s")
++                    LabeledContent("Mac frame swaps", value: "\(swapFPS)/s")
++                    LabeledContent("Waiting for a drawable", value: "\(waitPercent)%")
 +                    LabeledContent("Metal presentations", value: "\(presentedFPS) FPS")
 +                    Text("For Native USB Touch, launch Touch Link inside macOS 27.3 first. Then tap the drawing hand in the toolbar. Switch back to the pointer to disconnect.")
 +                        .font(.footnote).foregroundStyle(.secondary)
@@ -779,17 +1131,20 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  Section(phase) {
                      let ramText = bootRAM % 1024 == 0
                          ? "\(bootRAM / 1024) GB"
-@@ -1028,6 +1045,9 @@
+@@ -1028,6 +1091,12 @@
          var lastTime = ProcessInfo.processInfo.systemUptime
          var lastGPUSample = lastTime
          var lastGPUFrames = henge_vm_gpu_frames()
 +        var meterTime = lastTime
 +        var meterFrames = henge_vm_presented_frames()
++        var meterSwaps = henge_vm_guest_swaps()
++        var meterPulses = henge_vm_guest_pulses()
++        var meterWait = henge_vm_drawable_wait_us()
 +        var meterTicks = GuestRefresh.ticks
          var tick = 0
          while !Task.isCancelled {
              state = henge_vm_state()
-@@ -1058,6 +1078,17 @@
+@@ -1058,6 +1127,31 @@
              }
              tick += 1
              let report = tick % 10 == 0
@@ -798,8 +1153,22 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +            let total = henge_vm_presented_frames()
 +            let ticks = GuestRefresh.ticks
 +            if seconds > 0.4 {
++                let swaps = henge_vm_guest_swaps()
++                let pulses = henge_vm_guest_pulses()
++                let waitUs = henge_vm_drawable_wait_us()
++                swapFPS = Int((Double(swaps &- meterSwaps) / seconds).rounded())
++                pulseHz = Int((Double(pulses &- meterPulses) / seconds).rounded())
++                waitPercent = min(100, Int((Double(waitUs &- meterWait) / (10000 * seconds)).rounded()))
++                meterSwaps = swaps
++                meterPulses = pulses
++                meterWait = waitUs
 +                presentedFPS = Int((Double(total &- meterFrames) / seconds).rounded())
 +                hostHz = Int((Double(ticks &- meterTicks) / seconds).rounded())
++                if Device.isPad && !pointerNeeded {
++                    pointerSummary = PointerLock.relativeInput ? "Pointer locked" :
++                        (!lockMouse ? "Mapped · capture off" :
++                         (GCMouse.mice().isEmpty ? "Mapped · no GCMouse" : "Mapped · lock pending"))
++                }
 +                meterFrames = total
 +                meterTicks = ticks
 +                meterTime = sampled
@@ -932,7 +1301,7 @@ diff --git a/ios/Henge/Trackpad.swift b/ios/Henge/Trackpad.swift
 +        @objc private func pointed(_ g: UIHoverGestureRecognizer) {
 +            guard mappedPointer, g.state == .began || g.state == .changed else { return }
 +            let point = g.location(in: self)
-+            if screenRect.contains(point) { sendPoint(point, pointerButtons) }
++            sendPoint(point, pointerButtons) // absolutePoint clamps the margin to the nearest Mac edge
 +        }
 +        @objc private func wheelMoved(_ g: UIPanGestureRecognizer) {
 +            let d = g.translation(in: self)
