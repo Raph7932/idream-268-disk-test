@@ -447,31 +447,102 @@ diff --git a/devices/xhci.h b/devices/xhci.h
 diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
 --- a/ios/Henge/BootDisplay.swift
 +++ b/ios/Henge/BootDisplay.swift
-@@ -75,6 +75,31 @@
+@@ -75,6 +75,102 @@
  }
  
  /// A layer the engine draws the Mac's frames into, with the GPU, without the main thread.
++/// Policy is independent of guest time, audio timing and presentation acknowledgements.
++struct DisplayBudget {
++    var maximum: Int
++    var adaptive: Bool
++    var heat: ProcessInfo.ThermalState
++    var quietSince: TimeInterval?
++    private(set) var resting = false
++
++    init(maximum: Int, adaptive: Bool, heat: ProcessInfo.ThermalState) {
++        self.maximum = maximum
++        self.adaptive = adaptive
++        self.heat = heat
++    }
++
++    var target: Int {
++        guard adaptive else { return maximum }
++        if resting { return min(30, maximum) }
++        switch heat {
++        case .nominal: return maximum
++        case .fair: return min(60, maximum)
++        case .serious, .critical: return min(30, maximum)
++        @unknown default: return min(60, maximum)
++        }
++    }
++    mutating func observe(now: TimeInterval, active: Bool) {
++        if active || !adaptive {
++            quietSince = nil
++            resting = false
++        } else if let start = quietSince {
++            resting = now - start >= 3
++        } else {
++            quietSince = now
++        }
++    }
++}
++
 +@MainActor final class GuestRefresh: NSObject {
 +    static private(set) var ticks: UInt64 = 0
 +    private var link: CADisplayLink?
++    private static weak var primary: GuestRefresh?
++    private var budget = DisplayBudget(maximum: 60, adaptive: true, heat: .nominal)
++    private var lastShown: UInt64 = 0
++    private var lastSwap: UInt64 = 0
++    private var applied = 0
++
++    static func update(adaptive: Bool, heat: ProcessInfo.ThermalState) {
++        guard let current = primary else { return }
++        current.budget.adaptive = adaptive
++        current.budget.heat = heat
++        if !adaptive { current.budget.observe(now: 0, active: true) }
++        current.adjust()
++    }
++
++    private func adjust() {
++        let target = budget.target
++        guard applied != target, let link else { return }
++        let rate = Float(target)
++        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(80,rate), maximum: rate, preferred: rate)
++        applied = target
++    }
++
 +
 +    func start(on screen: UIScreen) {
 +        stop()
 +        let choice = UserDefaults.standard.integer(forKey: EngineTuning.refreshKey)
 +        let wanted = [30,60,120].contains(choice) ? choice : Device.maxDisplayRefreshHz
 +        let hz = min(wanted, screen.maximumFramesPerSecond)
-+        let rate = Float(max(1,hz))
++        let adaptive = UserDefaults.standard.object(forKey: "henge.adaptiveCooling") as? Bool ?? true
++        budget = DisplayBudget(maximum: max(1,hz), adaptive: adaptive, heat: ProcessInfo.processInfo.thermalState)
++        Self.primary = self
 +        let clock = CADisplayLink(target: self, selector: #selector(fired))
-+        clock.preferredFrameRateRange = CAFrameRateRange(minimum: min(80,rate), maximum: rate, preferred: rate)
-+        clock.add(to: .main, forMode: .common)
 +        link = clock
++        applied = 0
++        adjust()
++        clock.add(to: .main, forMode: .common)
 +    }
 +    func stop() {
++        if Self.primary === self { Self.primary = nil }
 +        link?.invalidate()
 +        link = nil
 +    }
 +    @objc private func fired() {
 +        Self.ticks &+= 1
++        if budget.adaptive && budget.maximum > 30 {
++            let shown = henge_vm_presented_frames()
++            let swaps = henge_vm_guest_swaps()
++            let active = shown != lastShown || swaps != lastSwap
++            lastShown = shown
++            lastSwap = swaps
++            budget.observe(now: CACurrentMediaTime(), active: active)
++            adjust()
++        }
 +        henge_vm_display_tick()
 +    }
 +}
@@ -479,7 +550,7 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
  private struct GPUScreen: UIViewRepresentable {
      let display: DisplayRouter
      let role: DisplayTargetSelection.Role
-@@ -92,6 +117,7 @@
+@@ -92,6 +188,7 @@
          private let role: DisplayTargetSelection.Role
          private var attached = false
          private var lastSize: CGSize = .zero
@@ -487,7 +558,7 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
  
          init(display: DisplayRouter, role: DisplayTargetSelection.Role, surface: UUID) {
              self.id = surface
-@@ -123,6 +149,9 @@
+@@ -123,6 +220,9 @@
                  attached = true
                  lastSize = bounds.size
                  display.connect(id, layer: metal, role: role)
@@ -497,7 +568,7 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
              } else if lastSize != bounds.size {
                  lastSize = bounds.size
                  display.refresh(id)
-@@ -132,6 +161,7 @@
+@@ -132,6 +232,7 @@
          func detach() {
              guard attached else { return }
              attached = false
@@ -508,6 +579,15 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
 diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
 --- a/ios/Henge/EngineTuning.swift
 +++ b/ios/Henge/EngineTuning.swift
+@@ -16,7 +16,7 @@
+         // halves the CPU left for apps for animation few will notice.
+         "HV_HZ": "60",         // the refresh rate macOS is told its display has
+         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
+-        "HV_SYNC_WAIT": "2",   // park long inter-CPU waits under serious or critical host heat pressure
++        "HV_SYNC_WAIT": "2",   // park long inter-CPU waits when the session reports heat pressure
+         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
+         "HV_QOS": "init",      // leave interactive priority to input and presentation by default
+         "HV_STATS": "0",       // detailed CPU/MMU profiling adds work per event; opt in via henge-env.txt
 @@ -31,8 +31,9 @@
  #else
          env["HV_COMPACT_JIT_METADATA"] = d.bool(forKey: compactJitMetadataKey) ? "1" : "0"
@@ -520,6 +600,15 @@ diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
              if requestedHz == 120 && Device.maxDisplayRefreshHz < 120 {
                  env["HV_HZ"] = "60"
                  HengeLog.log("tuning", "HV_HZ capped to 60 for this \(Device.maxDisplayRefreshHz) Hz display")
+@@ -44,8 +45,6 @@
+ #if os(iOS)
+         if d.bool(forKey: wfiSpinKey) {
+             env["HV_WFI_SPIN"] = "50"
+-        } else if d.object(forKey: wfiSpinKey) == nil {
+-            env["HV_WFI_SPIN"] = "20"
+         }
+         // Require an explicit choice to use a barrier instead of fsync.
+         env["HV_FLUSH"] = d.bool(forKey: fastFlushKey) ? "2" : "0"
 diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
 --- a/ios/Henge/Hardware.swift
 +++ b/ios/Henge/Hardware.swift
@@ -879,7 +968,7 @@ new file mode 100644
 diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 --- a/ios/Henge/SessionView.swift
 +++ b/ios/Henge/SessionView.swift
-@@ -47,7 +47,18 @@
+@@ -47,7 +47,19 @@
      @State private var controlsHidden = false
      @State private var showRevealHint = false
      @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
@@ -894,12 +983,13 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +    @State private var pulseHz = 0
 +    @State private var waitPercent = 0
 +    @State private var hostHz = 0
++    @AppStorage("henge.adaptiveCooling") private var adaptiveCooling = true
 +    @AppStorage("henge.showFrameMeter") private var showFrameMeter = false
 +
      @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
      @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
      /// Once per install: macOS's moving wallpapers and aerial screen saver are video, decoded by the emulated
-@@ -65,7 +76,7 @@
+@@ -65,7 +77,7 @@
  
  
      private var touchMode: TrackpadTouchMode {
@@ -908,7 +998,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
      }
  
      private var systemIMEBinding: Binding<Bool> {
-@@ -114,7 +125,9 @@
+@@ -114,7 +126,9 @@
                  typing: keyboard == .systemIME,
                  sillKeyboardOpen: false,
                  centre: zoomCentre,
@@ -919,7 +1009,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              )
              ZStack(alignment: .topLeading) {
                  (landscape || zoomed ? Color.black : Desk.page)
-@@ -184,15 +197,20 @@
+@@ -184,15 +198,21 @@
                          floatingControls(layout)
                              .zIndex(10)
                      }
@@ -939,6 +1029,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                                Text("\(hostHz) Hz link · \(pulseHz) pulses/s").monospacedDigit()
 +                                Text("\(swapFPS) Mac/s · \(presentedFPS) shown/s · \(waitPercent)% wait").monospacedDigit()
 +                                Text(pointerSummary)
++                                Text("Heat · \(Self.thermalLabel(thermalState))")
 +                            }
 +                        }
 +                        .font(.caption.weight(.medium)).foregroundStyle(.white)
@@ -949,7 +1040,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      }
                      if showRevealHint {
                          Label(L10n.text("Tap with four fingers to show the toolbar"), systemImage: "hand.tap")
-@@ -204,7 +222,7 @@
+@@ -204,7 +224,7 @@
                              .transition(.opacity)
                              .allowsHitTesting(false)
                      }
@@ -958,7 +1049,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                          Label(L10n.text("Tip: Switch to a solid static wallpaper and set Screen Saver to \"Never\" in macOS System Settings for noticeably smoother performance."), systemImage: "speedometer")
                              .font(.system(size: 15, weight: .medium))
                              .foregroundStyle(.white)
-@@ -238,20 +256,16 @@
+@@ -238,20 +258,16 @@
              .animation(.easeInOut(duration: 0.22), value: controlsHidden)
              .animation(.easeInOut(duration: 0.25), value: showRevealHint)
              .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
@@ -982,11 +1073,12 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          .sheet(isPresented: $showDetails) { details }
          .confirmationDialog(L10n.format("Force shut down \"%@\"?", String(describing: mac.name)), isPresented: $confirmStop, titleVisibility: .visible) {
              Button(L10n.text("Force Shut Down"), role: .destructive) { finish() }
-@@ -262,12 +276,16 @@
+@@ -262,12 +278,17 @@
              zoomFollowing?.cancel()
              zoomFollowing = on ? Task { await followPointer() } : nil
          }
 -        .onChange(of: pointerNeeded) { PointerLock.set(!$0) }
++        .onChange(of: adaptiveCooling) { _ in applyHostHeat(ProcessInfo.processInfo.thermalState) }
 +        .onChange(of: pointerNeeded) { needsPointer in
 +            PointerLock.captureEnabled = lockMouse
 +            PointerLock.set(!needsPointer)
@@ -1000,7 +1092,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  return
              }
              HardwareKeys.releaseAll()
-@@ -275,6 +293,7 @@
+@@ -275,6 +296,7 @@
              HardwareMouse.shared.releaseButtons()
              henge_vm_absolute_cancel()
              VolumeClicks.shared.releaseButtons()
@@ -1008,7 +1100,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              if phase == .inactive { InstantResume.pause() }
              if phase == .background && bootRAM > 0 { InstantResume.suspend(currentMac, ramMB: bootRAM, cpus: bootCPUs) }
          }
-@@ -288,6 +307,7 @@
+@@ -288,6 +310,7 @@
          .onChange(of: cursorScale) { value in henge_vm_set_cursor_style(Int32(value), sharpCursor ? 1 : 0) }
          .onChange(of: sharpCursor) { value in henge_vm_set_cursor_style(Int32(cursorScale), value ? 1 : 0) }
          .onAppear {
@@ -1016,7 +1108,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              UIApplication.shared.isIdleTimerDisabled = true
              henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
              HardwareMouse.shared.start(scrollSpeed: scrollSpeed)
-@@ -295,6 +315,7 @@
+@@ -295,6 +318,7 @@
          }
          .onDisappear {
              UIApplication.shared.isIdleTimerDisabled = false
@@ -1024,7 +1116,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              zoomFollowing?.cancel()
              StickyKeys.shared.releaseAll()
              HardwareKeys.releaseAll()
-@@ -332,21 +353,37 @@
+@@ -332,21 +356,37 @@
              CGSize(width: min(touch.width / max(screen.width, 1), 1), height: min(touch.height / max(screen.height, 1), 1))
          }
  
@@ -1064,7 +1156,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              } else if landscape, big {
                  // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
                  let bar: CGFloat = 62
-@@ -382,7 +419,7 @@
+@@ -382,7 +422,7 @@
              } else {
                  let width = full.width - 16
                  let height = width / aspect
@@ -1073,7 +1165,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  touch = screen
                  fillsPhone = false
                  toolsY = screen.maxY + 10
-@@ -427,7 +464,7 @@
+@@ -427,7 +467,7 @@
          return VStack(spacing: 0) {
              ZStack {
                  Trackpad(
@@ -1082,7 +1174,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      pointerSpeed: mouseSpeed,
                      scrollSpeed: scrollSpeed,
                      reverseScrolling: reverseScrolling,
-@@ -492,7 +529,9 @@
+@@ -492,7 +532,9 @@
  
      private func selectTouchMode(_ mode: TrackpadTouchMode) {
          guard touchMode != mode else { return }
@@ -1093,7 +1185,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          UIImpactFeedbackGenerator(style: .light).impactOccurred()
      }
  
-@@ -510,6 +549,9 @@
+@@ -510,6 +552,9 @@
                  label: "Direct Touch Pointer",
                  onGlass: onGlass
              )
@@ -1103,7 +1195,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          }
          .padding(3)
          .background(onGlass ? Color.white.opacity(0.12) : Desk.raised, in: Capsule())
-@@ -683,6 +725,27 @@
+@@ -683,6 +728,30 @@
      private var details: some View {
          NavigationStack {
              List {
@@ -1119,6 +1211,9 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                        Text("Close this panel to use the Mac pointer. Four fingers toggle the toolbar. Menu protection keeps the desktop below the iPad status area.")
 +                            .font(.footnote).foregroundStyle(.secondary)
 +                    }
++                    Toggle("Adaptive cooling", isOn: $adaptiveCooling)
++                    Text("Requests up to the selected refresh rate. The host link drops to 30 Hz at rest, up to 60 Hz when warm, and up to 30 Hz under high heat.")
++                        .font(.footnote).foregroundStyle(.secondary)
 +                    Toggle("Show frame rate", isOn: $showFrameMeter)
 +                    LabeledContent("Display link", value: "\(hostHz) Hz")
 +                    LabeledContent("Guest refresh signals", value: "\(pulseHz)/s")
@@ -1131,7 +1226,17 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  Section(phase) {
                      let ramText = bootRAM % 1024 == 0
                          ? "\(bootRAM / 1024) GB"
-@@ -1028,6 +1091,12 @@
+@@ -875,7 +944,8 @@
+     }
+ 
+     private func applyHostHeat(_ state: ProcessInfo.ThermalState) {
+-        let high = state == .serious || state == .critical
++        let high = state == .serious || state == .critical || (adaptiveCooling && state == .fair)
++        GuestRefresh.update(adaptive: adaptiveCooling, heat: state)
+         henge_vm_set_host_thermal_pressure(high ? 1 : 0)
+         thermalState = state
+         HengeLog.log("session", "thermal state: \(Self.thermalLabel(state))")
+@@ -1028,6 +1098,12 @@
          var lastTime = ProcessInfo.processInfo.systemUptime
          var lastGPUSample = lastTime
          var lastGPUFrames = henge_vm_gpu_frames()
@@ -1144,7 +1249,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          var tick = 0
          while !Task.isCancelled {
              state = henge_vm_state()
-@@ -1058,6 +1127,31 @@
+@@ -1058,6 +1134,31 @@
              }
              tick += 1
              let report = tick % 10 == 0
@@ -1179,25 +1284,29 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
 --- a/ios/Henge/SettingsView.swift
 +++ b/ios/Henge/SettingsView.swift
-@@ -21,7 +21,8 @@
+@@ -21,7 +21,9 @@
      @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
      @AppStorage(PhysicalMouseButtons.swapKey) private var swapMouseButtons = false
      @AppStorage(TrackpadTouchMode.storageKey) private var sillTouchMode = TrackpadTouchMode.trackpad.rawValue
 -    @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
 +    @AppStorage(EngineTuning.refreshKey) private var refreshRate = Device.maxDisplayRefreshHz
++    @AppStorage("henge.adaptiveCooling") private var adaptiveCooling = true
 +    @AppStorage("henge.showFrameMeter") private var showFrameMeter = false
      @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = false
      @AppStorage(EngineTuning.pCoreQosKey) private var pCoreQos = false
      @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
-@@ -156,6 +157,7 @@
+@@ -156,6 +158,10 @@
                      .pickerStyle(.segmented)
                      Toggle(L10n.text("Boost Virtual CPU Scheduling Priority"), isOn: $pCoreQos)
                      Toggle(L10n.text("Faster Virtual Disk Writes"), isOn: $fastFlush)
++                    Toggle("Adaptive cooling", isOn: $adaptiveCooling)
++                    Text("Requests up to the selected refresh rate. The host link drops to 30 Hz at rest, up to 60 Hz when warm, and up to 30 Hz under high heat.")
++                        .font(.footnote).foregroundStyle(.secondary)
 +                    Toggle("Show frame rate", isOn: $showFrameMeter)
                      Toggle(L10n.text("Faster Idle Wakeup (Slightly Higher Power Use)"), isOn: $wfiSpin)
                      Toggle(L10n.text("Superblocks Translation Optimization (Experimental)"), isOn: $superblocks)
                      Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
-@@ -174,7 +176,7 @@
+@@ -174,7 +180,7 @@
                      }
                      .help(L10n.text("Preserves code cache capacity and active blocks; applies on next Mac boot."))
                      .accessibilityIdentifier("jit-compact-metadata-toggle")

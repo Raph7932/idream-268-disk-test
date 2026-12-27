@@ -34,7 +34,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-271-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-272-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -69,7 +69,7 @@ jobs:
           git diff --check
           git diff --stat
           test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
-          echo '92bafc32880a274f266848f6977c1ed148ed2c8489187f08443e1681fe670707  ../Recipe/input.patch' | shasum -a 256 -c -
+          echo '88dc3a37817514ad00f861b83080966df1b23d01120e0a414404df2831a39916  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
           git diff --check
@@ -92,6 +92,7 @@ jobs:
           {
             echo 'import SwiftUI'
             echo 'enum Device { static let isPad = true }'
+            sed -n '/^struct DisplayBudget {/,/^}$/p' ios/Henge/BootDisplay.swift
             sed -n '/^    private struct Layout {/,/^    }$/p' ios/Henge/SessionView.swift | sed 's/private struct Layout/struct Layout/'
             cat <<'SWIFT'
           for aspect in [CGFloat(4)/3, CGFloat(16)/9, CGFloat(1.6)] {
@@ -109,13 +110,32 @@ jobs:
               }
           }
           print("PASS 24 desktop geometry cases")
+          for limit in [30,60,120] {
+              var budget = DisplayBudget(maximum: limit, adaptive: true, heat: .nominal)
+              budget.observe(now: 1, active: false)
+              budget.observe(now: 3.99, active: false)
+              precondition(budget.target == limit)
+              budget.observe(now: 4, active: false)
+              precondition(budget.target == 30)
+              budget.observe(now: 4.03, active: true)
+              precondition(budget.target == limit)
+              budget.heat = .fair
+              precondition(budget.target == min(60, limit))
+              budget.heat = .serious
+              precondition(budget.target == 30)
+              budget.heat = .critical
+              precondition(budget.target == 30)
+              budget.adaptive = false
+              precondition(budget.target == limit)
+          }
+          print("PASS 21 cooling checks")
           SWIFT
           } > "$RUNNER_TEMP/Geometry.swift"
           xcrun swift "$RUNNER_TEMP/Geometry.swift"
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 271' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 272' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -178,7 +198,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 271
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 272
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
