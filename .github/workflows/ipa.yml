@@ -157,7 +157,7 @@ jobs:
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
           test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 270
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
-          xcrun lipo -verify_arch arm64 "$APP/Henge"
+          xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
           codesign --verify --strict --verbose=2 "$APP/PlugIns/HengeJITHelper.appex"
           codesign --verify --strict --verbose=2 "$APP"
