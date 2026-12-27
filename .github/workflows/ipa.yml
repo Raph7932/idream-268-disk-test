@@ -56,7 +56,7 @@ jobs:
           git diff --check
           git diff --stat
           test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
-          echo 'f2c045be55884ba8d6af09a3fb55b274d0ec33bafde22a925e8877b89f84127c  ../Recipe/input.patch' | shasum -a 256 -c -
+          echo '480bdf08f068f6831f5211f3d58f9bc39393858f2d7c969bbdee34a3f3c99381  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
           git diff --check

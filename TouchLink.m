@@ -149,7 +149,7 @@ static NSTextField *label(NSString *text, CGFloat y, CGFloat height, CGFloat siz
 int main(int argc,const char **argv) {
     @autoreleasepool {
         NSApplication *app=NSApplication.sharedApplication;
-        TouchLink *delegate=[TouchLink new];
+        __attribute__((objc_precise_lifetime)) TouchLink *delegate=[TouchLink new];
         app.delegate=delegate;
         [app run];
         (void)delegate;
