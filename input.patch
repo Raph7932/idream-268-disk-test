@@ -726,11 +726,121 @@ diff --git a/ios/Henge/HengeApp.swift b/ios/Henge/HengeApp.swift
              }
          }
          .background(WindowStyle(style: running != nil ? .dark : appearance.style))
+diff --git a/ios/Henge/Input.swift b/ios/Henge/Input.swift
+--- a/ios/Henge/Input.swift
++++ b/ios/Henge/Input.swift
+@@ -1,10 +1,28 @@
+ import SwiftUI
+ import UIKit
++
++// Follow UIKit's presentation chain to the front controller in this window.
++// Its containing the listener is what matters, including for a full-screen VM.
++enum SessionFocus {
++    @MainActor static func accepts(_ listener: UIView) -> Bool {
++        guard let window = listener.window, window.isKeyWindow,
++              window.windowScene?.activationState == .foregroundActive,
++              var front = window.rootViewController else { return false }
++        while let next = front.presentedViewController { front = next }
++        guard !front.isBeingDismissed, let visible = front.viewIfLoaded else { return false }
++        return listener.isDescendant(of: visible)
++    }
++}
+ 
+ /// Types into the Mac. Two invisible views take turns holding the keyboard: one that asks for the
+ /// on-screen keyboard, with a row of the Mac's own keys above it, and one that doesn't, so that a
+ /// hardware keyboard works whether or not that is open.
+ struct KeyboardCatcher: UIViewRepresentable {
++    static let focusRequested = Notification.Name("henge.session.keyboardFocus")
++    static func restoreFocus() {
++        NotificationCenter.default.post(name: focusRequested, object: nil)
++    }
++    var enabled: Bool
+     @Binding var active: Bool
+     var switchToSill: (() -> Void)? = nil
+ 
+@@ -13,6 +31,7 @@
+     func updateUIView(_ view: Holder, context: Context) {
+         view.typer.onHide = { active = false }
+         view.typer.onSwitchToSill = switchToSill
++        view.enabled = enabled
+         view.typing = active
+         DispatchQueue.main.async { view.takeKeyboard() }
+     }
+@@ -21,12 +40,18 @@
+         let listener = KeyListener()
+         let typer = CatcherView()
+         var typing = false
++        var enabled = false
++        private var retry: DispatchWorkItem?
++
+         private var hiding: NSObjectProtocol?
+ 
+         override init(frame: CGRect) {
+             super.init(frame: frame)
+             addSubview(listener)
+             addSubview(typer)
++            for note in [KeyboardCatcher.focusRequested, UIWindow.didBecomeKeyNotification, UIScene.didActivateNotification] {
++                NotificationCenter.default.addObserver(self, selector: #selector(reacquire(_:)), name: note, object: nil)
++            }
+             hiding = NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillHideNotification,
+                                                             object: nil, queue: .main) { [weak self] _ in
+                 self?.keyboardHid()
+@@ -36,6 +61,8 @@
+         required init?(coder: NSCoder) { fatalError("made in code") }
+ 
+         deinit {
++            retry?.cancel()
++            NotificationCenter.default.removeObserver(self)
+             if let hiding { NotificationCenter.default.removeObserver(hiding) }
+         }
+ 
+@@ -43,22 +70,34 @@
+         /// keeping the Mac small, with room for a keyboard that was gone. Stop typing as the row's button does.
+         /// A sheet taking the keyboard isn't that: it is handed back when the sheet closes.
+         private func keyboardHid() {
+-            guard typing, let window, window.rootViewController?.presentedViewController == nil else { return }
++            guard typing, enabled, SessionFocus.accepts(self) else { return }
+             typer.onHide()
+         }
+ 
+         override func didMoveToWindow() {
+             super.didMoveToWindow()
+-            takeKeyboard()
++            retry?.cancel()
++            if window != nil { reacquire(nil) }
++        }
++
++        @objc private func reacquire(_ note: Notification?) {
++            guard window != nil else { return }
++            retry?.cancel()
++            DispatchQueue.main.async { [weak self] in self?.takeKeyboard() }
++            let work = DispatchWorkItem { [weak self] in self?.takeKeyboard() }
++            retry = work
++            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+         }
+ 
+         /// Called often, which also takes the keyboard back after a sheet has had it.
+         func takeKeyboard() {
+-            guard let window else { return }
+-            if !typing && typer.isFirstResponder {
+-                typer.resignFirstResponder()
+-            }
+-            guard window.rootViewController?.presentedViewController == nil else { return }
++            guard enabled else {
++                if listener.isFirstResponder { listener.resignFirstResponder() }
++                if typer.isFirstResponder { typer.resignFirstResponder() }
++                return
++            }
++            guard SessionFocus.accepts(self) else { return }
++            if !typing && typer.isFirstResponder { typer.resignFirstResponder() }
+             let holder: UIView = typing ? typer : listener
+             if !holder.isFirstResponder { holder.becomeFirstResponder() }
+         }
 diff --git a/ios/Henge/MacSessionPresenter.swift b/ios/Henge/MacSessionPresenter.swift
 new file mode 100644
 --- /dev/null
 +++ b/ios/Henge/MacSessionPresenter.swift
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,92 @@
 +import SwiftUI
 +import UIKit
 +import GameController
@@ -812,6 +922,7 @@ new file mode 100644
 +    override func viewDidAppear(_ animated: Bool) {
 +        super.viewDidAppear(animated)
 +        refreshPreferences()
++        KeyboardCatcher.restoreFocus()
 +    }
 +    @objc private func refreshPreferences() {
 +        guard let window = viewIfLoaded?.window, window.isKeyWindow else { return }
@@ -968,13 +1079,14 @@ new file mode 100644
 diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 --- a/ios/Henge/SessionView.swift
 +++ b/ios/Henge/SessionView.swift
-@@ -47,7 +47,19 @@
+@@ -47,7 +47,20 @@
      @State private var controlsHidden = false
      @State private var showRevealHint = false
      @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
 -    @State private var pointerRefused = false
++    @State private var loginPointer = Device.isPad
 +    @State private var nativeTouch = false
-+    @AppStorage("henge.menuClearance") private var protectMenu = true
++    @AppStorage("henge.insetDesktop") private var protectMenu = false
 +    @AppStorage("henge.lockMouse") private var lockMouse = true
 +    @State private var pointerSummary = "Checking pointer"
 +
@@ -989,16 +1101,18 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
      @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
      @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
      /// Once per install: macOS's moving wallpapers and aerial screen saver are video, decoded by the emulated
-@@ -65,7 +77,7 @@
+@@ -65,7 +78,9 @@
  
  
      private var touchMode: TrackpadTouchMode {
 -        TrackpadTouchMode(rawValue: touchModeRaw) ?? .trackpad
-+        nativeTouch ? .nativePanel : (TrackpadTouchMode(rawValue: touchModeRaw) ?? .trackpad)
++        if nativeTouch { return .nativePanel }
++        if loginPointer { return .directPointer }
++        return TrackpadTouchMode(rawValue: touchModeRaw) ?? .trackpad
      }
  
      private var systemIMEBinding: Binding<Bool> {
-@@ -114,7 +126,9 @@
+@@ -114,7 +129,9 @@
                  typing: keyboard == .systemIME,
                  sillKeyboardOpen: false,
                  centre: zoomCentre,
@@ -1009,7 +1123,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              )
              ZStack(alignment: .topLeading) {
                  (landscape || zoomed ? Color.black : Desk.page)
-@@ -184,15 +198,21 @@
+@@ -184,15 +201,22 @@
                          floatingControls(layout)
                              .zIndex(10)
                      }
@@ -1025,6 +1139,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                    if (showFrameMeter || nativeTouch) && !controlsHidden && !showRevealHint && Device.isPad {
 +                        VStack(alignment: .leading, spacing: 4) {
 +                            if nativeTouch { Label("USB Touch", systemImage: "hand.draw.fill") }
++                            else if touchMode == .directPointer { Label("Direct Touch", systemImage: "hand.point.up.left") }
 +                            if showFrameMeter {
 +                                Text("\(hostHz) Hz link · \(pulseHz) pulses/s").monospacedDigit()
 +                                Text("\(swapFPS) Mac/s · \(presentedFPS) shown/s · \(waitPercent)% wait").monospacedDigit()
@@ -1040,7 +1155,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      }
                      if showRevealHint {
                          Label(L10n.text("Tap with four fingers to show the toolbar"), systemImage: "hand.tap")
-@@ -204,7 +224,7 @@
+@@ -204,7 +228,7 @@
                              .transition(.opacity)
                              .allowsHitTesting(false)
                      }
@@ -1049,7 +1164,15 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                          Label(L10n.text("Tip: Switch to a solid static wallpaper and set Screen Saver to \"Never\" in macOS System Settings for noticeably smoother performance."), systemImage: "speedometer")
                              .font(.system(size: 15, weight: .medium))
                              .foregroundStyle(.white)
-@@ -238,20 +258,16 @@
+@@ -225,6 +249,7 @@
+                 }
+                 if let error { errorCard(error, layout) }
+                 KeyboardCatcher(
++                    enabled: !pointerNeeded,
+                     active: systemIMEBinding,
+                     switchToSill: {
+                         keyboard = .sill
+@@ -238,21 +263,17 @@
              .animation(.easeInOut(duration: 0.22), value: controlsHidden)
              .animation(.easeInOut(duration: 0.25), value: showRevealHint)
              .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
@@ -1068,12 +1191,14 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +        .ignoresSafeArea(.container, edges: Device.isPad ? .all : [])
          .statusBarHidden(zoomed || Device.isPad)
 -        .persistentSystemOverlays(.hidden)
+-        .sheet(isPresented: $showDetails) { details }
 +        .persistentSystemOverlays(Device.isPad ? .automatic : .hidden)
 +        .defersSystemGestures(on: Device.isPad ? .all : [])
-         .sheet(isPresented: $showDetails) { details }
++        .sheet(isPresented: $showDetails, onDismiss: { KeyboardCatcher.restoreFocus() }) { details }
          .confirmationDialog(L10n.format("Force shut down \"%@\"?", String(describing: mac.name)), isPresented: $confirmStop, titleVisibility: .visible) {
              Button(L10n.text("Force Shut Down"), role: .destructive) { finish() }
-@@ -262,12 +278,17 @@
+         } message: {
+@@ -262,12 +283,18 @@
              zoomFollowing?.cancel()
              zoomFollowing = on ? Task { await followPointer() } : nil
          }
@@ -1082,6 +1207,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +        .onChange(of: pointerNeeded) { needsPointer in
 +            PointerLock.captureEnabled = lockMouse
 +            PointerLock.set(!needsPointer)
++            if !needsPointer { KeyboardCatcher.restoreFocus() }
 +        }
          .onChange(of: scenePhase) { phase in
              let currentMac = runningMac ?? mac
@@ -1092,7 +1218,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  return
              }
              HardwareKeys.releaseAll()
-@@ -275,6 +296,7 @@
+@@ -275,6 +302,7 @@
              HardwareMouse.shared.releaseButtons()
              henge_vm_absolute_cancel()
              VolumeClicks.shared.releaseButtons()
@@ -1100,7 +1226,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              if phase == .inactive { InstantResume.pause() }
              if phase == .background && bootRAM > 0 { InstantResume.suspend(currentMac, ramMB: bootRAM, cpus: bootCPUs) }
          }
-@@ -288,6 +310,7 @@
+@@ -288,6 +316,7 @@
          .onChange(of: cursorScale) { value in henge_vm_set_cursor_style(Int32(value), sharpCursor ? 1 : 0) }
          .onChange(of: sharpCursor) { value in henge_vm_set_cursor_style(Int32(cursorScale), value ? 1 : 0) }
          .onAppear {
@@ -1108,7 +1234,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              UIApplication.shared.isIdleTimerDisabled = true
              henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
              HardwareMouse.shared.start(scrollSpeed: scrollSpeed)
-@@ -295,6 +318,7 @@
+@@ -295,6 +324,7 @@
          }
          .onDisappear {
              UIApplication.shared.isIdleTimerDisabled = false
@@ -1116,7 +1242,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              zoomFollowing?.cancel()
              StickyKeys.shared.releaseAll()
              HardwareKeys.releaseAll()
-@@ -332,21 +356,37 @@
+@@ -332,21 +362,38 @@
              CGSize(width: min(touch.width / max(screen.width, 1), 1), height: min(touch.height / max(screen.height, 1), 1))
          }
  
@@ -1126,7 +1252,8 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              self.insets = insets
              let big = full.height >= 600 // an iPad on its side, or a window on one
 +            let topGuard: CGFloat = protect ? max(40, insets.top + 8) : 0
-+            let menuY = toolbar ? max(topGuard, insets.top) + 60 : topGuard
++            let menuY = topGuard
++            let overlayY = min(full.height / 2, max(insets.top + 36, menuY + 62))
              if zoomed {
                  // Upright, as tall as the device. On its side, bigger than it fits: a big screen needs less.
                  let height = landscape ? full.height * (big ? 1.5 : 2) : max(full.height - insets.bottom, full.width / aspect)
@@ -1139,12 +1266,12 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  fillsPhone = true
                  toolsY = 0
                  pad = .zero
-+                if toolbar { barY = menuY - 30 }
++                if toolbar { barY = overlayY }
 +            } else if landscape, Device.isPad {
 +                let head = min(menuY, full.height / 3)
 +                let foot = protect ? max(12, insets.bottom) : 0
 +                let room = max(1, full.height - head - foot)
-+                let width = max(1, full.width - 2 * max(insets.leading, insets.trailing))
++                let width = max(1, full.width - (protect ? 2 * max(insets.leading, insets.trailing) : 0))
 +                let h = min(room, width / aspect)
 +                let w = h * aspect
 +                screen = CGRect(x: (full.width - w) / 2, y: head + (room - h) / 2, width: w, height: h)
@@ -1152,11 +1279,11 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                fillsPhone = true
 +                toolsY = 0
 +                pad = .zero
-+                if toolbar { barY = head - 30 }
++                if toolbar { barY = overlayY }
              } else if landscape, big {
                  // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
                  let bar: CGFloat = 62
-@@ -382,7 +422,7 @@
+@@ -382,7 +429,7 @@
              } else {
                  let width = full.width - 16
                  let height = width / aspect
@@ -1165,7 +1292,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  touch = screen
                  fillsPhone = false
                  toolsY = screen.maxY + 10
-@@ -427,7 +467,7 @@
+@@ -427,7 +474,7 @@
          return VStack(spacing: 0) {
              ZStack {
                  Trackpad(
@@ -1174,18 +1301,19 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      pointerSpeed: mouseSpeed,
                      scrollSpeed: scrollSpeed,
                      reverseScrolling: reverseScrolling,
-@@ -492,7 +532,9 @@
+@@ -492,7 +539,10 @@
  
      private func selectTouchMode(_ mode: TrackpadTouchMode) {
          guard touchMode != mode else { return }
 -        touchModeRaw = mode.rawValue
++        loginPointer = false
 +        nativeTouch = mode == .nativePanel
 +        if !nativeTouch { touchModeRaw = mode.rawValue }
 +        if nativeTouch { henge_vm_touch_panel(1, nil) }
          UIImpactFeedbackGenerator(style: .light).impactOccurred()
      }
  
-@@ -510,6 +552,9 @@
+@@ -510,6 +560,9 @@
                  label: "Direct Touch Pointer",
                  onGlass: onGlass
              )
@@ -1195,20 +1323,20 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          }
          .padding(3)
          .background(onGlass ? Color.white.opacity(0.12) : Desk.raised, in: Capsule())
-@@ -683,6 +728,30 @@
+@@ -683,6 +736,30 @@
      private var details: some View {
          NavigationStack {
              List {
 +                Section("Input & Display") {
 +                    if Device.isPad {
-+                        Toggle("Protect Mac menu bar", isOn: $protectMenu)
++                        Toggle("Inset desktop below iPad status bar", isOn: $protectMenu)
 +                        Toggle("Capture trackpad or mouse", isOn: $lockMouse)
 +                        LabeledContent("Last pointer state", value: pointerSummary)
 +                        Button("Retry capture and close") {
 +                            lockMouse = true
 +                            showDetails = false
 +                        }
-+                        Text("Close this panel to use the Mac pointer. Four fingers toggle the toolbar. Menu protection keeps the desktop below the iPad status area.")
++                        Text("Four fingers toggle the floating toolbar. Leave the inset off for edge-to-edge display. Use the inset only if iPadOS covers the Mac menu.")
 +                            .font(.footnote).foregroundStyle(.secondary)
 +                    }
 +                    Toggle("Adaptive cooling", isOn: $adaptiveCooling)
@@ -1220,13 +1348,13 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                    LabeledContent("Mac frame swaps", value: "\(swapFPS)/s")
 +                    LabeledContent("Waiting for a drawable", value: "\(waitPercent)%")
 +                    LabeledContent("Metal presentations", value: "\(presentedFPS) FPS")
-+                    Text("For Native USB Touch, launch Touch Link inside macOS 27.3 first. Then tap the drawing hand in the toolbar. Switch back to the pointer to disconnect.")
++                    Text("Use the middle hand for touch at login. After signing in, open Touch Link and select the drawing hand for native multitouch.")
 +                        .font(.footnote).foregroundStyle(.secondary)
 +                }
                  Section(phase) {
                      let ramText = bootRAM % 1024 == 0
                          ? "\(bootRAM / 1024) GB"
-@@ -875,7 +944,8 @@
+@@ -875,7 +952,8 @@
      }
  
      private func applyHostHeat(_ state: ProcessInfo.ThermalState) {
@@ -1236,7 +1364,18 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          henge_vm_set_host_thermal_pressure(high ? 1 : 0)
          thermalState = state
          HengeLog.log("session", "thermal state: \(Self.thermalLabel(state))")
-@@ -1028,6 +1098,12 @@
+@@ -897,6 +975,10 @@
+         controlsHidden = false
+         keyboard = .none
+         sillKeyboard.releaseAll()
++        if Device.isPad {
++            nativeTouch = false
++            loginPointer = true
++        }
+         showRevealHint = false
+         zoomCentre = CGPoint(x: 0.5, y: 0.5)
+         map = nil
+@@ -1028,6 +1110,12 @@
          var lastTime = ProcessInfo.processInfo.systemUptime
          var lastGPUSample = lastTime
          var lastGPUFrames = henge_vm_gpu_frames()
@@ -1249,7 +1388,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          var tick = 0
          while !Task.isCancelled {
              state = henge_vm_state()
-@@ -1058,6 +1134,31 @@
+@@ -1058,6 +1146,31 @@
              }
              tick += 1
              let report = tick % 10 == 0

@@ -34,7 +34,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-272-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-273-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -69,7 +69,7 @@ jobs:
           git diff --check
           git diff --stat
           test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
-          echo '88dc3a37817514ad00f861b83080966df1b23d01120e0a414404df2831a39916  ../Recipe/input.patch' | shasum -a 256 -c -
+          echo '6ee6a2346aa32994998fabfbdf26b9d684d6d04eb43744398880fff7ea2251f3  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
           git diff --check
@@ -88,7 +88,68 @@ jobs:
           PY
             plutil -insert IDreamCompatibilitySDK -bool true ios/Henge/Info.plist
           fi
-          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{HengeApp,MacSessionPresenter,SessionView,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine,ExternalMacDisplay,LegacyExternalDisplay}.swift
+          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{HengeApp,MacSessionPresenter,SessionView,Input,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine,ExternalMacDisplay,LegacyExternalDisplay}.swift
+          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library ios/Henge/{SillKeyboardModel,SillTouchEngine,SessionHUDPolicy}.swift tests/test_sill_controls.swift -o "$RUNNER_TEMP/controls"
+          "$RUNNER_TEMP/controls"
+          # Exercise the actual responder predicate with a small model of the UIKit hierarchy.
+          {
+            cat <<'SWIFT'
+          import Foundation
+          final class UIView {
+              var window: UIWindow?
+              var parent: UIView?
+              func isDescendant(of view: UIView) -> Bool {
+                  self === view || parent?.isDescendant(of: view) == true
+              }
+          }
+          final class UIViewController {
+              var viewIfLoaded: UIView? = UIView()
+              var isBeingDismissed = false
+              var presentedViewController: UIViewController?
+          }
+          final class Scene {
+              enum Phase { case foregroundActive, background }
+              var activationState = Phase.foregroundActive
+          }
+          final class UIWindow {
+              var isKeyWindow = true
+              var windowScene: Scene? = Scene()
+              var rootViewController: UIViewController? = UIViewController()
+          }
+          SWIFT
+            sed -n '/^enum SessionFocus {/,/^}$/p' ios/Henge/Input.swift
+            cat <<'SWIFT'
+          MainActor.assumeIsolated {
+              let window = UIWindow(), listener = UIView(), host = UIViewController()
+              let root = window.rootViewController!
+              precondition(!SessionFocus.accepts(listener))
+              listener.window = window
+              listener.parent = root.viewIfLoaded
+              precondition(SessionFocus.accepts(listener))
+              root.presentedViewController = host
+              precondition(!SessionFocus.accepts(listener))
+              let child = UIView()
+              child.parent = host.viewIfLoaded
+              listener.parent = child
+              precondition(SessionFocus.accepts(listener))
+              host.presentedViewController = UIViewController()
+              precondition(!SessionFocus.accepts(listener))
+              host.presentedViewController = nil
+              precondition(SessionFocus.accepts(listener))
+              window.isKeyWindow = false
+              precondition(!SessionFocus.accepts(listener))
+              window.isKeyWindow = true
+              window.windowScene?.activationState = .background
+              precondition(!SessionFocus.accepts(listener))
+              window.windowScene?.activationState = .foregroundActive
+              precondition(SessionFocus.accepts(listener))
+              host.isBeingDismissed = true
+              precondition(!SessionFocus.accepts(listener))
+          }
+          print("PASS 10 keyboard routing cases")
+          SWIFT
+          } > "$RUNNER_TEMP/Focus.swift"
+          xcrun swift "$RUNNER_TEMP/Focus.swift"
           {
             echo 'import SwiftUI'
             echo 'enum Device { static let isPad = true }'
@@ -104,12 +165,19 @@ jobs:
                           precondition(l.screen.maxY <= size.height + 0.001)
                           precondition(abs(l.screen.width/l.screen.height - aspect) < 0.0001)
                           precondition(l.touch.size == size)
-                          if toolbar { precondition(l.barY! + 28 <= l.screen.minY) }
+                          if toolbar { precondition(l.barY! >= 30) }
                       }
                   }
               }
           }
           print("PASS 24 desktop geometry cases")
+          let panel = CGSize(width: 1376, height: 1032)
+          for toolbar in [false, true] {
+              let l = Layout(full: panel, insets: EdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0), landscape: true, zoomed: false, typing: false, centre: .zero, aspect: 4.0/3, protect: false, toolbar: toolbar)
+              precondition(l.screen == CGRect(origin: .zero, size: panel))
+              precondition(l.touch == l.screen)
+          }
+          print("PASS full panel with toolbar open and closed")
           for limit in [30,60,120] {
               var budget = DisplayBudget(maximum: limit, adaptive: true, heat: .nominal)
               budget.observe(now: 1, active: false)
@@ -135,7 +203,7 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 272' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 273' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -198,7 +266,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 272
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 273
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
