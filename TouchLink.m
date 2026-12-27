@@ -113,9 +113,13 @@ static NSTextField *label(NSString *text, CGFloat y, CGFloat height, CGFloat siz
     test.font=[NSFont systemFontOfSize:15 weight:NSFontWeightMedium];
     [pad addSubview:test];
     NSClickGestureRecognizer *g=[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(checkTouch:)];
-    g.numberOfTouchesRequired=2;
+    if ([g respondsToSelector:NSSelectorFromString(@"setNumberOfTouchesRequired:")]) {
+        [g setValue:@2 forKey:@"numberOfTouchesRequired"];
+        [pad addGestureRecognizer:g];
+    } else {
+        test.stringValue=@"Two-finger test requires macOS 27";
+    }
     g.allowedTouchTypes=NSTouchTypeMaskDirect;
-    [pad addGestureRecognizer:g];
     label(@"Close this window to keep Touch Link in the menu bar. Use Touch → Quit to stop listening for a panel.",11,42,12,NO);
     item=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     item.button.title=@"Touch";

@@ -5,18 +5,23 @@
 name: iDream native touch and display test
 on:
   workflow_dispatch:
+    inputs:
+      compatibility:
+        description: Also support the standard macOS 26 image when Xcode 27 runners are busy
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: storage-ipa
+  group: storage-ipa-${{ inputs.compatibility && 'compatibility' || 'current' }}
   cancel-in-progress: false
 
 jobs:
   package:
     if: github.event.repository.private == false
-    runs-on: xcode-27
+    runs-on: ${{ inputs.compatibility && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 55
     env:
       HUSK: ${{ github.workspace }}/Husk
@@ -60,7 +65,22 @@ jobs:
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
           git diff --check
-          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{SessionView,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine}.swift
+          if [ "${{ inputs.compatibility }}" = true ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          d=Path("ios/Henge")
+          p=d/"ExternalMacDisplay.swift"
+          s=p.read_text()
+          a=s.index("        if #available(iOS 27.0, *)")
+          b=s.index("\n    }", a)
+          p.write_text(s[:a]+"        session"+s[b:])
+          p=d/"LegacyExternalDisplay.swift"
+          s=p.read_text()
+          p.write_text(s.replace("if #available(iOS 27.0, *) { return false } else { return true }","return true"))
+          PY
+            plutil -insert IDreamCompatibilitySDK -bool true ios/Henge/Info.plist
+          fi
+          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{SessionView,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine,ExternalMacDisplay,LegacyExternalDisplay}.swift
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
@@ -144,7 +164,7 @@ jobs:
           if-no-files-found: error
   helper:
     if: github.event.repository.private == false
-    runs-on: xcode-27
+    runs-on: ${{ inputs.compatibility && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 12
     permissions:
       contents: read
@@ -169,7 +189,9 @@ jobs:
           plutil -insert LSMinimumSystemVersion -string 27.0 "$plist"
           plutil -insert NSHighResolutionCapable -bool YES "$plist"
           plutil -insert NSPrincipalClass -string NSApplication "$plist"
-          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=27.0 -O2 -fobjc-arc -fblocks -Wall -Wextra -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit -framework QuartzCore TouchLink.m -o "$app/Contents/MacOS/TouchLink"
+          min=27.0
+          if [ "${{ inputs.compatibility }}" = true ]; then min=26.0; fi
+          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min="$min" -O2 -fobjc-arc -fblocks -Wall -Wextra -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit -framework QuartzCore TouchLink.m -o "$app/Contents/MacOS/TouchLink"
           codesign --force --sign - --timestamp=none "$app"
           codesign --verify --strict --verbose=2 "$app"
           ditto -c -k --keepParent "$app" Touch-Link-270.zip
