@@ -1,0 +1,629 @@
+# GPL-3.0. Generated workloads only, no guest image or personal data.
+name: Compare CPU paths on Apple silicon
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpu:
+    if: github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JacobSalih/iDream
+          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
+          persist-credentials: false
+          path: Stock
+      - name: Reproduce the 279 source and apply one engine patch
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir Earlier Current
+          git -C Stock archive HEAD | tar -xf - -C Earlier
+          (cd Earlier
+          echo '4cd6748998b25ba193f675495b8f73566f5603feb6f21fb3ddc7541f45d1d66b  ../Recipe/disk.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/disk.patch
+          echo '455490693c92ef869bb63810bb8b69a9e0c2e1cbbd073dd1e2fe4def9bbeb476  ../Recipe/input.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/input.patch
+          echo 'cb1dfb1919f02e330beedc8b470e01503fdcfae7d89ff37d8030a373cab64aeb  ../Recipe/memory.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/memory.patch
+          echo '455db6c98d98a9d548677196c99e387f997b2dc6bdc0a75854594ed7e1de72dc  ../Recipe/shared.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/shared.patch
+          echo '5cf205539851adaf0aceca732efcf0c2229cd7d40668dd7b54c2dd42e2f1cc90  ../Recipe/tuning.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/tuning.patch
+          echo '03c81c4cd5932ac652caedd54194b3c0c585a40b758310e3bdd4aa916b93e1c8  ../Recipe/display.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/display.patch
+          echo 'd4663acf35415087feac7f7a2a7b1201249e3ce88b9b6a3c9288001faf6d0dc8  ../Recipe/runs.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/runs.patch
+          echo '603957882de2ea04b6d15839322e30ff6c29620ae59d64d204af5e02f351fbae  ../Recipe/jump.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/jump.patch
+          echo 'f9284849f35e47df00250550a287d02cc20862f9905071c82eb8b85b327f3a94  ../Recipe/meter.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/meter.patch
+          echo 'f4f30e46fac8d14279a93190aa48aaf607429975eab2a0682a10e9ae497c12fa  ../Recipe/profile.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/profile.patch
+          echo 'e1296ab182038894051a52565c82856ac185c97aa5ce047c8b2b6cf579311503  ../Recipe/motion.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/motion.patch
+          )
+          cp -R Earlier/. Current/
+          cd Current
+          echo 'b7ba28903420a95c0e7e67803fdd9e63c8891be8fc9b5c5b492812cf750284d2  ../Recipe/address.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/address.patch
+      - name: Create a mixed workload and a cold translation workload
+        run: |
+          set -euo pipefail
+          cat > multi.c <<'C'
+          #include "dispatch.h"
+          #include <pthread.h>
+          #include <sched.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <stdatomic.h>
+          #include <time.h>
+          static HvMachine m;
+          static HvCpu cpus[HV_MAX_CPUS];
+          enum { blocks = 4096, rounds = 200000 };
+          static int mixed;
+          static uint64_t *page;
+          static _Atomic int ready, start, warmed, repeat;
+          static void *worker(void *arg) {
+              HvCpu *c = arg;
+              uint64_t initial_pc = c->pc;
+              atomic_fetch_add(&ready, 1);
+              while (!atomic_load(&start)) sched_yield();
+              int reason = hv_run(c);
+              uint64_t expected = (uint64_t)rounds * (rounds + 1) / 2;
+              if (reason != HV_EXIT_HALT || c->x[0] != 0 || c->pc != m.stop_pc ||
+                  (!mixed && c->icount != rounds) ||
+                  (mixed && (c->x[5] != expected || page[c->index * 2048] != expected))) {
+                  fprintf(stderr,"Unexpected exit %d, dispatches %llu\n",reason,(unsigned long long)c->icount);
+                  exit(6);
+              }
+              if (mixed && getenv("COMPARE_WARM")) {
+                  page[c->index * 2048] = 0;
+                  c->pc = initial_pc;
+                  c->x[0] = 1000000;
+                  c->x[5] = 0;
+                  atomic_fetch_add(&warmed, 1);
+                  while (!atomic_load(&repeat)) sched_yield();
+                  reason = hv_run(c);
+                  expected = 1000000ull * 1000001ull / 2;
+                  if (reason != HV_EXIT_HALT || c->pc != m.stop_pc || c->x[0] ||
+                      c->x[5] != expected || page[c->index * 2048] != expected) exit(9);
+              }
+              return NULL;
+          }
+          int main(int argc, char **argv) {
+              int n = argc >= 2 ? atoi(argv[1]) : 0;
+              mixed = argc == 3 && !strcmp(argv[2], "mixed");
+              if (n < 1 || n > HV_MAX_CPUS || hv_machine_init(&m, 16 << 20)) return 2;
+              size_t bytes = blocks * 32;
+              uint32_t *p = aligned_alloc(16384, bytes);
+              page = aligned_alloc(16384, 16384 * n);
+              if (!p || !page) return 3;
+              memset(p, 0, bytes);
+              memset(page, 0, 16384 * n);
+              p[0] = 0xf1000400;  /* subs x0, x0, #1 */
+              p[1] = 0x9a821023;  /* csel x3, x1, x2, ne */
+              p[2] = 0xd61f0060;  /* br x3 */
+              if (mixed) {
+                  /* Chaining on. Read, add and store to a private data page, then
+                     visit all 4096 code blocks in a nonadjacent permutation. */
+                  for (int i = 0; i < blocks; i++) {
+                      uint32_t *b = p + i * 8;
+                      int next = (i * 109 + 123) & (blocks - 1);
+                      uint32_t words = (uint32_t)((next - i) * 8 - 3);
+                      b[0] = 0xf9400085; /* ldr x5,[x4] */
+                      b[1] = 0x8b0000a5; /* add x5,x5,x0 */
+                      b[2] = 0xf9000085; /* str x5,[x4] */
+                      b[3] = 0x10000001 | ((words & 0x7ffff) << 5); /* adr x1,next */
+                      b[4] = 0xf1000400;
+                      b[5] = 0x9a821023;
+                      b[6] = 0xd61f0060;
+                  }
+              }
+              if (hv_machine_add_ram(&m, 0x10000, bytes, p, 1) ||
+                  hv_machine_add_ram(&m, 0x40000, 16384 * n, page, 0)) return 4;
+              m.stop_pc = 0x30000;
+              m.chain = mixed; /* Off only for the forced-dispatch control. */
+              pthread_t threads[HV_MAX_CPUS];
+              for (int i = 0; i < n; i++) {
+                  HvCpu *c = cpus + i;
+                  hv_cpu_reset_index(c, &m, i);
+                  c->pc = c->x[1] = 0x10000;
+                  c->x[0] = rounds;
+                  c->x[2] = m.stop_pc;
+                  if (mixed) {
+                      c->el = 0; c->spsel = 0;
+                      c->x[4] = 0x40000 + 16384 * i;
+                      c->pc += i * 257 * 32;
+                  }
+                  c->off = 0;
+              }
+              for (int i = 0; i < n; i++)
+                  if (pthread_create(threads+i, NULL, worker, cpus+i)) return 5;
+              while (atomic_load(&ready) < n) sched_yield();
+              uint64_t at = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+              atomic_store(&start, 1);
+              if (mixed && getenv("COMPARE_WARM")) {
+                  while (atomic_load(&warmed) < n) sched_yield();
+                  uint64_t begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+                  printf("first %.5f\n", (begin - at) / 1e6);
+                  at = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+                  atomic_store(&repeat, 1);
+              }
+              for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
+              double elapsed = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - at) / 1e6;
+              if (mixed && (m.nblocks < blocks || m.stats.block_flushes)) return 7;
+              printf("%.4f\n", elapsed);
+              hv_machine_free(&m);
+              free(page);
+              free(p);
+              return 0;
+          }
+          C
+          cat > boot.c <<'C'
+          #include "dispatch.h"
+          #include <pthread.h>
+          #include <sched.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <stdatomic.h>
+          #include <time.h>
+          static HvMachine m;
+          static HvCpu cpus[HV_MAX_CPUS];
+          enum { blocks = 32768, rounds = 32768 };
+          static int mixed;
+          static uint64_t *page;
+          static _Atomic int ready, start, warmed, repeat;
+          static void *worker(void *arg) {
+              HvCpu *c = arg;
+              uint64_t initial_pc = c->pc;
+              atomic_fetch_add(&ready, 1);
+              while (!atomic_load(&start)) sched_yield();
+              int reason = hv_run(c);
+              uint64_t expected = (uint64_t)rounds * (rounds + 1) / 2;
+              if (reason != HV_EXIT_HALT || c->x[0] != 0 || c->pc != m.stop_pc ||
+                  (!mixed && c->icount != rounds) ||
+                  (mixed && (c->x[5] != expected || page[c->index * 2048] != expected))) {
+                  fprintf(stderr,"Unexpected exit %d, dispatches %llu\n",reason,(unsigned long long)c->icount);
+                  exit(6);
+              }
+              if (mixed && getenv("COMPARE_WARM")) {
+                  page[c->index * 2048] = 0;
+                  c->pc = initial_pc;
+                  c->x[0] = 1000000;
+                  c->x[5] = 0;
+                  atomic_fetch_add(&warmed, 1);
+                  while (!atomic_load(&repeat)) sched_yield();
+                  reason = hv_run(c);
+                  expected = 1000000ull * 1000001ull / 2;
+                  if (reason != HV_EXIT_HALT || c->pc != m.stop_pc || c->x[0] ||
+                      c->x[5] != expected || page[c->index * 2048] != expected) exit(9);
+              }
+              return NULL;
+          }
+          int main(int argc, char **argv) {
+              int n = argc >= 2 ? atoi(argv[1]) : 0;
+              mixed = argc == 3 && !strcmp(argv[2], "mixed");
+              if (n < 1 || n > HV_MAX_CPUS || hv_machine_init(&m, 128 << 20)) return 2;
+              size_t bytes = blocks * 32;
+              uint32_t *p = aligned_alloc(16384, bytes);
+              page = aligned_alloc(16384, 16384 * n);
+              if (!p || !page) return 3;
+              memset(p, 0, bytes);
+              memset(page, 0, 16384 * n);
+              p[0] = 0xf1000400;  /* subs x0, x0, #1 */
+              p[1] = 0x9a821023;  /* csel x3, x1, x2, ne */
+              p[2] = 0xd61f0060;  /* br x3 */
+              if (mixed) {
+                  /* Chaining on. Read, add and store to a private data page, then
+                     visit all 32768 code blocks in a nonadjacent permutation. */
+                  for (int i = 0; i < blocks; i++) {
+                      uint32_t *b = p + i * 8;
+                      int next = (i * 109 + 123) & (blocks - 1);
+                      uint32_t words = (uint32_t)((next - i) * 8 - 3);
+                      b[0] = 0xf9400085; /* ldr x5,[x4] */
+                      b[1] = 0x8b0000a5; /* add x5,x5,x0 */
+                      b[2] = 0xf9000085; /* str x5,[x4] */
+                      b[3] = 0x10000001 | ((words & 0x7ffff) << 5); /* adr x1,next */
+                      b[4] = 0xf1000400;
+                      b[5] = 0x9a821023;
+                      b[6] = 0xd61f0060;
+                  }
+              }
+              if (hv_machine_add_ram(&m, 0x10000, bytes, p, 1) ||
+                  hv_machine_add_ram(&m, 0x400000, 16384 * n, page, 0)) return 4;
+              m.stop_pc = 0x110000;
+              m.chain = mixed; /* Off only for the forced-dispatch control. */
+              pthread_t threads[HV_MAX_CPUS];
+              for (int i = 0; i < n; i++) {
+                  HvCpu *c = cpus + i;
+                  hv_cpu_reset_index(c, &m, i);
+                  c->pc = c->x[1] = 0x10000;
+                  c->x[0] = rounds;
+                  c->x[2] = m.stop_pc;
+                  if (mixed) {
+                      c->el = 0; c->spsel = 0;
+                      c->x[4] = 0x400000 + 16384 * i;
+                      c->pc += (getenv("SAME_START") ? 0 : i * 257 * 32);
+                  }
+                  c->off = 0;
+              }
+              for (int i = 0; i < n; i++)
+                  if (pthread_create(threads+i, NULL, worker, cpus+i)) return 5;
+              while (atomic_load(&ready) < n) sched_yield();
+              uint64_t at = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+              atomic_store(&start, 1);
+              if (mixed && getenv("COMPARE_WARM")) {
+                  while (atomic_load(&warmed) < n) sched_yield();
+                  uint64_t begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+                  printf("first %.5f\n", (begin - at) / 1e6);
+                  at = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+                  atomic_store(&repeat, 1);
+              }
+              for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
+              double elapsed = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - at) / 1e6;
+              if (mixed && (m.nblocks < blocks || m.stats.block_flushes)) return 7;
+              printf("count %d %zu\n", (int)m.nblocks, m.jit.used * 4); printf("%.4f\n", elapsed);
+              hv_machine_free(&m);
+              free(page);
+              free(p);
+              return 0;
+          }
+          C
+      - name: Generate native reference comparisons
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in ('Current','Earlier'):
+              root = Path(name)
+              def insert(p, mark, before):
+                  f = root/p
+                  s = f.read_text()
+                  assert s.count(mark)==1, mark
+                  f.write_text(s.replace(mark,before+mark))
+              insert('core/machine.c','    if (getenv("HV_SUPERBLOCKS"))', '    if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));\n')
+              # Compare mixed, immediate, vector, pair, writeback and page-tail forms
+              # to the native CPU. The harness checks registers and all 64 KiB.
+              import random
+              rng=random.Random(203)
+              sources=[]; tests=[]
+              for i in range(144):
+                  n='adjacent_'+str(i)
+                  tests.append(n)
+                  shift=[0,8,32,48,120,264,512,1024][i%8]
+                  prog=['PROGRAM '+n,'    mov x15, x0','    ldr x17, [x15]','    add x10, x0, #4, lsl #12',
+                        f'    sub x10, x10, #{shift}','    add x11, x10, #512','    ldr x17, [x10]']
+                  for k in range(20):
+                      base=11 if i%4==2 and (k//3)%2 else 10
+                      reg=rng.choice([1,2,3,5,6,7,9,12,13,14,15,16])
+                      reg2=rng.choice([4,8,19,20,21])
+                      pos=rng.choice([0,8,16,24,64,128,248,320])
+                      if i%4==0:pos+=32
+                      op=rng.choice(['ldr','str'])
+                      if k==6 and i%5==0: ins=f'{op} x{reg}, [x{base}], #16'
+                      elif k==8 and i%5==1: ins=f'{op} x{reg}, [x{base}, #-16]!'
+                      elif k==10 and i%3==0: ins='add x10, x10, #8'
+                      elif k%7==0: ins=f'{op} q{reg}, [x{base}, #{pos//16*16}]'
+                      elif k%3==0: ins=f'{op[:2]}p x{reg}, x{reg2}, [x{base}, #{pos}]'
+                      elif k%5==0: ins=f'{op}b w{reg}, [x{base}, #{pos+3}]'
+                      elif k%4==0: ins=f'{op[:2]}ur x{reg}, [x{base}, #-24]'
+                      else: ins=f'{op} x{reg}, [x{base}, #{pos}]'
+                      prog.append('    '+ins)
+                  sources.extend(prog+['END '+n])
+              for i in range(96):
+                  n='adjacent_'+str(144+i)
+                  tests.append(n)
+                  pad=[0,1,4,7,8,12,15,16,23,24,32,128][i%12]
+                  prog=['PROGRAM '+n, '    add x10, x0, #4, lsl #12', f'    sub x10, x10, #{pad}']
+                  for j in range(4):
+                      a=(i+j)%8
+                      x=[5,6,7,8,11,15,18,28][a]
+                      prefix=['ldr','str','ldp','stp'][j]
+                      operands=f'x{x}'+(', x12' if j>=2 else '')
+                      prog.append(f'    {prefix} {operands}, [x10, #{8*j}]')
+                      if j==0:prog.append('    add x5,x5,#17')
+                      if j==1 and i%4==1:prog.append('    add x10,x10,#8')
+                      if j==1 and i%4==2:prog.append('    add x15,x15,#1')
+                      if j==2 and i%4==3:prog.append('    eor x4,x4,x5')
+                  sources.extend(prog+['END '+n])
+              # Exercise first guard, second guard and independently mapped pages.
+              for i in range(144):
+                  n='adjacent_'+str(240+i)
+                  tests.append(n)
+                  p0=[32,128,1024,8][i%4]
+                  p1=[1024,16,40,512][(i//4)%4]
+                  prog=['PROGRAM '+n,'    add x10,x0,#4,lsl #12','    add x11,x0,#8,lsl #12',
+                        f'    sub x10,x10,#{p0}',f'    sub x11,x11,#{p1}']
+                  for j in range(2 + (i//16)%6):
+                      a=['ldp q6,q7,[x10],#32','ldp x7,x9,[x10],#16','ldr x6,[x10],#16','ldr q7,[x10],#16'][i%4]
+                      b=['stp q6,q7,[x11],#32','stp x7,x9,[x11],#16','str x6,[x11],#16','str q7,[x11],#16'][i%4]
+                      prog.extend(['    '+a,'    '+b])
+                  if i%5==0: prog.extend(['    ldr x6,[x10],#8','    add x7,x6,#33','    str x7,[x10,#8]'])
+                  if i%7==0: prog.extend(['    ldr x15,[x11,#-16]!','    add x6,x15,#7','    str x6,[x11,#72]'])
+                  sources.extend(prog+['END '+n])
+              insert('tests/mem_programs.S','PROGRAM mmio\n','\n'.join(sources)+'\n')
+              insert('tests/test_mem.c','DECLARE_PROGRAM(mmio);',''.join('DECLARE_PROGRAM('+n+');\n' for n in tests))
+              insert('tests/test_mem.c','    TEST_PROGRAM(dczva),',''.join('    TEST_PROGRAM('+n+'),\n' for n in tests))
+              # Count the real hot and cold words, excluding chunk reservation slack.
+              insert('core/translate.c','int hv_translate_place(HvMachine *m, HvBlock *b) {','__thread uint64_t compare_hot, compare_cold;\n')
+              insert('core/translate.c','    hv_jit_finish2(&m->jit, dst,','    compare_hot+=e->nhot; compare_cold+=e->ncold;\n')
+              insert('tests/test_bench.c','        double cold_ms =','        extern __thread uint64_t compare_hot, compare_cold;\n        fprintf(stderr,"WORDS %s %s %llu %llu\\n",getenv("HV_GROUPS"),p->name,(unsigned long long)compare_hot,(unsigned long long)compare_cold); compare_hot=compare_cold=0;\n')
+              insert('tests/test_bench.c','DECLARE_PROGRAM(bench_loop);','DECLARE_PROGRAM(bench_update);\nDECLARE_PROGRAM(bench_tiles);\nDECLARE_PROGRAM(bench_edge);\nDECLARE_PROGRAM(bench_stack);\nDECLARE_PROGRAM(bench_records);\nDECLARE_PROGRAM(bench_pairs);\nDECLARE_PROGRAM(bench_streams);\nDECLARE_PROGRAM(bench_move);\nDECLARE_PROGRAM(bench_writeback);\nDECLARE_PROGRAM(bench_scatter);\n')
+              insert('tests/test_bench.c','TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_update), TEST_PROGRAM(bench_tiles), TEST_PROGRAM(bench_edge), TEST_PROGRAM(bench_stack), TEST_PROGRAM(bench_records), TEST_PROGRAM(bench_pairs), TEST_PROGRAM(bench_streams), TEST_PROGRAM(bench_move), TEST_PROGRAM(bench_writeback), TEST_PROGRAM(bench_scatter), ')
+              insert('tests/test_bench.c','        uint64_t expected0 =','        uint8_t expected[20480]; memcpy(expected,stack+4096,sizeof expected);\n')
+              insert('tests/test_bench.c','        double cold_ms =','        if (memcmp(stack+4096,expected,sizeof expected)) return 4;\n')
+              insert('tests/test_bench.c','            if (m.stats.translations != translated)', '            if (memcmp(stack+4096,expected,sizeof expected)) return 4;\n')
+              insert('tests/bench_programs.S','PROGRAM bench_loop\n','''PROGRAM bench_update
+              sub x1, sp, #7, lsl #12
+              mov x2, #1024
+          1:  mov x3, x1
+              mov x4, #128
+          2:  ldr x5, [x3]
+              add x5, x5, x2
+              str x5, [x3]
+              add x3, x3, #64
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_update
+          PROGRAM bench_tiles
+              sub x1, sp, #7, lsl #12
+              mov x2, #1024
+          1:  mov x3, x1
+              mov x4, #128
+          2:  ldp x8, x9, [x3]
+              ldp x10, x11, [x3,#16]
+              add x8, x8, x2
+              eor x9, x9, x4
+              add x10, x10, x8
+              add x11, x11, x9
+              stp x8, x9, [x3]
+              stp x10, x11, [x3,#16]
+              add x3, x3, #64
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_tiles
+          PROGRAM bench_edge
+              sub x1, sp, #4, lsl #12
+              sub x1, x1, #32
+              mov x2, #4096
+          1:  ldr x5, [x1]
+              add x5, x5, x2
+              str x5, [x1,#32]
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_edge
+          PROGRAM bench_stack
+              sub sp, sp, #6, lsl #12
+              movz x2, #2, lsl #16
+          1:  ldr x5, [sp,#16]
+              ldr x8, [sp,#24]
+              add x5, x5, x2
+              add x8, x8, x5
+              str x5, [sp,#16]
+              str x8, [sp,#24]
+              subs x2, x2, #1
+              b.ne 1b
+              add sp, sp, #6, lsl #12
+          END bench_stack
+          PROGRAM bench_records
+              sub x1, sp, #7, lsl #12
+              mov x2, #1024
+          1:  mov x3, x1
+              mov x4, #128
+          2:  ldr x5, [x3]
+              ldr x6, [x3,#8]
+              ldr x7, [x3,#16]
+              ldr x8, [x3,#24]
+              add x5, x5, x2
+              eor x6, x6, x4
+              add x7, x7, x5
+              add x8, x8, x6
+              str x5, [x3]
+              str x6, [x3,#8]
+              str x7, [x3,#16]
+              str x8, [x3,#24]
+              add x3, x3, #64
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_records
+          PROGRAM bench_pairs
+              sub x1, sp, #7, lsl #12
+              mov x2, #1024
+          1:  mov x3, x1
+              mov x4, #128
+          2:  ldp x5, x6, [x3]
+              ldp x7, x8, [x3,#16]
+              add x5, x5, x2
+              eor x6, x6, x4
+              add x7, x7, x5
+              add x8, x8, x6
+              stp x5, x6, [x3]
+              stp x7, x8, [x3,#16]
+              add x3, x3, #64
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_pairs
+          PROGRAM bench_streams
+              sub x1, sp, #7, lsl #12
+              mov x2, #2048
+          1:  mov x3, x1
+              add x9, x1, #2, lsl #12
+              mov x4, #64
+          2:
+              ldp q0,q1,[x3],#32
+              stp q0,q1,[x9],#32
+              ldp q2,q3,[x3],#32
+              stp q2,q3,[x9],#32
+              ldp q4,q5,[x3],#32
+              stp q4,q5,[x9],#32
+              ldp q6,q7,[x3],#32
+              stp q6,q7,[x9],#32
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_streams
+          PROGRAM bench_move
+              sub x1, sp, #7, lsl #12
+              mov x2, #2048
+          1:  mov x3, x1
+              add x9, x1, #2, lsl #12
+              mov x4, #64
+          2:
+              ldr q0,[x3],#16
+              str q0,[x9],#16
+              ldr q1,[x3],#16
+              str q1,[x9],#16
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_move
+          PROGRAM bench_writeback
+              sub x1, sp, #7, lsl #12
+              mov x2, #2048
+          1:  mov x3, x1
+              add x9, x1, #2, lsl #12
+              mov x4, #64
+          2:
+              ldr x6,[x3],#8
+              add x7,x6,#1
+              str x7,[x3],#8
+              ldp x5,x15,[x3],#16
+              add x5,x5,x15
+              stp x7,x5,[x3],#16
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_writeback
+          PROGRAM bench_scatter
+              sub x1, sp, #7, lsl #12
+              mov x2, #2048
+          1:  mov x3, x1
+              add x9, x1, #2, lsl #12
+              mov x4, #64
+          2:
+              ldr x6,[x3],#32
+              add x7,x6,x2
+              str x7,[x9],#32
+              ldr x15,[x3],#32
+              eor x15,x15,x7
+              str x15,[x9],#32
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_scatter
+          ''')
+          PY
+      - name: Compile both ARM64 engines with identical settings
+        run: |
+          set -euo pipefail
+          for build in Earlier Current; do
+            cp multi.c "$build/tests/bench_multi.c"
+            awk 'index($0,"$(B)/bench_sync_pressure:")==1 {print; getline; print}' "$build/Makefile" | sed 's/bench_sync_pressure/bench_multi/g' > "$build/multi.mk"
+            opt=-O2
+            cp boot.c "$build/tests/bench_boot.c"
+            sed 's/bench_multi/bench_boot/g' "$build/multi.mk" > "$build/boot.mk"
+            make -s -j3 -C "$build" -f Makefile -f multi.mk -f boot.mk CFLAGS="-std=c11 -Wall -Wextra $opt -mcpu=apple-m1 -g -Icore -Ihost -Idevices" build/test_bench build/bench_multi build/bench_boot build/test_mem build/test_jit build/test_mmu build/test_exc build/test_jit_metadata
+          done
+      - name: Verify registers, memory, page faults and invalidation
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          export HV_SUPERBLOCKS=1 HV_JUMP_MODE=2 HV_SHARE_MISS=1
+          for groups in 3 4 5 6 7; do
+            build=Current
+            if [ "$groups" = 3 ]; then build=Earlier; fi
+            export HV_GROUPS="$groups"
+            for setting in HV_JIT_SPLIT=1 HV_JIT_CAP=0 HV_TLBT=0 HV_COMPACT_JIT_METADATA=1 HV_RECHECK=0 HV_SUPERBLOCKS=0; do
+              for suite in test_mem test_mmu test_exc; do
+                echo "Check $build $groups $setting $suite"
+                env "$setting" "$build/build/$suite" | tail -1
+              done
+            done
+            for suite in test_jit test_jit_metadata; do
+              echo "Check $build $groups $suite"
+              "$build/build/$suite" | tail -1
+            done
+          done
+      - name: Time 20 paired rounds with alternating order
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          export HV_SUPERBLOCKS=1 HV_JIT_SPLIT=1
+          python3 - <<'PY'
+          from collections import defaultdict
+          from statistics import median
+          import os,subprocess,json
+          table=defaultdict(lambda:defaultdict(list))
+          sizes=defaultdict(list)
+          for i in range(20):
+              order=['312','412','512','612','712']
+              order=order[i%5:]+order[:i%5]
+              if i%10>=5: order.reverse()
+              for flag in order:
+                  g,m,j=flag
+                  env=dict(os.environ,HV_GROUPS=g,HV_SHARE_MISS=m,HV_JUMP_MODE=j,COMPARE_WARM='1')
+                  build='Earlier' if flag=='312' else 'Current'
+                  def run(tool,*args):
+                      ret=subprocess.run([build+'/build/'+tool,*map(str,args)],text=True,env=env,timeout=60,capture_output=True)
+                      if ret.returncode: print(flag,tool,args,ret.returncode,ret.stdout[-1200:],ret.stderr[-1200:],flush=True)
+                      ret.check_returncode()
+                      for row in ret.stderr.splitlines():
+                          if row.startswith('WORDS '):
+                              _,v,key,h,c=row.split()
+                              assert v==g
+                              sizes[flag,key].append((int(h),int(c)))
+                      return ret.stdout
+                  data=[json.loads(x) for x in run('test_bench','--batch',5,16).splitlines() if x.startswith('{')]
+                  assert len(data)==70
+                  for key in sorted({row['workload'] for row in data}):
+                      chosen=[r for r in data if r['workload']==key and r['round']>0]
+                      assert len(chosen)==4
+                      table[key][flag].append(median(r['jit_ms'] for r in chosen))
+                      table[key+'_native'][flag].append(median(r['native_ms'] for r in chosen))
+                  for n in (8,):
+                      t=run('bench_multi',n,'mixed')
+                      first=[float(x.split()[1]) for x in t.splitlines() if x.startswith('first ')]
+                      assert len(first)==1
+                      table['mixed_'+str(n)][flag].append(first[0])
+                      table['warm_'+str(n)][flag].append(float(t.strip().splitlines()[-1]))
+                  env.pop('COMPARE_WARM')
+                  for phase in ['cold','parallel']:
+                      if phase=='parallel': env['SAME_START']='1'
+                      t=run('bench_boot',8,'mixed')
+                      row=next(x for x in t.splitlines() if x.startswith('count ')).split()
+                      assert int(row[1]) == 32768
+                      table[phase+'_8'][flag].append(float(t.strip().splitlines()[-1]))
+                      table[phase+'_bytes'][flag].append(int(row[2]))
+              print('Round complete',i+1,flush=True)
+          for key,data in table.items():
+              print('PAIRED',key,json.dumps(data,separators=(',',':')))
+          for (flag,key),data in sorted(sizes.items()):
+              assert len(data)==20 and min(map(sum,data))>0
+              print('SIZE',flag,key,int(median(h for h,c in data)),int(median(c for h,c in data)))
+          PY

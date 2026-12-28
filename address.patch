@@ -1,0 +1,359 @@
+diff --git a/core/dispatch.c b/core/dispatch.c
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -133,6 +133,12 @@
+     HvRam *ram = hv_ram_lookup(m, pa);
+     uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
+     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
++    /* Blocks are prepended and never removed until all CPUs stop. In
++       shared startup work, notice a peer publishing the same translation
++       before writing duplicate executable bytes or taking the lock. */
++    int coalesce = hv_knob[HV_K_GROUPS] == 7;
++    HvBlock *seen = coalesce ? __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE) : NULL;
++    uint32_t seen_gen = gen;
+     HvBlock *b = find(m, h, va, pa, flags, gen);
+     if (b) {
+         jc[j].va = va, jc[j].b = b;
+@@ -163,6 +169,17 @@
+         m->stats.translate_ticks += mach_absolute_time() - t0;
+         m->stats.translated_insns += nb.ninsns;
+     }
++    if (coalesce) {
++        HvBlock *now = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE);
++        if (now != seen || gen != seen_gen) {
++            seen = now;
++            b = find(m, h, va, pa, flags, gen);
++            if (b) {
++                jc[j].va = va, jc[j].b = b;
++                return b;
++            }
++        }
++    }
+     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
+     size_t used0 = m->jit.used;
+     if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
+@@ -182,7 +199,9 @@
+             m->stats.tr_wait_ticks += mach_absolute_time() - w0;
+         }
+     }
+-    b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until a flush) */
++    /* Still check for a competing publication during placement. */
++    b = coalesce && __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE) == seen ?
++        NULL : find(m, h, va, pa, flags, gen);
+     if (b) {
+         pthread_mutex_unlock(&m->tr_mu);
+         jc[j].va = va, jc[j].b = b;
+@@ -209,6 +228,7 @@
+     b->next = m->hash[h];
+     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
+     pthread_mutex_unlock(&m->tr_mu);
++    if (coalesce) jc[j].va = va, jc[j].b = b;
+     return b;
+ flush_unlocked:
+     pthread_mutex_lock(&m->tr_mu);
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -82,7 +82,7 @@
+ #define GROUP_INSNS 48    /* and instructions */
+ typedef struct {
+     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
+-    uint8_t store, base, slot, live, local;
++    uint8_t store, base, slot, live, local, lane;
+     uint16_t first, last, end, accesses;
+     uint32_t copy_at;
+ } Group;
+@@ -121,6 +121,9 @@
+     int8_t gid[HV_MAX_BLOCK_INSNS];     /* the group an instruction is in, or -1 */
+     uint8_t grole[HV_MAX_BLOCK_INSNS];  /* 1: its first access, 2: a later one */
+     int32_t goff[HV_MAX_BLOCK_INSNS];   /* the access's address minus the base at the group's first */
++    HvMemOp decoded[HV_MAX_BLOCK_INSNS]; /* immediate accesses validated by this block's planner */
++    uint32_t planned, word[HV_MAX_BLOCK_INSNS];
++    uint8_t kind[HV_MAX_BLOCK_INSNS];
+     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
+     uint32_t cur_i;
+     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
+@@ -654,7 +657,13 @@
+         if (e->a_group && e->grp[e->a_group - 1].local) e->u_live = e->u_prev;
+         return;
+     }
+-    /* One scratch per distinct stolen register; x6, x7 and x15 use their own host register. */
++    /* Keep the checked host pointer in x6 across arithmetic inside a
++       local run. Even the guest's x6 lives in the CPU, so we can rename
++       up to two distinct stolen registers to x7/x15 without a spill. */
++    int keep_a = hv_knob[HV_K_GROUPS] >= 4 && !e->nogroup && e->u_prev && e->a_group &&
++                 e->grp[e->a_group - 1].local && e->cur_i < e->grp[e->a_group - 1].last;
++    if (keep_a) used = (used & ~((1u << 7) | (1u << 15))) | (1u << 6);
++    /* One scratch per distinct stolen register. */
+     int guest_of[4] = {-1, -1, -1, -1}, scratch_of[4];
+     uint8_t regs[4];
+     int n = 0;
+@@ -664,7 +673,7 @@
+         while (k < n && guest_of[k] != stolen[f]) k++;
+         if (k == n) {
+             guest_of[n] = stolen[f];
+-            scratch_of[n] = is_free(stolen[f]) ? stolen[f] : pick(&used);
++            scratch_of[n] = !keep_a && is_free(stolen[f]) ? stolen[f] : pick(&used);
+             regs[n] = scratch_of[n];
+             n++;
+         }
+@@ -693,6 +702,7 @@
+         put(e, STR_X(scratch_of[k], 28, slot_of(stolen[0])));
+     }
+     unspill(e, regs, n);
++    if (keep_a) e->u_live = e->u_prev; /* in this mode only x6 must have survived */
+ }
+ 
+ /* Write a translation-time constant to guest register rd (31 is XZR here). */
+@@ -1005,7 +1015,12 @@
+ 
+ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
+     HvMemOp op;
+-    if (hv_mem_decode(insn, &op) != 0) {
++    int mapped = hv_knob[HV_K_GROUPS] >= 4 && !hv_knob[HV_K_TEST3];
++    if (mapped && e->cur_i < HV_MAX_BLOCK_INSNS && e->gid[e->cur_i] >= 0) {
++        /* Only immediate singles/pairs have an id. Exclusive accesses
++           lowered to another opcode must decode the new instruction. */
++        op = e->decoded[e->cur_i];
++    } else if (hv_mem_decode(insn, &op) != 0) {
+         put_helper(e, pc, insn, HV_OP_UNDEF);
+         return;
+     }
+@@ -1076,16 +1091,32 @@
+         put(e, CBNZ_X(U));
+         put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+         put(e, LDR_X(U, T, gtlb + 24));
+-        if (!grp->local) put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
++        if (!grp->local && !mapped) put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
++        /* The second lane's guard can read its base as-is and uses
++           only x7/x15. Keep the first lane's x6 alive across it. */
++        if (grp->lane) {
++            if (A != 6 || T != 7 || U != 15 || (grp->lane == 15 && ch == A)) e->overflow = 1;
++            A = grp->lane;
++        }
+         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
++        if (!grp->local && mapped && !grp->lane) put(e, STR_X(A, 28, HV_CPU_GADDEND + 8 * grp->slot));
+     } else if (role == 2) {
+         int held = e->u_prev == grp->slot + 1 && U == 15;
+         /* HV_GROUPS=2. Adjacent offset operations in this same checked group
+            can address through x6 directly. The preceding operation must
+            have kept both scratch registers. Writeback, a new group, a
+            helper or any other instruction makes the next access rebuild. */
+-        if (held && A == 6 && op.mode == HV_ADDR_OFFSET && e->a_group == (int)(grp - e->grp) + 1) {
++        if (grp->lane) {
++            A = grp->lane;
++            bias = grp->lo;
++        } else if (held && A == 6 && (mapped || op.mode == HV_ADDR_OFFSET) && e->a_group == (int)(grp - e->grp) + 1) {
+             bias = e->a_bias;
++        } else if (mapped) {
++            /* Recover the checked host address directly. goff includes
++               every guest pre/post increment since the first operation. */
++            if (grp->local) e->overflow = 1;
++            put(e, LDR_X(A, 28, HV_CPU_GADDEND + 8 * grp->slot));
++            bias = grp->lo;
+         } else {
+             /* A local run never saved a spill slot. Reject this translation and
+                retry the entire block plain if the emitter ever loses x6. */
+@@ -1095,7 +1126,7 @@
+         }
+     }
+     /* Grouped: A + gimm is the host address (the access encodes gimm when it can). */
+-    int64_t gimm = role ? (op.mode == HV_ADDR_POST ? 0 : op.imm) - bias : 0;
++    int64_t gimm = role ? (mapped ? e->goff[e->cur_i] : (op.mode == HV_ADDR_POST ? 0 : op.imm)) - bias : 0;
+ 
+     /* Effective address into A, or used where it is: a guest base register with nothing added. */
+     int sp_base = !literal && op.rn == 31; /* the guest SP, which is the host SP while blocks run */
+@@ -1109,7 +1140,7 @@
+     } else if (literal) {
+         put_lit(e, A, pc + op.imm);
+     } else {
+-        int sp_imm = hv_knob[HV_K_GROUPS] == 3 && sp_base && op.imm != 0 &&
++        int sp_imm = hv_knob[HV_K_GROUPS] >= 3 && sp_base && op.imm != 0 &&
+                      (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE);
+         if (base_stolen && !sp_imm) {
+             put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
+@@ -1176,6 +1207,7 @@
+         int fits = pair ? gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64
+                         : (gimm >= 0 && gimm % scale == 0 && gimm / scale < 4096) || (gimm >= -256 && gimm < 256);
+         if (!fits) {
++            if (grp->lane) e->overflow = 1; /* the lane must not move */
+             put_add_imm(e, A, A, gimm);
+             bias += gimm;
+             gimm = 0;
+@@ -1269,7 +1301,7 @@
+     unspill(e, s, 3);
+     if (slow != ~0u) e->ool[slow].join = e->n;
+     /* Stand-ins for x18/x28 and writeback may have used U. */
+-    if (role && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET) {
++    if (role && U == 15 && (mapped || (!rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET))) {
+         e->u_live = grp->slot + 1;
+         e->a_group = hv_knob[HV_K_GROUPS] >= 2 && A == 6 && T == 7 && !hv_knob[HV_K_TEST3] ? (int)(grp - e->grp) + 1 : 0;
+         e->a_bias = bias;
+@@ -1649,7 +1681,7 @@
+         put_helper(e, pc, insn, HV_OP_COMPAT);
+         return 0;
+     }
+-    HvInsnKind kind = hv_classify(insn);
++    HvInsnKind kind = e->cur_i < e->planned ? (HvInsnKind)e->kind[e->cur_i] : hv_classify(insn);
+     if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) {
+         put_helper(e, pc, insn, HV_OP_FPTRAP);
+         return 1;
+@@ -1935,25 +1967,32 @@
+            (op->rn == 31 || !is_stolen(op->rn)) && op->bytes <= 64;
+ }
+ 
+-/* Keep a small, checked, single-base run in registers only. No writeback,
+-   other memory, helpers, stolen-register arithmetic or changes of base.
++/* Keep a small, checked, single-base run in registers only. No other
++   memory or helpers, and only the writebacks recorded in goff.
+    plan_groups has already tracked the base through the last instruction.
+    If the range crosses a page, the existing group guard rejects it. */
+ static int register_run(Emit *e, uint32_t k, const uint32_t *code) {
+     const Group *g = &e->grp[k];
+     if (hv_knob[HV_K_TEST3] || g->hi - g->lo > 256 || g->last - g->first + 1 > 2 * g->accesses) return 0;
++    int mapped = hv_knob[HV_K_GROUPS] >= 4;
+     for (uint32_t i = g->first; i <= g->last; ++i) {
+-        uint32_t word = code[i];
++        uint32_t word = mapped ? e->word[i] : code[i];
+         if (e->gid[i] == (int)k) {
++            if (mapped) continue; /* proved by group_op, x6 survives pairs and writeback */
+             HvMemOp op;
+             if (hv_mem_decode(word, &op) || op.mode != HV_ADDR_OFFSET || !group_op(&op) || op.rn != g->base)
+                 return 0;
+             if (i != g->last && !op.vec && op.kind == HV_MEM_PAIR && is_stolen(op.rt2)) return 0;
+         } else {
+-            if (hv_classify(word) != HV_INSN_COPY) return 0;
++            if ((mapped ? (HvInsnKind)e->kind[i] : hv_classify(word)) != HV_INSN_COPY) return 0;
+             uint32_t fields = hv_gpr_fields(word);
+-            for (int f = 0; f < 4; ++f)
+-                if ((fields & (1u << f)) && is_stolen(hv_field_reg(word, f))) return 0;
++            uint32_t rename = 0;
++            for (int f = 0; f < 4; ++f) {
++                if (!(fields & (1u << f))) continue;
++                int reg = hv_field_reg(word, f);
++                if (is_stolen(reg)) rename |= 1u << reg;
++            }
++            if (rename && (!mapped || __builtin_popcount(rename) > 2)) return 0;
+         }
+     }
+     return 1;
+@@ -1961,6 +2000,7 @@
+ 
+ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
+     e->ngrp = 0;
++    e->planned = 0;
+     memset(e->gid, -1, sizeof e->gid);
+     if (e->nogroup || e->slow_mem) return;
+     int cur[32];
+@@ -1971,6 +2011,14 @@
+         uint32_t insn = code[i];
+         if (i > 0 && (va + 4ull * i == e->m->stop_pc || va + 4ull * i == e->m->stop_pc2)) break;
+         HvInsnKind kind = hv_classify(insn);
++        /* The register proof, hot path and plain continuation must
++           consume the very same instructions, even on a changing page. */
++        if (hv_knob[HV_K_GROUPS] >= 4) {
++            e->word[i] = insn;
++            e->kind[i] = (uint8_t)kind;
++            e->planned = i + 1;
++        }
++        if (insn == 0x1a9f07e8 && (e->flags & HV_BLOCK_EL1)) break; /* possible compatibility helper */
+         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
+         if (kind == HV_INSN_COPY && (insn & 0xfffff01fu) == 0xd503201fu) continue; /* hints (NOP, BTI): no register */
+         if (kind == HV_INSN_COPY || kind == HV_INSN_PCREL || kind == HV_INSN_LOAD_LITERAL) {
+@@ -1986,6 +2034,7 @@
+         HvMemOp op;
+         if (hv_mem_decode(insn, &op) != 0) break;
+         if (group_op(&op)) {
++            if (hv_knob[HV_K_GROUPS] >= 4) e->decoded[i] = op;
+             int b = op.rn;
+             int64_t off = delta[b] + (op.mode == HV_ADDR_POST ? 0 : op.imm);
+             Group *g = cur[b] >= 0 ? &e->grp[cur[b]] : NULL;
+@@ -2031,8 +2080,10 @@
+         /* Plain fallback copies cost space. Require at least three operations
+            and avoid copying long arithmetic runs between sparse accesses. */
+         int mode = hv_knob[HV_K_GROUPS];
+-        g->local = mode == 3 && register_run(e, k, code);
+-        if (mode >= 2 && !g->local &&
++        g->local = mode >= 3 && register_run(e, k, code);
++        int short_pair = mode >= 5 && !hv_knob[HV_K_TEST3] && g->accesses == 2 &&
++                         g->hi - g->lo <= 256 && g->last - g->first <= 3;
++        if (mode >= 2 && !g->local && !short_pair &&
+             (g->accesses < 3 || g->last - g->first + 1 > 4 * g->accesses)) continue;
+         for (int s = 0; s < GROUP_SLOTS; s++)
+             if (slot_free[s] <= g->first) {
+@@ -2057,22 +2108,64 @@
+         }
+         g->end = end;
+     }
++    /* Interleaved transfers (e.g. a vector copy). Keep two independently
++       validated host pointers. Either guard's plain continuation ends at
++       the same PC. A rejected second guard can never re-enter a live run.
++       Restrict to simple immediate operations with fixed displacements,
++       no helpers and no use of x15 as a second scalar stand-in. */
++    if (hv_knob[HV_K_GROUPS] >= 6 && !hv_knob[HV_K_TEST3]) {
++        for (uint32_t k = 0; k + 1 < e->ngrp; k++) {
++            Group *a = &e->grp[k], *b = a + 1;
++            if (!a->live || !b->live || a->local || b->local || a->lane ||
++                a->last < b->first || a->last >= b->last ||
++                a->end != b->last || b->end != b->last ||
++                a->hi - a->lo > 256 || b->hi - b->lo > 256 ||
++                b->base == 31 || b->lo != 0) continue;
++            uint32_t i = a->first;
++            for (; i <= b->last; i++) {
++                int id = e->gid[i];
++                if (id != (int)k && id != (int)k + 1) break;
++                const HvMemOp *op = &e->decoded[i];
++                if (op->kind == HV_MEM_PAIR && ((!op->vec && is_stolen(op->rt2)) ||
++                    ((e->goff[i] - e->grp[id].lo) & ((1u << op->size) - 1)))) break;
++            }
++            if (i > b->last) {
++                a->lane = 6;
++                b->lane = 15;
++                k++;
++            }
++        }
++    }
+ }
+ 
+ /* After the block: each live group's plain copy. Returns -1 if they do not fit. */
+ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
+     e->nogroup = 1;
++    /* Starts are in program order. A later guard can enter an earlier
++       plain copy exactly at its own first instruction when the recovery
++       PC is the same. Never merge different exits or repeat an access. */
++    uint32_t shared = 0;
++    int reuse = hv_knob[HV_K_GROUPS] >= 4;
+     for (uint32_t k = 0; k < e->ngrp; k++) {
+         Group *g = &e->grp[k];
+-        if (!g->live || g->first >= ntrans) continue;
++        if (!g->live || g->first >= ntrans || (shared & (1u << k))) continue;
+         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
+         g->copy_at = e->n;
++        uint32_t j = k + 1;
+         for (uint32_t i = g->first; i <= end; i++) {
++            if (reuse && j < e->ngrp && e->grp[j].first == i) {
++                Group *next = &e->grp[j];
++                if (next->live && (next->end < ntrans ? next->end : ntrans - 1) == end) {
++                    next->copy_at = e->n;
++                    shared |= 1u << j;
++                }
++                j++;
++            }
+             if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
+             e->cur_pc = va + 4ull * i;
+             e->cur_i = i;
+             e->u_prev = e->u_live = 0;
+-            if (translate_one(e, code[i], va + 4ull * i)) return -1;
++            if (translate_one(e, i < e->planned ? e->word[i] : code[i], va + 4ull * i)) return -1;
+         }
+         put(e, B_OP);
+         patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
+@@ -2120,7 +2213,7 @@
+         e->cur_i = i;
+         e->u_prev = e->u_live, e->u_live = 0;
+         uint32_t n0 = e->n;
+-        ended = translate_one(e, code[i], pc);
++        ended = translate_one(e, i < e->planned ? e->word[i] : code[i], pc);
+         if (m->stats_interval) {
+             HvInsnKind k = hv_classify(code[i]);
+             m->stats.kind_insns[k & 15]++;
