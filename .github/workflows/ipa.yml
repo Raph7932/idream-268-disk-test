@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-281-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-282-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -103,6 +103,8 @@ jobs:
           git apply --whitespace=error ../Recipe/timing.patch
           echo '820ee8bf7e13b9a685355ac9d9976a3f2e5ed130fbe675f35b5771ab0fbfd55b  ../Recipe/worker.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/worker.patch
+          echo '30aad1ed9ae8887e5006cc879738b373875d8b8dcdf0af91ba0da6e4f6d594f5  ../Recipe/register.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/register.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -365,6 +367,8 @@ jobs:
           for phrase in ["Frame gaps 16.7 ms", "Mac gaps 9.2 ms", "Parallel memory", "101 blocks/s", "5 duplicate/s", "Build 230", "Lock 80", "TLBI 120"] {
               precondition(dual.contains(phrase), dual)
           }
+          aEnd.translation = 8
+          precondition(aEnd.summary(since: aStart).contains("Register reuse"))
           aEnd.translation = 7
           precondition(aEnd.summary(since: aStart).contains("Parallel + startup"))
           aEnd.translation = 6
@@ -628,7 +632,7 @@ jobs:
               preferences.set(v, forKey: EngineTuning.accessModeKey)
               check(g,m)
           }
-          for (v,g,m,j) in [(4,"0","1","2"), (5,"3","1","2"), (0,"0","0","0"), (4,"0","1","2"), (8,"0","0","0")] {
+          for (v,g,m,j) in [(4,"0","1","2"), (5,"3","1","2"), (0,"0","0","0"), (4,"0","1","2"), (9,"0","0","0")] {
               preferences.set(v, forKey: EngineTuning.accessModeKey)
               check(g,m,j)
           }
@@ -646,6 +650,12 @@ jobs:
               precondition(String(cString: getenv("HV_SYNC_WAIT")!) == "2")
           }
           print("PASS 281 startup, parallel, fast branch and standard mode transitions")
+          for (v,g,m,j) in [(8,"8","1","2"),(7,"7","1","2"),(8,"8","1","2"),(5,"3","1","2"),(0,"0","0","0")] {
+              preferences.set(v, forKey: EngineTuning.accessModeKey)
+              check(g,m,j)
+              precondition(String(cString: getenv("HV_SYNC_WAIT")!) == "2")
+          }
+          print("PASS 282 register reuse and return to earlier modes")
           preferences.set(5, forKey: EngineTuning.accessModeKey)
           try "HV_GROUPS=1\nHV_JUMP_MODE=0\nHV_SHARE_MISS=0 # test\n".write(to: temp.appendingPathComponent("henge-env.txt"), atomically: true, encoding: .utf8)
           check("1","0")
@@ -656,7 +666,7 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 281' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 282' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -695,6 +705,8 @@ jobs:
           git apply --whitespace=error ../Recipe/timing.patch
           echo '820ee8bf7e13b9a685355ac9d9976a3f2e5ed130fbe675f35b5771ab0fbfd55b  ../Recipe/worker.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/worker.patch
+          echo '30aad1ed9ae8887e5006cc879738b373875d8b8dcdf0af91ba0da6e4f6d594f5  ../Recipe/register.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/register.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -772,6 +784,13 @@ jobs:
             done
           done
           echo "PASS 20 startup suites with rollback control"
+          for option in HV_JIT_SPLIT=1 HV_SUPERBLOCKS=1 HV_COMPACT_JIT_METADATA=1 HV_SUPERBLOCKS=0; do
+            for test in test_jit test_mmu test_mem test_exc test_jit_metadata; do
+              echo "Register mode $option $test"
+              env HV_GROUPS=8 HV_SHARE_MISS=1 HV_JUMP_MODE=2 HV_SYNC_WAIT=2 HV_SUPERBLOCKS=1 "$option" "build/$test" | awk '/1 KB JIT region/ {print} {last=$0} END {print last}'
+            done
+          done
+          echo "PASS 20 register suites with rollback control"
       - name: Compare warm loops and translation churn
         run: |
           set -euo pipefail
@@ -794,6 +813,89 @@ jobs:
                       continue
                   av, bv = [statistics.median(values(d,key)) for d in (a,b)]
                   print(f"ARM64 {kind} {key} base={av:.5f} current={bv:.5f} delta={100*(bv/av-1):+.2f}%" if av else kind+" zero baseline")
+          PY
+      - name: Compare three modes on ARM64
+        working-directory: Checked
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          python3 - <<'PY'
+          from pathlib import Path
+          def insert(file,mark,text):
+              p=Path('tests')/file
+              s=p.read_text()
+              assert s.count(mark)==1, mark
+              p.write_text(s.replace(mark,text+mark))
+          programs={
+              'bench_values':"""    movz x9, #2, lsl #16
+              mov x6, #3
+              mov x7, #7
+              mov x15, #15
+          1:  add x6, x6, x9
+              eor x7, x7, x6
+              madd x15, x7, x6, x15
+              add x6, x15, x6
+              eor x7, x6, x7
+              add x5, x6, x15
+              eor x0, x5, x7
+              subs x9, x9, #1
+              b.ne 1b""",
+              'bench_fields':"""    movz x9, #2, lsl #16
+              sub x6, sp, #512
+              mov x5, #0
+          1:  stp x9, x5, [x6, #32]
+              ldp x1, x2, [x6, #32]
+              str x9, [x6, #96]
+              ldr x3, [x6, #96]
+              add x5, x1, x2
+              eor x0, x5, x3
+              subs x9, x9, #1
+              b.ne 1b""",
+              'bench_mixed':"""    movz x9, #2, lsl #16
+              sub x1, sp, #512
+              mov x5, #3
+          1:  stp x9, x5, [x1, #32]
+              ldp x6, x3, [x1, #32]
+              add x6, x6, x3
+              eor x7, x6, x9
+              str x7, [x1, #112]
+              ldr x2, [x1, #112]
+              add x5, x2, x3
+              eor x0, x5, x6
+              subs x9, x9, #1
+              b.ne 1b"""}
+          insert('test_bench.c','DECLARE_PROGRAM(bench_loop);',''.join('DECLARE_PROGRAM('+n+');\n' for n in programs))
+          insert('test_bench.c','TEST_PROGRAM(bench_loop),',''.join('TEST_PROGRAM('+n+'), ' for n in programs))
+          insert('bench_programs.S','PROGRAM bench_loop\n',''.join('PROGRAM '+n+'\n'+body+'\nEND '+n+'\n\n' for n,body in programs.items()))
+          PY
+          make -s -B -j3 build/test_bench
+          python3 - <<'PY'
+          import os,json,statistics,subprocess,itertools
+          series={i:{} for i in (6,7,8)}
+          orders=list(itertools.permutations(series))*2
+          for order in orders:
+              for v in order:
+                  env=dict(os.environ,HV_JIT_SPLIT="1",HV_SHARE_MISS="1",HV_JUMP_MODE="2",HV_SYNC_WAIT="2",HV_SUPERBLOCKS="1",HV_GROUPS=str(v))
+                  out=subprocess.check_output(["build/test_bench","--batch","2","4"],env=env,text=True)
+                  for row in out.splitlines():
+                      if not row.startswith("{"):continue
+                      r=json.loads(row)
+                      assert r["retranslations"]==0
+                      if r["round"]==1:
+                          series[v].setdefault(r["workload"],[]).append(r["jit_ms"])
+          assert len(series[8])==7
+          for name in sorted(series[8]):
+              values=series[8][name]
+              assert len(values)==len(orders)
+              report=[]
+              for mode in (6,7):
+                  ref=series[mode][name]
+                  assert len(ref)==len(values)
+                  pct=statistics.median(100*(y/x-1) for x,y in zip(ref,values))
+                  wins=sum(y<x for x,y in zip(ref,values))
+                  report.append(f"vs{mode}={pct:+.2f}% wins={wins}/{len(ref)}")
+              print("RegisterTime",name,*report)
+          print("PASS 282 paired ARM comparison")
           PY
       - name: Test interrupt controller and devices
         working-directory: Checked
@@ -861,7 +963,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 281
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 282
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"

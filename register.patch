@@ -1,0 +1,201 @@
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -127,6 +127,10 @@
+     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
+     uint32_t cur_i;
+     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
++    /* Translation-only facts. A free host register can still hold a copy of
++       an architectural register after an uninterrupted run of arithmetic. */
++    uint32_t copy_next;
++    uint8_t copy_guest[16]; /* guest register + 1, indexed only by x6, x7 or x15 */
+     int a_group;                       /* group owning the checked host base in x6, gated by u_prev */
+     int64_t a_bias;                    /* host x6 minus the mapped base for that guest register */
+     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
+@@ -667,6 +671,17 @@
+ /* ---- instruction groups ---- */
+ 
+ static void translate_copy(Emit *e, uint32_t insn) {
++    /* Write through at every instruction, even at the end of a block.
++       A memory operation, helper, branch, new block or plain recovery
++       breaks the chain. Never assume the state of a scratch register
++       after a guard failure, a refill or a join from another path. */
++    int forward = hv_knob[HV_K_GROUPS] == 8 && !hv_knob[HV_K_TEST3] &&
++                  !e->nogroup && !e->in_cold;
++    if (forward) {
++        if (e->copy_next != e->cur_i)
++            e->copy_guest[6] = e->copy_guest[7] = e->copy_guest[15] = 0;
++        e->copy_next = e->cur_i + 1;
++    }
+     uint32_t fields = hv_gpr_fields(insn);
+     if (!fields) {
+         put(e, insn);
+@@ -719,7 +734,13 @@
+         int read = 0;
+         for (int f = 0; f < 4; f++)
+             if (stolen[f] == guest_of[k] && (f || rd_read)) read = 1;
+-        if (read) put(e, LDR_X(scratch_of[k], 28, slot_of(guest_of[k])));
++        int reg = scratch_of[k];
++        int reusable = forward && is_free(reg);
++        if (read && (!reusable || e->copy_guest[reg] != guest_of[k] + 1))
++            put(e, LDR_X(reg, 28, slot_of(guest_of[k])));
++        /* A scratch stands for one guest at most. A destination-only
++           operand will be defined by the very next copied instruction. */
++        if (reusable) e->copy_guest[reg] = (uint8_t)(guest_of[k] + 1);
+     }
+     uint32_t out = insn;
+     for (int f = 0; f < 4; f++) {
+@@ -733,6 +754,16 @@
+         int k = 0;
+         while (guest_of[k] != stolen[0]) k++;
+         put(e, STR_X(scratch_of[k], 28, slot_of(stolen[0])));
++        /* The allocator can rename the same guest to different scratch
++           registers on adjacent instructions. Invalidate older aliases
++           even when the new destination is a borrowed register. */
++        if (forward) {
++            for (int j = 0; j < 3; ++j) {
++                int r = candidates[j];
++                if (r != scratch_of[k] && e->copy_guest[r] == stolen[0] + 1)
++                    e->copy_guest[r] = 0;
++            }
++        }
+     }
+     unspill(e, regs, n);
+     if (keep_a) e->u_live = e->u_prev; /* in this mode only x6 must have survived */
+@@ -1111,6 +1142,15 @@
+         if (op.rn == 31) {
+             if (lo) put_add_imm(e, A, 31, lo); /* ADD/SUB (immediate) read SP as register 31 */
+             else put(e, ADD_SP_TO(A));
++        } else if (is_stolen(op.rn)) {
++            /* Only straight, fixed-displacement runs can select this path.
++               Read the guest value from its slot, never the host's x18/x28. */
++            if (!mapped || hv_knob[HV_K_GROUPS] != 8 || A != 6 || !grp->local || grp->lane) {
++                e->overflow = 1;
++                return;
++            }
++            put(e, LDR_X(A, 28, slot_of(op.rn)));
++            if (lo) put_add_imm(e, A, A, lo);
+         } else if (lo) {
+             put_add_imm(e, A, op.rn, lo);
+         } else {
+@@ -1997,7 +2037,9 @@
+ static int group_op(const HvMemOp *op) {
+     return (op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) && !op->align && !op->unpriv &&
+            (op->mode == HV_ADDR_OFFSET || op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) &&
+-           (op->rn == 31 || !is_stolen(op->rn)) && op->bytes <= 64;
++           (op->rn == 31 || !is_stolen(op->rn) ||
++            (hv_knob[HV_K_GROUPS] == 8 && !hv_knob[HV_K_TEST3] && op->mode == HV_ADDR_OFFSET)) &&
++           op->bytes <= 64;
+ }
+ 
+ /* Keep a small, checked, single-base run in registers only. No other
+@@ -2114,17 +2156,43 @@
+            and avoid copying long arithmetic runs between sparse accesses. */
+         int mode = hv_knob[HV_K_GROUPS];
+         g->local = mode >= 3 && register_run(e, k, code);
++        if (is_stolen(g->base) && (!g->local || g->last - g->first + 1 != g->accesses)) continue;
+         int short_pair = mode >= 5 && !hv_knob[HV_K_TEST3] && g->accesses == 2 &&
+                          g->hi - g->lo <= 256 && g->last - g->first <= 3;
+         /* Short interleaved runs only pay off for dense transfers.
+            Keep the existing plain path for sparse arithmetic and helpers.
+            Single-base local runs already prove their arithmetic safe. */
+-        if (short_pair && (mode == 6 || mode == 7) && !g->local) {
++        if (short_pair && (mode == 6 || mode == 7 || mode == 8) && !g->local) {
+             for (uint32_t i = g->first + 1; i < g->last; ++i)
+-                if (e->gid[i] < 0) { short_pair = 0; break; }
++                if (e->gid[i] < 0 || (mode == 8 && is_stolen(e->grp[e->gid[i]].base))) {
++                    short_pair = 0;
++                    break;
++                }
+         }
+         if (mode >= 2 && !g->local && !short_pair &&
+             (g->accesses < 3 || g->last - g->first + 1 > 4 * g->accesses)) continue;
++        /* Guard a small record from its original base, not its first
++           field. The broader range is only checked, never read. This
++           omits the address add ahead of the software TLB lookup.
++           Only use this where all displacements fit as-is and the
++           guard length does not need an extra adjustment. A base in a
++           different page falls back to the original plain accesses. */
++        if (mode == 8 && g->local && g->base != 31 && g->lo > 0 && g->hi <= 256 &&
++            (g->hi <= HV_TLB_ADJ + 1 || g->hi - g->lo > HV_TLB_ADJ + 1)) {
++            int fits = 1;
++            for (uint32_t i = g->first; i <= g->last; ++i) {
++                if (e->gid[i] != (int)k) continue;
++                const HvMemOp *op = &e->decoded[i];
++                int32_t off = e->goff[i];
++                if (off < 0 || off > 255 || op->mode != HV_ADDR_OFFSET ||
++                    (op->kind == HV_MEM_PAIR &&
++                     ((off & ((1 << op->size) - 1)) || (off >> op->size) > 63))) {
++                    fits = 0;
++                    break;
++                }
++            }
++            if (fits) g->lo = 0;
++        }
+         for (int s = 0; s < GROUP_SLOTS; s++)
+             if (slot_free[s] <= g->first) {
+                 g->slot = (uint8_t)s, g->live = 1;
+@@ -2237,6 +2305,7 @@
+     e->m = m;
+     e->nogroup = nogroup;
+     e->a_group = 0;
++    e->copy_next = ~0u;
+     e->a_bias = 0;
+     e->u_live = e->u_prev = 0;
+ 
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -37,11 +37,11 @@
+         // Set the complete profile on each boot so a return to Standard clears all switches.
+         // Explicit values from the user's henge-env.txt still take precedence.
+         let mode = d.integer(forKey: accessModeKey)
+-        let branches = mode == 4 || mode == 5 || mode == 6 || mode == 7
++        let branches = mode == 4 || mode == 5 || mode == 6 || mode == 7 || mode == 8
+         env["HV_JUMP_MODE"] = branches ? "2" : "0"
+         env["HV_SHARE_MISS"] = (branches || mode == 1 || mode == 3) ? "1" : "0"
+         env["HV_GROUPS"] = mode == 5 ? "3" : ((mode == 2 || mode == 3) ? "2" : "0")
+-        if mode == 6 || mode == 7 {
++        if mode == 6 || mode == 7 || mode == 8 {
+             env["HV_GROUPS"] = String(mode)
+         }
+         let savedRefresh = d.integer(forKey: refreshKey)
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -114,7 +114,7 @@
+ 
+     private func motion(since start: FrameSample, seconds dt: Double) -> String {
+         let names = ["Standard", "Shared code", "Grouped accesses", "Shared and grouped",
+-                     "Fast branches", "Fast branches + memory", "Parallel memory", "Parallel + startup"]
++                     "Fast branches", "Fast branches + memory", "Parallel memory", "Parallel + startup", "Register reuse"]
+         let mode = names.indices.contains(translation) ? names[translation] : "Custom or unavailable"
+         let shown = presentations - start.presentations
+         let mac = frames - start.frames
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -180,8 +180,9 @@
+                         Text("Fast branches + memory").tag(5)
+                         Text("Parallel memory").tag(6)
+                         Text("Parallel + startup").tag(7)
+-                    }
+-                    Text("Parallel + startup tests smaller batches of work per CPU and skips duplicate code. Parallel memory keeps the previous approach. Fully shut down the Mac before changing modes.")
++                        Text("Register reuse").tag(8)
++                    }
++                    Text("Register reuse keeps recently used values available during arithmetic. It uses Parallel memory without startup batching. Fully shut down the Mac before changing modes.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
+                         Text("512 MB").tag(512)
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -477,7 +477,7 @@
+     int mode = -1;
+     if (branch == 0 && (groups == 0 || groups == 2)) mode = groups + !!shared;
+     if (branch == 2 && shared && (groups == 0 || groups == 3)) mode = groups ? 5 : 4;
+-    if (branch == 2 && shared && (groups == 6 || groups == 7) && hv_knob[HV_K_SYNCWAIT] == 2) mode = groups;
++    if (branch == 2 && shared && (groups == 6 || groups == 7 || groups == 8) && hv_knob[HV_K_SYNCWAIT] == 2) mode = groups;
+     pthread_rwlock_unlock(&api_lock);
+     return mode;
+ }
