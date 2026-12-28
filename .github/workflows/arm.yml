@@ -679,7 +679,12 @@ jobs:
             for setting in HV_JIT_SPLIT=1 HV_JIT_CAP=0 HV_TLBT=0 HV_COMPACT_JIT_METADATA=1 HV_RECHECK=0 HV_SUPERBLOCKS=0; do
               for suite in test_mem; do
                 echo "Check $build $groups $setting $suite"
-                env "$setting" "$build/build/$suite" | tail -1
+                if ! env "$setting" "$build/build/$suite" > report.txt; then
+                  awk '/FAIL/ {if (n++<12) print prev, $0; failures[$2" "$3]++} {prev=$0} END{for (t in failures) print t,failures[t]}' report.txt
+                  tail -2 report.txt
+                  exit 1
+                fi
+                tail -1 report.txt
               done
             done
           done
