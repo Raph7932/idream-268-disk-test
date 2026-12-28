@@ -1,0 +1,191 @@
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional memory tuning and JIT counters.
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Includes Henge PR 250, GPL-2.0-or-later.
+@@ -265,6 +266,7 @@
+     uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
+     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
+     uint64_t stop_pc2;   /* debugging: a second such place */
++    uint64_t jit_reserved_bytes; /* successful reservations, cumulative across flushes */
+     uint64_t instance_id; /* fixed for this lifecycle, even when the machine and prewarmed JIT addresses are reused */
+     uint32_t jit_gen;    /* full flushes so far, as blocks see them (HV_JIT_POISON checks) */
+     int gen_checks;
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional memory tuning and JIT counters.
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Includes optional selective grouping.
+@@ -2128,6 +2129,7 @@
+             chunk.hot = NULL;
+             return -1;
+         }
++        __atomic_fetch_add(&m->jit_reserved_bytes, want * sizeof(uint32_t), __ATOMIC_RELAXED);
+         chunk.m = m, chunk.instance_id = m->instance_id, chunk.gen = gen;
+         chunk.hot = p, chunk.cold = p + ((want + 1) & ~(size_t)1);
+     }
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import Foundation
+ 
+ /// Engine settings, without a rebuild. Defaults below, then the Performance settings,
+@@ -5,6 +6,7 @@
+ /// Applied at launch and again before each Mac starts, so changes need no relaunch.
+ enum EngineTuning {
+     static let refreshKey = "henge.perf.hz"
++    static let accessModeKey = "henge.perf.memoryCodeMode"
+     static let superblocksKey = "henge.perf.superblocks"
+     static let wfiSpinKey = "henge.perf.wfiSpin"
+     static let fastFlushKey = "henge.perf.fastFlush"
+@@ -31,6 +33,11 @@
+ #else
+         env["HV_COMPACT_JIT_METADATA"] = d.bool(forKey: compactJitMetadataKey) ? "1" : "0"
+ #endif
++        // Set both on each boot so returning to Standard also works within the same app process.
++        // The user's existing henge-env.txt still takes precedence.
++        let mode = d.integer(forKey: accessModeKey)
++        env["HV_SHARE_MISS"] = (mode == 1 || mode == 3) ? "1" : "0"
++        env["HV_GROUPS"] = (mode == 2 || mode == 3) ? "2" : "0"
+         let savedRefresh = d.integer(forKey: refreshKey)
+         let requestedHz = [30,60,120].contains(savedRefresh) ? savedRefresh : Device.maxDisplayRefreshHz
+         if [30, 120].contains(requestedHz) {
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import SwiftUI
+ import UniformTypeIdentifiers
+ 
+@@ -28,6 +29,7 @@
+     @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = false
+     @AppStorage(EngineTuning.pCoreQosKey) private var pCoreQos = false
+     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
++    @AppStorage(EngineTuning.accessModeKey) private var accessMode = 0
+     @AppStorage(EngineTuning.superblocksKey) private var superblocks = true
+     @AppStorage(EngineTuning.compactJitMetadataKey) private var compactJitMetadata = (ProcessInfo.processInfo.physicalMemory < (10_000 << 20))
+     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
+@@ -168,6 +170,14 @@
+                     Toggle("Show frame rate", isOn: $showFrameMeter)
+                     Toggle(L10n.text("Faster Idle Wakeup (Slightly Higher Power Use)"), isOn: $wfiSpin)
+                     Toggle(L10n.text("Superblocks Translation Optimization (Experimental)"), isOn: $superblocks)
++                    Picker("JIT memory access", selection: $accessMode) {
++                        Text("Standard").tag(0)
++                        Text("Shared code").tag(1)
++                        Text("Grouped accesses").tag(2)
++                        Text("Shared and grouped").tag(3)
++                    }
++                    Text("Experimental. Shared code saves cache space. Grouping reuses address checks for nearby loads and stores. Changes take effect on a full Mac start. Choose Standard to undo.")
++                        .font(.footnote).foregroundStyle(.secondary)
+                     Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
+                         Text("512 MB").tag(512)
+                         Text("768 MB").tag(768)
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import SwiftUI
+ import QuartzCore
+ import CoreGraphics
+@@ -88,14 +89,17 @@
+     let generation: UInt32
+     let heat: String
+ 
++    var reservedBytes: UInt64 = 0
++
+     func summary(since start: FrameSample) -> String {
+         let dt = time - start.time
+-        guard dt >= 10, dt < 12, generation >= start.generation else {
++        guard dt >= 10, dt < 12, generation >= start.generation, reservedBytes >= start.reservedBytes else {
+             return "Measurement interrupted. Run again while the Mac is active."
+         }
+         func rate(_ n: UInt64, _ old: UInt64, _ scale: Double = 1) -> Int {
+             Int((Double(n &- old) / (dt * scale)).rounded())
+         }
++        let mib = (reservedBytes - start.reservedBytes) >> 20
+         let fresh = rate(frames, start.frames)
+         let source = rate(swaps, start.swaps)
+         let ms = rate(encode, start.encode, 1000)
+@@ -104,7 +108,7 @@
+         return "\(fresh) fresh FPS · \(source) Mac swaps/s\n" +
+             "\(rate(ticks, start.ticks)) Hz link · \(rate(pulses, start.pulses)) pulses/s\n" +
+             "Encode \(ms) · GPU \(gpuMs) ms/s · \(waiting)% wait\n" +
+-            "JIT flushes \(generation - start.generation) · \(start.heat) → \(heat)"
++            "JIT flushes \(generation - start.generation) · +\(mib) MiB reserved · \(start.heat) → \(heat)"
+     }
+ }
+ 
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import SwiftUI
+ import GameController
+ 
+@@ -825,7 +826,7 @@
+                     LabeledContent("Presented Mac swaps", value: "\(contentFPS) FPS")
+                     LabeledContent("Metal encoding", value: "\(encodeRate) ms/s")
+                     LabeledContent("GPU command time", value: "\(gpuRate) ms/s")
+-                    Text("Fresh counts displayed Mac swaps once, excluding pointer redraws. Encoding and GPU command times can overlap.")
++                    Text("Fresh counts displayed Mac swaps once, excluding pointer redraws. Encoding and GPU command times can overlap. Reserved counts new JIT cache space used during the test, including reused space after a flush.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Text("If automatic setup is unavailable, open Touch Link, then tap the drawing hand. The middle hand restores direct clicks.")
+                         .font(.footnote).foregroundStyle(.secondary)
+@@ -1257,7 +1258,8 @@
+                 if let due = sampleAfter, sampled >= due {
+                     let snap = FrameSample(time: sampled, ticks: ticks, swaps: swaps,
+                         frames: content, pulses: pulses, wait: waitUs, encode: encoded, gpu: gpu,
+-                        generation: henge_vm_jit_generation(), heat: Self.thermalLabel(thermalState))
++                        generation: henge_vm_jit_generation(), heat: Self.thermalLabel(thermalState),
++                        reservedBytes: henge_vm_jit_reserved_bytes())
+                     if let first = sampleStart {
+                         sampleReport = snap.summary(since: first)
+                         sampleAfter = nil
+diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional memory tuning and JIT counters.
+ /* The engine (HengeVM, ../host/vm.h) as the Swift side sees it. */
+ #ifndef HENGE_VM_H
+ #define HENGE_VM_H
+@@ -122,6 +123,7 @@
+ int henge_touch_link_take(void);
+ void henge_vm_touch_panel(int enabled, const uint8_t *frame);
+ void henge_vm_display_tick(void);
++uint64_t henge_vm_jit_reserved_bytes(void);
+ uint32_t henge_vm_jit_generation(void);
+ uint64_t henge_vm_content_frames(void);
+ uint64_t henge_vm_encode_us(void);
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional memory tuning and JIT counters.
+ #include "pvg_lite.h"
+ #include "share.h"
+ #include "net_slirp.h"
+@@ -399,6 +400,12 @@
+     pthread_rwlock_unlock(&api_lock);
+     return result;
+ }
++uint64_t henge_vm_jit_reserved_bytes(void) {
++    pthread_rwlock_rdlock(&api_lock);
++    uint64_t result = state == 1 ? __atomic_load_n(&hv_vm_machine()->jit_reserved_bytes, __ATOMIC_RELAXED) : 0;
++    pthread_rwlock_unlock(&api_lock);
++    return result;
++}
+ uint32_t henge_vm_jit_generation(void) {
+     pthread_rwlock_rdlock(&api_lock);
+     uint32_t result = state == 1 ? __atomic_load_n(&hv_vm_machine()->jit_gen, __ATOMIC_RELAXED) : 0;

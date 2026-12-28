@@ -41,11 +41,11 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-275-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-276-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
-      - name: Check out storage change
+      - name: Check out the pinned recipe
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -79,6 +79,12 @@ jobs:
           echo '455490693c92ef869bb63810bb8b69a9e0c2e1cbbd073dd1e2fe4def9bbeb476  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
+          echo 'cb1dfb1919f02e330beedc8b470e01503fdcfae7d89ff37d8030a373cab64aeb  ../Recipe/memory.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/memory.patch
+          echo '455db6c98d98a9d548677196c99e387f997b2dc6bdc0a75854594ed7e1de72dc  ../Recipe/shared.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/shared.patch
+          echo '5cf205539851adaf0aceca732efcf0c2229cd7d40668dd7b54c2dd42e2f1cc90  ../Recipe/tuning.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/tuning.patch
           git diff --check
           if [ "${{ inputs.compatibility }}" = true ]; then
             python3 - <<'PY'
@@ -283,10 +289,10 @@ jobs:
           let first = FrameSample(time: 3, ticks: 10, swaps: 2, frames: 1, pulses: 0, wait: 0,
                                   encode: 0, gpu: 0, generation: 1, heat: "Fair")
           let last = FrameSample(time: 13, ticks: 1210, swaps: 402, frames: 391, pulses: 1200, wait: 500000,
-                                 encode: 1400000, gpu: 700000, generation: 2, heat: "Fair")
+                                 encode: 1400000, gpu: 700000, generation: 2, heat: "Fair", reservedBytes: 48 << 20)
           let result = last.summary(since: first)
           for fragment in ["39 fresh FPS", "40 Mac swaps/s", "120 Hz link", "120 pulses/s",
-                           "Encode 140", "GPU 70", "5% wait", "JIT flushes 1"] {
+                           "Encode 140", "GPU 70", "5% wait", "JIT flushes 1", "+48 MiB reserved"] {
               precondition(result.contains(fragment))
           }
           precondition(first.summary(since: first).contains("interrupted"))
@@ -307,14 +313,123 @@ jobs:
           SWIFT
           } > "$RUNNER_TEMP/Geometry.swift"
           xcrun swift "$RUNNER_TEMP/Geometry.swift"
+          cp ios/Henge/EngineTuning.swift "$RUNNER_TEMP/Tuning.swift"
+          cat >> "$RUNNER_TEMP/Tuning.swift" <<'SWIFT'
+
+          enum Device { static let maxDisplayRefreshHz = 120 }
+          enum HengeLog { static func log(_ a: String, _ b: String) {} }
+          let key = "Test-" + UUID().uuidString
+          let preferences = UserDefaults(suiteName: key)!
+          let temp = FileManager.default.temporaryDirectory.appendingPathComponent(key)
+          try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+          preferences.set(120, forKey: EngineTuning.refreshKey)
+          func check(_ groups: String, _ share: String) {
+              EngineTuning.apply(defaults: preferences, documents: temp)
+              precondition(String(cString: getenv("HV_GROUPS")!) == groups)
+              precondition(String(cString: getenv("HV_SHARE_MISS")!) == share)
+              precondition(String(cString: getenv("HV_HZ")!) == "120")
+              precondition(String(cString: getenv("HV_SUPERBLOCKS")!) == "1")
+          }
+          check("0","0")
+          for (v,g,m) in [(1,"0","1"),(2,"2","0"),(3,"2","1"),(0,"0","0"),(13,"0","0")] {
+              preferences.set(v, forKey: EngineTuning.accessModeKey)
+              check(g,m)
+          }
+          preferences.set(3, forKey: EngineTuning.accessModeKey)
+          try "HV_GROUPS=1\nHV_SHARE_MISS=0 # test\n".write(to: temp.appendingPathComponent("henge-env.txt"), atomically: true, encoding: .utf8)
+          check("1","0")
+          preferences.removePersistentDomain(forName: key)
+          print("PASS memory defaults, four modes, rollback, unknown value and override")
+          SWIFT
+          xcrun swift "$RUNNER_TEMP/Tuning.swift"
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 275' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 276' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
           plutil -replace CFBundleDisplayName -string "iDream Touch" ios/Henge/Info.plist
+      - name: Compile both ARM64 engines
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir Baseline Checked
+          git -C Henge archive HEAD | tar -xf - -C Checked
+          git -C Henge archive HEAD | tar -xf - -C Baseline
+          cd Checked
+          git apply --whitespace=error ../Recipe/disk.patch
+          git apply --whitespace=error ../Recipe/input.patch
+          echo 'cb1dfb1919f02e330beedc8b470e01503fdcfae7d89ff37d8030a373cab64aeb  ../Recipe/memory.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/memory.patch
+          echo '455db6c98d98a9d548677196c99e387f997b2dc6bdc0a75854594ed7e1de72dc  ../Recipe/shared.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/shared.patch
+          echo '5cf205539851adaf0aceca732efcf0c2229cd7d40668dd7b54c2dd42e2f1cc90  ../Recipe/tuning.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/tuning.patch
+          make -s -j3 build/test_bench build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
+          make -s -j3 -C ../Baseline build/test_bench
+      - name: Test translations and memory
+        working-directory: Checked
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          for suite in test_jit test_mem test_mmu test_exc test_jit_metadata; do
+            echo "Testing $suite"
+            build/"$suite"
+          done
+          echo "PASS ARM64 engine checks"
+          # The iOS entry point reads group mode via knobs_init. Enable the
+          # equivalent environment switch in the throwaway test tree.
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('core/machine.c')
+          s=p.read_text()
+          mark='    if (getenv("HV_SUPERBLOCKS"))'
+          assert s.count(mark)==1
+          p.write_text(s.replace(mark,'    if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));\n'+mark))
+          PY
+          make -s -j3 build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
+          for combo in 01 20 21; do
+            for test in test_jit test_mem test_mmu test_exc test_jit_metadata; do
+              echo "Mode $combo $test"
+              env HV_GROUPS="$(printf '%s' "$combo" | cut -c 1)" HV_SHARE_MISS="$(printf '%s' "$combo" | cut -c 2)" HV_SUPERBLOCKS=1 "build/$test"
+            done
+          done
+          for test in test_mem test_mmu test_exc; do
+            env HV_JIT_SPLIT=1 HV_GROUPS=2 HV_SHARE_MISS=1 HV_SUPERBLOCKS=1 "build/$test"
+          done
+          echo "PASS four memory modes and split JIT"
+      - name: Compare warm loops and translation churn
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          for build in Baseline Checked Checked Baseline; do
+            "$build/build/test_bench" --batch 5 4 >> "$build.jsonl"
+            "$build/build/test_bench" --churn 5 1000 2 >> "$build.jsonl"
+          done
+          python3 - <<'PY'
+          import json, statistics
+          def rows(name):
+              return [json.loads(x) for x in open(name + ".jsonl") if x.startswith("{")]
+          a, b = rows("Baseline"), rows("Checked")
+          assert len(a) == len(b) == 50
+          for kind in sorted(set(row["workload"] for row in a)):
+              def values(data, key):
+                  return [row[key] for row in data if row["workload"] == kind]
+              for key in ("jit_ms","cold_ms","jit_words"):
+                  if not all(key in x for x in a if x["workload"] == kind):
+                      continue
+                  av, bv = [statistics.median(values(d,key)) for d in (a,b)]
+                  print(f"ARM64 {kind} {key} base={av:.5f} current={bv:.5f} delta={100*(bv/av-1):+.2f}%" if av else kind+" zero baseline")
+          PY
+      - name: Test interrupt controller and devices
+        working-directory: Checked
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          make -s -j3 build/test_devices
+          build/test_devices
+          echo "PASS ARM64 device checks"
       - name: Set up XcodeGen and build tools
         run: |
           set -euo pipefail
@@ -373,7 +488,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 275
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 276
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
@@ -388,73 +503,6 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
-  engine:
-    if: github.event.repository.private == false && (inputs.target == 'package' || inputs.target == 'both')
-    runs-on: macos-26
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-          path: Recipe
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: JacobSalih/iDream
-          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
-          persist-credentials: false
-          path: Henge
-      - name: Compile both ARM64 engines
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = arm64
-          mkdir Baseline
-          git -C Henge archive HEAD | tar -xf - -C Baseline
-          cd Henge
-          git apply --whitespace=error ../Recipe/disk.patch
-          git apply --whitespace=error ../Recipe/input.patch
-          make -s -j3 build/test_bench build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
-          make -s -j3 -C ../Baseline build/test_bench
-      - name: Test translations and memory
-        working-directory: Henge
-        run: |
-          set -euo pipefail
-          ulimit -s 65520
-          for suite in test_jit test_mem test_mmu test_exc test_jit_metadata; do
-            echo "Testing $suite"
-            build/"$suite"
-          done
-          echo "PASS ARM64 engine checks"
-      - name: Compare warm loops and translation churn
-        run: |
-          set -euo pipefail
-          ulimit -s 65520
-          for build in Baseline Henge Henge Baseline; do
-            "$build/build/test_bench" --batch 5 4 >> "$build.jsonl"
-            "$build/build/test_bench" --churn 5 1000 2 >> "$build.jsonl"
-          done
-          python3 - <<'PY'
-          import json, statistics
-          def rows(name):
-              return [json.loads(x) for x in open(name + ".jsonl") if x.startswith("{")]
-          a, b = rows("Baseline"), rows("Henge")
-          assert len(a) == len(b) == 50
-          for kind in sorted(set(row["workload"] for row in a)):
-              def values(data, key):
-                  return [row[key] for row in data if row["workload"] == kind]
-              for key in ("jit_ms","cold_ms","jit_words"):
-                  if not all(key in x for x in a if x["workload"] == kind):
-                      continue
-                  av, bv = [statistics.median(values(d,key)) for d in (a,b)]
-                  print(f"ARM64 {kind} {key} base={av:.5f} current={bv:.5f} delta={100*(bv/av-1):+.2f}%" if av else kind+" zero baseline")
-          PY
-      - name: Test interrupt controller and devices
-        working-directory: Henge
-        run: |
-          set -euo pipefail
-          ulimit -s 65520
-          make -s -j3 build/test_devices
-          build/test_devices
-          echo "PASS ARM64 device checks"
   benchmark:
     if: github.event.repository.private == false && (inputs.target == 'benchmark' || inputs.target == 'benchmark-27' || inputs.target == 'benchmark-15' || inputs.target == 'memory-15' || inputs.target == 'memory-26')
     runs-on: ${{ inputs.target == 'benchmark-27' && 'xcode-27' || (inputs.target == 'benchmark-15' || inputs.target == 'memory-15') && 'macos-15' || 'macos-26' }}
