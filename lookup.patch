@@ -1,0 +1,170 @@
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -168,6 +168,10 @@
+     uint64_t used;       /* for replacing the least recently saved */
+     uint16_t *slot;      /* slot << 2 | table, as user_fills */
+     HvTlbEntry *ent;
++    /* Negative filter over groups of 16 saved entries. Kept out of guest
++       and snapshot state. A zero count means use the plain tag checks. */
++    uint32_t indexed_count;
++    uint64_t maybe_page[HV_STASH_CAP / 16];
+ } HvTlbStash;
+ 
+ typedef struct HvPerCpu {
+diff --git a/core/mmu.c b/core/mmu.c
+--- a/core/mmu.c
++++ b/core/mmu.c
+@@ -1092,6 +1092,20 @@
+ /* Forget the stashed entries for va's page in address space asid (-1: all). Other CPUs do this to
+    the target's stashes too, under the same walk_seq check as stash_drop; they only ever write tags
+    (never an addend), so a restore racing it reads each entry whole or with a tag gone. */
++/* The index is deliberately approximate. A bit covers eight pages,
++   modulo 512 pages. A matching bit still requires the full ASID, VA and
++   access-tag checks below. No lookup may replace a walk_seq or ijc_seq
++   validation. Switches are still marked HV_WALK_ANY over the entire save.
++   Slot masks never need updating after tag invalidations (false positives). */
++static inline uint64_t stash_page_mask(uint64_t va, uint64_t npages) {
++    uint64_t first = va >> HV_TLB_PAGE_BITS;
++    if (!npages || npages > 504 - (first & 7)) return ~0ull;
++    unsigned count = (unsigned)(((first & 7) + npages + 7) >> 3);
++    uint64_t bits = (1ull << count) - 1;
++    unsigned shift = (unsigned)((first >> 3) & 63);
++    return (bits << shift) | (bits >> ((64 - shift) & 63));
++}
++
+ static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
+     uint64_t pg = va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK; /* tagged addresses: by the low 56 bits */
+     for (int i = 0; i < HV_STASHES; i++) {
+@@ -1100,16 +1114,28 @@
+         if (!t || (asid >= 0 && (int)(t >> 48) != asid)) continue;
+         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
+         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
+-        for (uint32_t k = 0; k < n; k++) {
+-            HvTlbEntry *e = &s->ent[k];
+-            uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
+-                     xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
+-            if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
+-            uint64_t tag = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : xt != HV_TLB_INVALID ? hv_exec_key(xt, e->addend) : wt + HV_TLB_ADJ;
+-            if ((tag & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK) != pg) continue;
+-            __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+-            __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+-            __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
++        uint64_t mask = stash_page_mask(va, 1);
++        int filtered = n >= 16 && mask != ~0ull &&
++            __atomic_load_n(&s->indexed_count, __ATOMIC_ACQUIRE) == n;
++        for (uint32_t k = 0, end = 0; k < n; ) {
++            if (filtered && k + 16 <= n) {
++                if (!(mask & __atomic_load_n(&s->maybe_page[k >> 4], __ATOMIC_RELAXED))) {
++                    k += 16;
++                    continue;
++                }
++                end = k + 16;
++            } else end = n;
++            for (; k < end; ++k) {
++                HvTlbEntry *e = &s->ent[k];
++                uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
++                         xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
++                if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
++                uint64_t tag = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : xt != HV_TLB_INVALID ? hv_exec_key(xt, e->addend) : wt + HV_TLB_ADJ;
++                if ((tag & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK) != pg) continue;
++                __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
++                __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
++                __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
++            }
+         }
+     }
+ }
+@@ -1123,16 +1149,28 @@
+         if (!t || (asid >= 0 && (int)(t >> 48) != asid)) continue;
+         uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
+         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
+-        for (uint32_t k = 0; k < n; k++) {
+-            HvTlbEntry *e = &s->ent[k];
+-            uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
+-                     xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
+-            if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
+-            uint64_t tag = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : xt != HV_TLB_INVALID ? hv_exec_key(xt, e->addend) : wt + HV_TLB_ADJ;
+-            if ((((tag & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK) - lo) & 0x00ffffffffffffffull) >= span) continue;
+-            __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+-            __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+-            __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
++        uint64_t mask = stash_page_mask(va, npages);
++        int filtered = n >= 16 && mask != ~0ull &&
++            __atomic_load_n(&s->indexed_count, __ATOMIC_ACQUIRE) == n;
++        for (uint32_t k = 0, end = 0; k < n; ) {
++            if (filtered && k + 16 <= n) {
++                if (!(mask & __atomic_load_n(&s->maybe_page[k >> 4], __ATOMIC_RELAXED))) {
++                    k += 16;
++                    continue;
++                }
++                end = k + 16;
++            } else end = n;
++            for (; k < end; ++k) {
++                HvTlbEntry *e = &s->ent[k];
++                uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
++                         xt = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
++                if (rt == HV_TLB_INVALID && wt == HV_TLB_INVALID && xt == HV_TLB_INVALID) continue;
++                uint64_t tag = rt != HV_TLB_INVALID ? rt + HV_TLB_ADJ : xt != HV_TLB_INVALID ? hv_exec_key(xt, e->addend) : wt + HV_TLB_ADJ;
++                if ((((tag & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK) - lo) & 0x00ffffffffffffffull) >= span) continue;
++                __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
++                __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
++                __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
++            }
+         }
+     }
+ }
+@@ -1141,9 +1179,10 @@
+     if (cpu->pc_state) stash_drop(cpu->pc_state, asid);
+ }
+ 
+-static int user_entry(const HvTlbEntry *e) {
++static inline int user_entry(const HvTlbEntry *e, uint64_t *saved) {
+     if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) return 0;
+     uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
++    if (saved) *saved = tag;
+     return !((tag >> 55) & 1);
+ }
+ 
+@@ -1252,13 +1291,24 @@
+         s->used = ++p->stash_clock;
+         if (m->stats_interval) m->stats.stash_saves++;
+     }
++    int index_pages = s && n >= 64 && hv_knob[HV_K_GROUPS] == 7;
++    if (s) __atomic_store_n(&s->indexed_count, 0, __ATOMIC_RELAXED);
++    uint64_t page_mask = 0;
+     uint32_t k = 0;
+     if (n <= HV_USER_FILLS) {
+         for (uint32_t i = 0; i < n; i++) {
+             uint16_t code = cpu->user_fills[i];
+             HvTlbEntry *e = &cpu->tlb[0] + code;
+-            if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
++            uint64_t tag;
++            if (!user_entry(e, &tag)) continue; /* the slot may hold a kernel page by now */
+             if (s) {
++                if (index_pages) {
++                    page_mask |= 1ull << ((tag >> (HV_TLB_PAGE_BITS + 3)) & 63);
++                    if ((k & 15) == 15) {
++                        __atomic_store_n(&s->maybe_page[k >> 4], page_mask, __ATOMIC_RELAXED);
++                        page_mask = 0;
++                    }
++                }
+                 s->slot[k] = code;
+                 s->ent[k++] = *e;
+             }
+@@ -1267,9 +1317,12 @@
+     } else {
+         for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
+             for (int t = 0; t < 3; t++)
+-                if (user_entry(hv_tlb_ent(cpu, i, t))) memset(hv_tlb_ent(cpu, i, t), 0x80, sizeof(HvTlbEntry));
+-    }
+-    if (s) s->n = k;
++                if (user_entry(hv_tlb_ent(cpu, i, t), NULL)) memset(hv_tlb_ent(cpu, i, t), 0x80, sizeof(HvTlbEntry));
++    }
++    if (s) {
++        __atomic_store_n(&s->n, k, __ATOMIC_RELAXED);
++        if (index_pages && k >= 16) __atomic_store_n(&s->indexed_count, k, __ATOMIC_RELEASE);
++    }
+ 
+     for (int i = 0; i < HV_STASHES; i++) {
+         HvTlbStash *r = &p->stash[i];
