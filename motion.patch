@@ -1,0 +1,664 @@
+diff --git a/core/dispatch.c b/core/dispatch.c
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -448,6 +448,13 @@
+     }
+ }
+ 
++/* Modified 2026-12-28. Keep the original absolute timer through WFI setup.
++   This measures missed deadlines, without recording guest or host data. */
++static uint64_t wfi_due_before_park;
++uint64_t henge_vm_elapsed_timers(void) {
++    return __atomic_load_n(&wfi_due_before_park, __ATOMIC_RELAXED);
++}
++
+ /* WFI: sleep until an interrupt is pending (masked or not) or the next timer
+    event, at most 10 ms. WFI may complete early, so the guest just runs again
+    if nothing happened. */
+@@ -457,10 +464,11 @@
+     HvPerCpu *p = cpu->pc_state;
+     if (p->irq_line || p->fiq_line) return 0;
+     if (!m->tick) return -1; /* nothing could ever wake us */
+-    uint64_t now = mach_absolute_time();
+-    uint64_t wait_ticks = deadline && deadline > now ? deadline - now : 240000; /* the counter runs at 24 MHz */
+-    if (wait_ticks > 240000) wait_ticks = 240000;
+     uint64_t t0 = mach_absolute_time();
++    /* A zero deadline means no timer. A nonzero expired one means tick now.
++       CPU 0 may have spent time servicing devices after sampling the timer. */
++    uint64_t limit = t0 > UINT64_MAX - 240000 ? UINT64_MAX : t0 + 240000;
++    uint64_t end = deadline && deadline < limit ? deadline : limit;
+     /* Sleep until the next timer event or until a device thread has work for us. */
+     hv_big_unlock(m); /* let the other CPUs run while this one sleeps */
+     park(cpu);
+@@ -468,7 +476,7 @@
+        (a pipe, a Mach message: macOS is made of these), and waking a sleeping host
+        thread takes far longer than that: watch for it a little first. HV_WFI_SPIN: microseconds. */
+     int spin_us = hv_knob[HV_K_WFI_SPIN];
+-    if (spin_us) {
++    if (spin_us > 0 && end > t0) {
+         static int sleep_ok = -1; /* does the host's WFE come back soon by itself? (see wfe()) */
+         if (sleep_ok < 0) {
+             __asm__ volatile("sevl; wfe" ::: "memory");
+@@ -477,6 +485,7 @@
+             sleep_ok = mach_absolute_time() - t < 24 * 20;
+         }
+         uint64_t until = mach_absolute_time() + (uint64_t)spin_us * 24;
++        if (until > end) until = end;
+         for (;;) {
+             uint32_t v;
+             __asm__ volatile("ldaxr %w0, [%1]" : "=r"(v) : "r"(&p->wake_pending) : "memory"); /* a store to it wakes the WFE */
+@@ -488,8 +497,14 @@
+     }
+     pthread_mutex_lock(&p->wake_mu);
+     if (!p->wake_pending) {
+-        struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
+-        pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
++        uint64_t at = mach_absolute_time();
++        if (at < end) {
++            uint64_t ticks = end - at; /* <= 10 ms on the 24 MHz counter */
++            struct timespec ts = {0, (long)(ticks * 1000 / 24)};
++            pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
++        } else if (deadline && deadline <= at) {
++            __atomic_fetch_add(&wfi_due_before_park, 1, __ATOMIC_RELAXED);
++        }
+     }
+     p->wake_pending = 0;
+     pthread_mutex_unlock(&p->wake_mu);
+@@ -893,7 +908,7 @@
+ }
+ 
+ int hv_run(HvCpu *cpu) {
+-    if (cpu->pc_state) cpu->pc_state->thread = mach_thread_self();
++    if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->thread, mach_thread_self(), __ATOMIC_RELEASE);
+     hv_big_lock(cpu->m);
+     hv_fp_enter(cpu);
+     int r = run(cpu, 0);
+diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -1,4 +1,4 @@
+-/* Modified 2026-12-28 for the on-device motion test. */
++/* Modified 2026-12-28 for the on-device motion test and independent cursor. */
+ /* Runs the guest's GPU commands on the host's Metal, on any Apple platform.
+    The guest driver serializes Metal calls: an exec names command buffers in a
+    task's memory, each a segment holding {tag, size} records, one per call, in
+@@ -8,6 +8,7 @@
+ 
+ #import <Metal/Metal.h>
+ #import <QuartzCore/QuartzCore.h>
++#import <CoreGraphics/CoreGraphics.h>
+ #include <stdatomic.h>
+ #include <os/lock.h>
+ #import <Foundation/Foundation.h>
+@@ -207,6 +208,143 @@
+ }
+ @end
+ 
++/* Independent cursor. Only the iPad's display registers. A mailbox holds
++   copied scalar state and an immutable image, never a pointer into the VM.
++   Display-link ticks consume the latest value. No UI dispatch per movement. */
++static char pointer_key;
++static _Atomic int plane_enabled = 1;
++static _Atomic uint64_t plane_updates;
++static _Atomic uint64_t swap_queue_us;
++uint64_t henge_vm_cursor_updates(void) {
++    return atomic_load_explicit(&plane_updates, memory_order_relaxed);
++}
++uint64_t henge_vm_swap_queue_us(void) {
++    return atomic_load_explicit(&swap_queue_us, memory_order_relaxed);
++}
++void henge_vm_cursor_separate(int enabled) {
++    atomic_store_explicit(&plane_enabled, enabled != 0, memory_order_relaxed);
++}
++typedef struct {
++    uint32_t xy, w, h, cw, ch;
++    int hx, hy, scale, sharp;
++} HvPointerState;
++
++static id pointer_image(const uint8_t *bits, uint32_t w, uint32_t h, size_t row) {
++    if (!bits || !w || !h || w > 512 || h > 512 || row < 4*w || row > 8192) return nil;
++    CFDataRef data = CFDataCreate(NULL, bits, (CFIndex)(row*h));
++    if (!data) return nil;
++    CGDataProviderRef source = CGDataProviderCreateWithCFData(data);
++    CFRelease(data);
++    if (!source) return nil;
++    CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGImageRef glyph = color ? CGImageCreate(w, h, 8, 32, row, color,
++        (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
++        source, NULL, true, kCGRenderingIntentDefault) : NULL;
++    CGColorSpaceRelease(color);
++    CGDataProviderRelease(source);
++    return CFBridgingRelease(glyph);
++}
++
++@interface HvPointerPlane : NSObject {
++@public
++    os_unfair_lock guard;
++    HvPointerState latest;
++    id bitmap;
++    BOOL pending;
++    /* Main thread only below this line. */
++    CALayer *clip, *pointer;
++    CGRect bounds;
++}
++@end
++@implementation HvPointerPlane
++@end
++
++static void publish_pointer(HvPointerPlane *plane, HvPointerState s, id image) {
++    if (!plane) return;
++    os_unfair_lock_lock(&plane->guard);
++    if (plane->bitmap != image || memcmp(&plane->latest, &s, sizeof s)) {
++        plane->latest = s;
++        plane->bitmap = image;
++        plane->pending = YES;
++    }
++    os_unfair_lock_unlock(&plane->guard);
++}
++
++/* Register before DisplayRouter can pass the layer to the replay worker.
++   Layer ownership is one way. Neither sublayer retains the VM or its view. */
++void henge_vm_cursor_attach(void *opaque) {
++    CAMetalLayer *target = (__bridge CAMetalLayer *)opaque;
++    if (!target || objc_getAssociatedObject(target, &pointer_key)) return;
++    HvPointerPlane *plane = [HvPointerPlane new];
++    plane->guard = OS_UNFAIR_LOCK_INIT;
++    plane->clip = [CALayer layer];
++    plane->pointer = [CALayer layer];
++    plane->clip.hidden = YES;
++    plane->clip.masksToBounds = YES;
++    plane->pointer.contentsGravity = kCAGravityResize;
++    [plane->clip addSublayer:plane->pointer];
++    [target addSublayer:plane->clip];
++    objc_setAssociatedObject(target, &pointer_key, plane, OBJC_ASSOCIATION_RETAIN);
++}
++
++void henge_vm_cursor_hide(void *opaque) {
++    CAMetalLayer *target = (__bridge CAMetalLayer *)opaque;
++    HvPointerPlane *plane = target ? objc_getAssociatedObject(target, &pointer_key) : nil;
++    if (!plane) return;
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    plane->clip.hidden = YES;
++    plane->pointer.contents = nil;
++    plane->bounds = CGRectNull;
++    [CATransaction commit];
++}
++
++int henge_vm_cursor_tick(void *opaque) {
++    CAMetalLayer *target = (__bridge CAMetalLayer *)opaque;
++    HvPointerPlane *plane = target ? objc_getAssociatedObject(target, &pointer_key) : nil;
++    if (!plane) return 0;
++    CGRect bounds = target.bounds;
++    BOOL resize = !CGRectEqualToRect(plane->bounds, bounds);
++    os_unfair_lock_lock(&plane->guard);
++    if (!plane->pending && !resize) {
++        os_unfair_lock_unlock(&plane->guard);
++        return 0;
++    }
++    HvPointerState s = plane->latest;
++    id image = plane->bitmap;
++    plane->pending = NO;
++    os_unfair_lock_unlock(&plane->guard);
++    plane->bounds = bounds;
++    BOOL visible = image && s.w && s.h && !CGRectIsEmpty(bounds);
++    if (!visible && plane->clip.hidden) return 0;
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    plane->clip.hidden = !visible;
++    if (visible) {
++        /* Match resizeAspect and the Metal cursor's guest-pixel hotspot.
++           Clip at the desktop edge, even if the view is letterboxed. */
++        CGFloat k = MIN(bounds.size.width / s.w, bounds.size.height / s.h);
++        CGFloat x = (int)(s.xy & 65535) - s.hx * s.scale;
++        CGFloat y = (int)(s.xy >> 16) - s.hy * s.scale;
++        CGRect desktop = CGRectMake(CGRectGetMidX(bounds) - s.w*k/2,
++            CGRectGetMidY(bounds) - s.h*k/2, s.w*k, s.h*k);
++        if (!CGRectEqualToRect(plane->clip.frame, desktop)) plane->clip.frame = desktop;
++        if (plane->pointer.contents != image) plane->pointer.contents = image;
++        CALayerContentsFilter filter = s.sharp ? kCAFilterNearest : kCAFilterLinear;
++        if (plane->pointer.magnificationFilter != filter) {
++            plane->pointer.magnificationFilter = filter;
++            plane->pointer.minificationFilter = filter;
++        }
++        plane->pointer.frame = CGRectMake(x*k, y*k, s.cw*s.scale*k, s.ch*s.scale*k);
++    } else {
++        plane->pointer.contents = nil;
++    }
++    [CATransaction commit];
++    atomic_fetch_add_explicit(&plane_updates, 1, memory_order_relaxed);
++    return 1;
++}
++/* End independent cursor. */
++
+ @class HvContext;
+ 
+ @interface HvReplay : NSObject {
+@@ -261,6 +399,9 @@
+     id<MTLRenderPipelineState> screen_pipe, linear_pipe, cursor_pipe;
+     id<MTLFunction> stand_in; /* computeStandIn */
+     id<MTLTexture> cursor_tex;
++    HvPointerPlane *pointer_plane;
++    id cursor_image;
++    BOOL plane_active;
+     id<MTLSamplerState> screen_sampler, cursor_sampler;
+     uint64_t on_screen; /* the mapping showing */
+     _Atomic uint64_t gpu_frames;
+@@ -290,6 +431,7 @@
+ - (void)kickPresenter:(BOOL)fresh;
+ - (void)present:(uint64_t)mapping;
+ - (void)screenChanged;
++- (BOOL)updatePointerLocked:(uint32_t)xy flag:(uint8_t)flag;
+ @end
+ 
+ /* What Metal asks while it reads a serialized pipeline. */
+@@ -2476,6 +2618,7 @@
+     memcpy(&hx, (const uint8_t *)a + 0x24, 2), memcpy(&hy, (const uint8_t *)a + 0x26, 2);
+     if (!w || !h || w > 512 || h > 512 || stride < (uint64_t)w * 4 || stride > 8192) return;
+     uint8_t *bits = malloc((size_t)stride * h);
++    if (!bits) return;
+     if (hv_pvg_lite_task_read(lite, 0, off, bits, (uint32_t)stride * h)) {
+         free(bits);
+         [self complain:@"pointer image unreadable"];
+@@ -2486,9 +2629,11 @@
+     ct.storageMode = MTLStorageModeShared;
+     id<MTLTexture> glyph = [device newTextureWithDescriptor:ct];
+     [glyph replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bits bytesPerRow:(NSUInteger)stride];
++    id image = pointer_image(bits, w, h, (size_t)stride);
+     os_unfair_lock_lock(&screen_lock);
+     cursor = bits, cursor_w = w, cursor_h = h, cursor_stride = (uint32_t)stride, cursor_hot_x = hx, cursor_hot_y = hy;
+     cursor_tex = glyph;
++    cursor_image = image;
+     os_unfair_lock_unlock(&screen_lock);
+     if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
+     [self drawCursor];
+@@ -2657,10 +2802,33 @@
+     os_unfair_lock_unlock(&screen_lock);
+ }
+ 
+-/* The pointer moved or changed: the screen again, with no need to go through the GPU queue's worker. */
++/* screen_lock held. No UI work on the vCPU, worker or presenter. A transition
++   requires one redraw to remove or restore the cursor in the Metal texture. */
++- (BOOL)updatePointerLocked:(uint32_t)xy flag:(uint8_t)flag {
++    BOOL separate = pointer_plane && screen_tex && screen_w && screen_h &&
++        (!cursor_tex || cursor_image) && atomic_load_explicit(&plane_enabled, memory_order_relaxed);
++    if (pointer_plane) {
++        if (separate && cursor_tex && xy != UINT32_MAX && (cursor_shown || flag)) {
++            HvPointerState s = {xy, screen_w, screen_h, cursor_w, cursor_h,
++                                cursor_hot_x, cursor_hot_y, cursor_scale(), cursor_sharp()};
++            publish_pointer(pointer_plane, s, cursor_image);
++        } else {
++            publish_pointer(pointer_plane, (HvPointerState){0}, nil);
++        }
++    }
++    plane_active = separate;
++    return separate;
++}
++
++/* Glyph, visibility and style changes use the same mailbox as movement. */
+ - (void)screenChanged {
+     os_unfair_lock_lock(&screen_lock);
+-    if (screen_tex) {
++    BOOL before = plane_active;
++    const uint8_t *page = pointer_plane ? hv_pvg_lite_display_page(lite) : NULL;
++    uint32_t xy = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : UINT32_MAX;
++    uint8_t flag = page ? __atomic_load_n(page + 0xe04, __ATOMIC_ACQUIRE) : 0;
++    BOOL separate = [self updatePointerLocked:xy flag:flag];
++    if (screen_tex && (!separate || !before || screen_dirty)) {
+         screen_dirty = YES;
+         [self kickPresenter:YES];
+     }
+@@ -2748,7 +2916,9 @@
+         sampled_where = cursor_xy;
+         sampled_visible = cursor_flag;
+         const uint64_t swap_serial = screen_swap;
++        BOOL separate = NO;
+         if (same_target && same_size) {
++            separate = [self updatePointerLocked:cursor_xy flag:cursor_flag];
+             screen_dirty = NO;
+             drawable_retry_deadline = 0;
+         }
+@@ -2776,7 +2946,7 @@
+         }
+         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+         uint32_t where = cursor_xy;
+-        if (ctex && where != 0xffffffff && (shown || cursor_flag)) {
++        if (!separate && ctex && where != 0xffffffff && (shown || cursor_flag)) {
+             const float scale = cursor_scale();
+             float x = (float)(where & 0xffff) - hx * scale, y = (float)(where >> 16) - hy * scale;
+             float cw = cw0 * scale, ch = ch0 * scale;
+@@ -2813,7 +2983,7 @@
+         // Serialize the final check and commit with set_layer: a switch that has
+         // returned must not be followed by a commit to its old target.
+         os_unfair_lock_lock(&screen_lock);
+-        if (layer_generation == generation && layer == target) {
++        if (layer_generation == generation && layer == target && plane_active == separate) {
+             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+                 double time = shown.presentedTime;
+                 if (time > 0) {
+@@ -2968,6 +3138,9 @@
+         if (r->shot_timer) { dispatch_source_cancel(r->shot_timer); r->shot_timer = nil; }
+         if (cp.timer) { dispatch_source_cancel(cp.timer); cp.timer = nil; }
+         os_unfair_lock_lock(&r->screen_lock);
++        publish_pointer(r->pointer_plane, (HvPointerState){0}, nil);
++        r->pointer_plane = nil;
++        r->plane_active = NO;
+         r->layer = nil;
+         r->layer_generation++;
+         r->screen_dirty = NO;
+@@ -3010,11 +3183,17 @@
+ 
+ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
+     HvReplay *r = (__bridge HvReplay *)m;
++    const double submitted = (cmd[0] & 0xffff) == 8 ? now_seconds() : 0;
+     dispatch_async(r->worker, ^{
+         @autoreleasepool {
+             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
++            if (submitted && n >= 16) {
++                double queued = now_seconds() - submitted;
++                if (queued > 0 && queued < 60)
++                    atomic_fetch_add_explicit(&swap_queue_us, (uint64_t)(queued * 1e6 + 0.5), memory_order_relaxed);
++            }
+             BOOL gpu_completes = NO;
+             @try {
+                 if ((op == 0x43 || op == 0x45) && n >= 12) {
+@@ -3076,9 +3255,17 @@
+     if (!m) return;
+     HvReplay *r = (__bridge HvReplay *)m;
+     CAMetalLayer *l = (__bridge CAMetalLayer *)layer;
++    HvPointerPlane *plane = l && !cp.on && !getenv("HV_PVG_GPU_TEST") ?
++        objc_getAssociatedObject(l, &pointer_key) : nil;
+     // Invalidate immediately, even when the guest GPU worker has a backlog.
+     os_unfair_lock_lock(&r->screen_lock);
+     r->layer_generation++; /* reattaching the same layer also wakes a stopped presenter */
++    if (r->pointer_plane != plane) {
++        publish_pointer(r->pointer_plane, (HvPointerState){0}, nil);
++        r->pointer_plane = plane;
++        r->plane_active = NO;
++    }
++    r->sampled_cursor = NO;
+     r->layer = l;
+     r->drawable_retry_pending = NO;
+     r->drawable_retry_deadline = r->drawable_retry_cooldown = 0;
+@@ -3100,10 +3287,12 @@
+     os_unfair_lock_lock(&r->screen_lock);
+     if (r->layer) {
+         const uint8_t *page = hv_pvg_lite_display_page(r->lite);
+-        BOOL duplicate = page && r->sampled_cursor &&
+-            __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) == r->sampled_where &&
+-            __atomic_load_n(page + 0xe04, __ATOMIC_ACQUIRE) == r->sampled_visible;
+-        if (r->screen_tex && (!duplicate || r->screen_dirty)) {
++        uint32_t xy = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : UINT32_MAX;
++        uint8_t flag = page ? __atomic_load_n(page + 0xe04, __ATOMIC_ACQUIRE) : 0;
++        BOOL duplicate = page && r->sampled_cursor && xy == r->sampled_where && flag == r->sampled_visible;
++        BOOL before = r->plane_active;
++        BOOL separate = [r updatePointerLocked:xy flag:flag];
++        if (r->screen_tex && ((!separate && !duplicate) || before != separate || r->screen_dirty)) {
+             r->screen_dirty = YES;
+             [r kickPresenter:YES];
+         }
+@@ -3301,12 +3490,14 @@
+                 glyph = [r->device newTextureWithDescriptor:ct];
+                 [glyph replaceRegion:MTLRegionMake2D(0, 0, d.cursor_w, d.cursor_h) mipmapLevel:0 withBytes:copy bytesPerRow:d.cursor_stride];
+             }
++            id image = pointer_image(copy, d.cursor_w, d.cursor_h, d.cursor_stride);
+             os_unfair_lock_lock(&r->screen_lock);
+             if (copy) {
+                 free(r->cursor);
+                 r->cursor = copy, r->cursor_w = d.cursor_w, r->cursor_h = d.cursor_h, r->cursor_stride = d.cursor_stride;
+                 r->cursor_hot_x = d.hot_x, r->cursor_hot_y = d.hot_y;
+                 r->cursor_tex = glyph;
++                r->cursor_image = image;
+             }
+             r->cursor_shown = d.cursor_shown != 0;
+             os_unfair_lock_unlock(&r->screen_lock);
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -57,6 +57,7 @@
+     @AppStorage("henge.display.brightness") private var screenBrightness = 1.0
+     @AppStorage("henge.cursor.scale") private var cursorScale = Device.isPad ? 1 : 3
+     @AppStorage("henge.cursor.sharp") private var sharpCursor = true
++    @AppStorage("henge.cursor.separate") private var separateCursor = true
+     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
+     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
+     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
+@@ -356,7 +357,12 @@
+         .onChange(of: scrollSpeed) { value in HardwareMouse.shared.updateScrollSpeed(value) }
+         .onChange(of: cursorScale) { value in henge_vm_set_cursor_style(Int32(value), sharpCursor ? 1 : 0) }
+         .onChange(of: sharpCursor) { value in henge_vm_set_cursor_style(Int32(cursorScale), value ? 1 : 0) }
++        .onChange(of: separateCursor) { value in
++            henge_vm_cursor_separate(value ? 1 : 0)
++            henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
++        }
+         .onAppear {
++            henge_vm_cursor_separate(separateCursor ? 1 : 0)
+             PointerLock.captureEnabled = lockMouse
+             UIApplication.shared.isIdleTimerDisabled = true
+             henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
+@@ -802,6 +808,8 @@
+                     Text("With adaptive cooling, the link requests 30 Hz at rest and under high heat. At Fair, keep a selected 120 Hz while active or turn off the preference to cap it at 60 Hz. iPadOS may set a lower rate.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Show frame rate", isOn: $showFrameMeter)
++                    Toggle("Separate Mac cursor", isOn: $separateCursor)
++                        .disabled(sampleAfter != nil)
+                     Button(sampleAfter == nil ? "Measure 10 seconds" : "Cancel measurement") {
+                         if sampleAfter == nil {
+                             sampleStart = nil
+@@ -815,7 +823,7 @@
+                         }
+                     }
+                     if !sampleReport.isEmpty {
+-                        Text(sampleReport).monospacedDigit().font(.footnote)
++                        Text(sampleReport).monospacedDigit().font(.footnote).fixedSize(horizontal: false, vertical: true)
+                     }
+                     Text("After a 3-second lead-in, drag a Finder window continuously for 10 seconds. Reopen Details for the result. Only counters and frame times are sampled. App CPU includes all host work. P95 is the gap that 95% of measured intervals fit within.")
+                         .font(.footnote).foregroundStyle(.secondary)
+@@ -1253,10 +1261,17 @@
+                 encodeRate = Int((Double(encoded &- meterEncode) / (1000 * seconds)).rounded())
+                 gpuRate = Int((Double(gpu &- meterGPU) / (1000 * seconds)).rounded())
+                 if let due = sampleAfter, sampled >= due {
++                    var cores = [UInt64](repeating: 0, count: 8)
++                    let n = cores.withUnsafeMutableBufferPointer { p in
++                        Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
++                    }
+                     let snap = FrameSample(time: sampled, ticks: ticks, swaps: swaps,
+                         frames: content, presentations: total, wait: waitUs, encode: encoded, gpu: gpu,
+                         generation: henge_vm_jit_generation(), heat: Self.thermalLabel(thermalState),
+-                        reservedBytes: henge_vm_jit_reserved_bytes(), appCPU: henge_vm_app_cpu_us())
++                        reservedBytes: henge_vm_jit_reserved_bytes(), appCPU: henge_vm_app_cpu_us(),
++                        pointerUpdates: henge_vm_cursor_updates(), elapsedTimers: henge_vm_elapsed_timers(),
++                        swapQueueUS: henge_vm_swap_queue_us(), translation: Int(henge_vm_active_translation()),
++                        coreTimes: Array(cores.prefix(n)))
+                     if let first = sampleStart {
+                         sampleReport = snap.summary(since: first, readStamp: { henge_vm_frame_stamp($0) })
+                         sampleAfter = nil
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -94,6 +94,38 @@
+     var reservedBytes: UInt64 = 0
+ 
+     var appCPU: UInt64 = 0
++    var pointerUpdates: UInt64 = 0
++    var elapsedTimers: UInt64 = 0
++    var swapQueueUS: UInt64 = 0
++    var translation: Int = -1
++    var coreTimes: [UInt64] = []
++
++    private func motion(since start: FrameSample, seconds dt: Double) -> String {
++        let names = ["Standard", "Shared code", "Grouped accesses", "Shared and grouped",
++                     "Fast branches", "Fast branches + memory"]
++        let mode = names.indices.contains(translation) ? names[translation] : "Custom or unavailable"
++        let shown = presentations - start.presentations
++        let mac = frames - start.frames
++        let repeats = Int((Double(shown > mac ? shown - mac : 0) / dt).rounded())
++        let cursor = Int((Double(pointerUpdates - start.pointerUpdates) / dt).rounded())
++        let queue = swaps > start.swaps ? String(format: "%.2f ms", Double(swapQueueUS - start.swapQueueUS) /
++                                               Double(swaps - start.swaps) / 1000.0) : "—"
++        var result = "\nCursor updates \(cursor)/s · Repeats \(repeats)/s" +
++            "\nSwap queue \(queue) avg · Timers due \(elapsedTimers - start.elapsedTimers)" +
++            "\nJIT mode · \(mode)"
++        if !coreTimes.isEmpty && coreTimes.count == start.coreTimes.count {
++            var total = 0.0, peak = 0.0
++            for i in coreTimes.indices {
++                guard coreTimes[i] >= start.coreTimes[i] else { return result }
++                let fraction = Double(coreTimes[i] - start.coreTimes[i]) / (dt * 1e6)
++                guard fraction <= 1.05 else { return result }
++                total += fraction
++                peak = max(peak, fraction)
++            }
++            result += String(format: "\nvCPUs %.1f of %d · Busiest %.0f%%", total, coreTimes.count, min(100, peak * 100))
++        }
++        return result
++    }
+ 
+     // Nearest-rank percentiles from distinct Mac swaps that actually reached
+     // the screen. The first gap starts inside this sample, never before it.
+@@ -119,7 +151,8 @@
+         let dt = time - start.time
+         guard dt >= 10, dt < 12, generation >= start.generation, reservedBytes >= start.reservedBytes,
+               frames >= start.frames, swaps >= start.swaps, presentations >= start.presentations,
+-              ticks >= start.ticks, wait >= start.wait, encode >= start.encode, gpu >= start.gpu else {
++              ticks >= start.ticks, wait >= start.wait, encode >= start.encode, gpu >= start.gpu,
++              pointerUpdates >= start.pointerUpdates, elapsedTimers >= start.elapsedTimers, swapQueueUS >= start.swapQueueUS else {
+             return "Measurement interrupted. Run again while the Mac is active."
+         }
+         func rate(_ n: UInt64, _ old: UInt64, _ scale: Double = 1) -> Int {
+@@ -137,7 +170,8 @@
+         return "\(fresh) fresh FPS · \(source) Mac swaps/s\n" +
+             "\(rate(ticks, start.ticks)) Hz link · \(rate(presentations, start.presentations)) shown/s\n" +
+             "Encode \(ms) · GPU \(gpuMs) ms/s · \(waiting)% wait\n" +
+-            "JIT flushes \(generation - start.generation) · +\(mib) MiB reserved · \(start.heat) → \(heat)" + cpu + spacing
++            "JIT flushes \(generation - start.generation) · +\(mib) MiB reserved · \(start.heat) → \(heat)" + cpu + spacing +
++            motion(since: start, seconds: dt)
+     }
+ }
+ 
+@@ -180,6 +214,7 @@
+ @MainActor final class GuestRefresh: NSObject {
+     static private(set) var ticks: UInt64 = 0
+     private var link: CADisplayLink?
++    private weak var cursorTarget: CAMetalLayer?
+     private static weak var primary: GuestRefresh?
+     private var budget = DisplayBudget(maximum: 60, adaptive: true, heat: .nominal)
+     private var lastShown: UInt64 = 0
+@@ -215,8 +250,9 @@
+     }
+ 
+ 
+-    func start(on screen: UIScreen) {
++    func start(on screen: UIScreen, target: CAMetalLayer) {
+         stop()
++        cursorTarget = target
+         let choice = UserDefaults.standard.integer(forKey: EngineTuning.refreshKey)
+         let wanted = [30,60,120].contains(choice) ? choice : Device.maxDisplayRefreshHz
+         let hz = min(wanted, screen.maximumFramesPerSecond)
+@@ -234,13 +270,19 @@
+         if Self.primary === self { Self.primary = nil }
+         link?.invalidate()
+         link = nil
++        if let cursorTarget { henge_vm_cursor_hide(Unmanaged.passUnretained(cursorTarget).toOpaque()) }
++        cursorTarget = nil
+     }
+     @objc private func fired() {
+         Self.ticks &+= 1
++        var pointerChanged = false
++        if let cursorTarget {
++            pointerChanged = henge_vm_cursor_tick(Unmanaged.passUnretained(cursorTarget).toOpaque()) != 0
++        }
+         if budget.adaptive && budget.maximum > 30 {
+             let shown = henge_vm_presented_frames()
+             let swaps = henge_vm_guest_swaps()
+-            let active = shown != lastShown || swaps != lastSwap
++            let active = pointerChanged || shown != lastShown || swaps != lastSwap
+             lastShown = shown
+             lastSwap = swaps
+             budget.observe(now: CACurrentMediaTime(), active: active)
+@@ -297,10 +339,11 @@
+             if !attached {
+                 attached = true
+                 lastSize = bounds.size
++                if role == .device, let screen = window?.windowScene?.screen {
++                    henge_vm_cursor_attach(Unmanaged.passUnretained(metal).toOpaque())
++                    cadence.start(on: screen, target: metal)
++                }
+                 display.connect(id, layer: metal, role: role)
+-                if role == .device, let screen = window?.windowScene?.screen {
+-                    cadence.start(on: screen)
+-                }
+             } else if lastSize != bounds.size {
+                 lastSize = bounds.size
+                 display.refresh(id)
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -6,6 +6,7 @@
+ #include "net_slirp.h"
+ #include <sys/mman.h>
+ #include <sys/resource.h>
++#include <mach/mach.h>
+ #include "henge-vm.h"
+ 
+ #include <os/proc.h>
+@@ -418,6 +419,38 @@
+            + (uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec;
+ }
+ 
++/* Sample just twice during a measurement. Borrow only the existing CPU
++   thread rights, with the same lifetime guard as the other VM counters. */
++int henge_vm_vcpu_times(uint64_t *times, int capacity) {
++    if (!times || capacity <= 0 || !lock_running()) return 0;
++    HvMachine *m = hv_vm_machine();
++    int count = m->ncpus < capacity ? m->ncpus : capacity;
++    for (int i = 0; i < count; ++i) {
++        thread_basic_info_data_t info;
++        mach_msg_type_number_t words = THREAD_BASIC_INFO_COUNT;
++        mach_port_t thread = __atomic_load_n(&m->percpu[i].thread, __ATOMIC_ACQUIRE);
++        if (!thread || thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &words) != KERN_SUCCESS) {
++            count = 0;
++            break;
++        }
++        times[i] = (uint64_t)info.user_time.seconds * 1000000 + info.user_time.microseconds +
++                   (uint64_t)info.system_time.seconds * 1000000 + info.system_time.microseconds;
++    }
++    pthread_rwlock_unlock(&api_lock);
++    return count;
++}
++
++/* Report the live engine, including environment overrides. */
++int henge_vm_active_translation(void) {
++    if (!lock_running()) return -1;
++    HvMachine *m = hv_vm_machine();
++    int groups = hv_knob[HV_K_GROUPS], branch = m->jump_mode, shared = m->share_miss_code;
++    int mode = -1;
++    if (branch == 0 && (groups == 0 || groups == 2)) mode = groups + !!shared;
++    if (branch == 2 && shared && (groups == 0 || groups == 3)) mode = groups ? 5 : 4;
++    pthread_rwlock_unlock(&api_lock);
++    return mode;
++}
+ uint32_t henge_vm_jit_generation(void) {
+     pthread_rwlock_rdlock(&api_lock);
+     uint32_t result = state == 1 ? __atomic_load_n(&hv_vm_machine()->jit_gen, __ATOMIC_RELAXED) : 0;
+diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -115,6 +115,16 @@
+ /* Wheel units: dy > 0 up, dx > 0 right. */
+ void henge_vm_mouse_scroll(int dx, int dy);
+ void henge_vm_set_cursor_style(int scale, int sharp);
++/* The device's main display link owns the cursor layer. */
++void henge_vm_cursor_attach(void *layer);
++void henge_vm_cursor_hide(void *layer);
++int henge_vm_cursor_tick(void *layer);
++void henge_vm_cursor_separate(int enabled);
++uint64_t henge_vm_cursor_updates(void);
++uint64_t henge_vm_swap_queue_us(void);
++uint64_t henge_vm_elapsed_timers(void);
++int henge_vm_active_translation(void);
++int henge_vm_vcpu_times(uint64_t *times, int capacity);
+ /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
+    finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch
+    sample's own clock in ms, so the guest computes finger speed from real sample timing. */

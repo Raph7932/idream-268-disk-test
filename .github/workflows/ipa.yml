@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-278-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-279-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -95,6 +95,8 @@ jobs:
           git apply --whitespace=error ../Recipe/meter.patch
           echo 'f4f30e46fac8d14279a93190aa48aaf607429975eab2a0682a10e9ae497c12fa  ../Recipe/profile.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/profile.patch
+          echo 'e1296ab182038894051a52565c82856ac185c97aa5ce047c8b2b6cf579311503  ../Recipe/motion.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/motion.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -328,6 +330,24 @@ jobs:
           precondition(FrameSample.spacing(after: 1999, through: 3099, read: { $0 * 8400 }).contains("8.4 ms"))
           print("PASS CPU, P95 and incomplete frame samples")
           print("PASS active refresh and frame sample checks")
+          var motion = last
+          var before = first
+          before.coreTimes = [100, 300, 700]
+          motion.coreTimes = [9200100, 1200300, 6500700]
+          motion.translation = 5
+          motion.pointerUpdates = 630
+          motion.elapsedTimers = 7
+          motion.swapQueueUS = 300000
+          let sample = motion.summary(since: before)
+          for term in ["Cursor updates 63/s", "Repeats 2/s", "0.75 ms avg", "Timers due 7",
+                       "Fast branches + memory", "vCPUs 1.7 of 3", "Busiest 92%"] {
+              precondition(sample.contains(term), sample)
+          }
+          before.coreTimes = [11000000, 400, 500]
+          precondition(!motion.summary(since: before).contains("Busiest"))
+          before.pointerUpdates = 640
+          precondition(motion.summary(since: before).contains("interrupted"))
+          print("PASS independent motion metrics, timing, JIT and per-vCPU checks")
           var startup = TouchStartup.waiting
           precondition(startup.receive(1, enabled: false) == .none)
           precondition(startup.receive(1, enabled: true) == .attach)
@@ -344,6 +364,209 @@ jobs:
           SWIFT
           } > "$RUNNER_TEMP/Geometry.swift"
           xcrun swift "$RUNNER_TEMP/Geometry.swift"
+          # Compile the actual cursor mailbox, display-link consumer, glyph loader
+          # and movement handler. Fake a desktop, a cursor page and the Metal kick.
+          {
+            cat <<'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <CoreGraphics/CoreGraphics.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <Metal/Metal.h>
+          #import <objc/runtime.h>
+          #include <assert.h>
+          #include <stdatomic.h>
+          #include <os/lock.h>
+          #include <string.h>
+          OBJC
+            sed -n '/^\/\* Independent cursor\./,/^\/\* End independent cursor\. \*\//p' devices/pvg_metal.m
+            cat <<'OBJC'
+          typedef void HvPvgMetal;
+          static int sharp=1, scale=1, kicks=0;
+          static int cursor_sharp(void) { return sharp; }
+          static int cursor_scale(void) { return scale; }
+          static const uint8_t *hv_pvg_lite_display_page(void *p) { return p; }
+          @interface HvReplay : NSObject {
+          @public
+              void *lite;
+              BOOL screen_tex, screen_dirty, cursor_tex, cursor_shown, plane_active, sampled_cursor;
+              uint32_t screen_w,screen_h,cursor_w,cursor_h,sampled_where;
+              int cursor_hot_x,cursor_hot_y;
+              uint8_t sampled_visible;
+              os_unfair_lock screen_lock;
+              id cursor_image;
+              HvPointerPlane *pointer_plane;
+              CAMetalLayer *layer;
+              dispatch_queue_t worker;
+          }
+          @end
+          @implementation HvReplay
+          - (void)kickPresenter:(BOOL)fresh { assert(fresh); ++kicks; }
+          - (void)drawCursor { abort(); }
+          OBJC
+            sed -n '/^- (BOOL)updatePointerLocked:.* {$/,/^}$/p;/^- (void)screenChanged {$/,/^}$/p' devices/pvg_metal.m
+            echo '@end'
+            sed -n '/^void hv_pvg_metal_cursor_moved(/,/^}$/p' devices/pvg_metal.m
+            cat <<'OBJC'
+          int main(void) { @autoreleasepool {
+              CAMetalLayer *l=[CAMetalLayer layer];
+              l.bounds=CGRectMake(0,0,1024,768);
+              void *target=(__bridge void *)l;
+              henge_vm_cursor_attach(target);
+              henge_vm_cursor_attach(target);
+              HvPointerPlane *plane=objc_getAssociatedObject(l,&pointer_key);
+              assert(plane && plane->clip.hidden && l.sublayers.count==1);
+              HvReplay *r=[HvReplay new];
+              HvPvgMetal *m=(__bridge void *)r;
+              r->screen_lock=OS_UNFAIR_LOCK_INIT;
+              uint32_t page[1024]={0}, pix[48]={0};
+              pix[0]=0xffff0000;
+              r->lite=page;
+              r->layer=l;
+              r->pointer_plane=plane;
+              r->screen_w=2048; r->screen_h=1536;
+              r->cursor_w=8; r->cursor_h=6; r->cursor_hot_x=3; r->cursor_hot_y=2;
+              r->screen_tex=YES; r->cursor_tex=YES;
+              r->cursor_image=pointer_image((uint8_t *)pix,8,6,32);
+              assert(r->cursor_image && !pointer_image(NULL,1,1,4));
+              assert(!pointer_image((uint8_t *)pix,8,6,31));
+              memset(pix,0,sizeof pix);
+              CFDataRef copy=CGDataProviderCopyData(CGImageGetDataProvider((__bridge CGImageRef)r->cursor_image));
+              assert(copy && CFDataGetLength(copy)>=4 && CFDataGetBytePtr(copy)[2]==255);
+              CFRelease(copy);
+              page[0xe04/4]=1;
+              [r screenChanged];
+              assert(kicks==1 && r->plane_active);
+              r->screen_dirty=NO;
+              kicks=0;
+              for (int i=0;i<12000;++i) {
+                  page[0xe00/4]=((i%1500)<<16)|(i%2000);
+                  hv_pvg_metal_cursor_moved(m);
+              }
+              page[0xe00/4]=(402u<<16)|203;
+              hv_pvg_metal_cursor_moved(m);
+              assert(kicks==0 && !r->screen_dirty);
+              assert(henge_vm_cursor_tick(target)==1 && henge_vm_cursor_tick(target)==0);
+              assert(!plane->clip.hidden && plane->clip.masksToBounds && plane->pointer.contents);
+              assert(CGRectEqualToRect(plane->pointer.frame,CGRectMake(100,200,4,3)));
+              assert(henge_vm_cursor_updates()==1);
+              l.bounds=CGRectMake(0,0,1024,1024);
+              assert(henge_vm_cursor_tick(target));
+              assert(CGRectEqualToRect(plane->clip.frame,CGRectMake(0,128,1024,768)));
+              scale=2;sharp=0;
+              [r screenChanged];
+              assert(!kicks && henge_vm_cursor_tick(target));
+              assert(CGRectEqualToRect(plane->pointer.frame,CGRectMake(98.5,199,8,6)));
+              assert([plane->pointer.magnificationFilter isEqual:kCAFilterLinear]);
+              page[0xe00/4]=0;
+              hv_pvg_metal_cursor_moved(m);
+              assert(henge_vm_cursor_tick(target));
+              assert(CGRectEqualToRect(plane->pointer.frame,CGRectMake(-3,-2,8,6)));
+              page[0xe04/4]=0;
+              hv_pvg_metal_cursor_moved(m);
+              assert(henge_vm_cursor_tick(target) && plane->clip.hidden);
+              r->cursor_shown=YES;
+              [r screenChanged];
+              assert(henge_vm_cursor_tick(target) && !plane->clip.hidden);
+              page[0xe00/4]=UINT32_MAX;
+              hv_pvg_metal_cursor_moved(m);
+              assert(henge_vm_cursor_tick(target) && plane->clip.hidden && !kicks);
+              page[0xe00/4]=20;
+              hv_pvg_metal_cursor_moved(m);
+              assert(henge_vm_cursor_tick(target) && !plane->clip.hidden);
+              henge_vm_cursor_separate(0);
+              [r screenChanged];
+              assert(henge_vm_cursor_tick(target) && plane->clip.hidden && kicks==1);
+              r->screen_dirty=NO;
+              hv_pvg_metal_cursor_moved(m);
+              assert(r->screen_dirty && kicks==2);
+              r->screen_dirty=NO;
+              henge_vm_cursor_separate(1);
+              [r screenChanged];
+              assert(kicks==3 && henge_vm_cursor_tick(target) && !plane->clip.hidden);
+              r->screen_dirty=NO;
+              henge_vm_cursor_hide(target);
+              assert(plane->clip.hidden && !plane->pointer.contents);
+              assert(henge_vm_cursor_tick(target) && !plane->clip.hidden);
+              r->cursor_image=nil;
+              [r screenChanged];
+              assert(kicks==4 && henge_vm_cursor_tick(target) && plane->clip.hidden);
+              puts("PASS independent cursor, 12001 moves without desktop kicks, clipping, scaling, visibility, image ownership and live fallback");
+              return 0;
+          } }
+          OBJC
+          } > "$RUNNER_TEMP/Plane.m"
+          xcrun --sdk macosx clang -O2 -fobjc-arc -fblocks -framework Foundation -framework QuartzCore -framework CoreGraphics -framework Metal "$RUNNER_TEMP/Plane.m" -o "$RUNNER_TEMP/Plane"
+          "$RUNNER_TEMP/Plane"
+          {
+            cat <<'TIMERS'
+
+          #include <assert.h>
+          #include <time.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          enum {HV_K_WFI_SPIN};
+          static int hv_knob[1];
+          typedef struct { int wake_mu,wake_cv,wake_pending,irq_line,fiq_line; } HvPerCpu;
+          typedef struct HvMachine HvMachine;
+          typedef struct { HvMachine *m; HvPerCpu *pc_state; } HvCpu;
+          struct HvMachine {uint64_t (*tick)(HvMachine*,HvCpu*); struct {int wfi; uint64_t wfi_ticks;} stats;};
+          static uint64_t now, due, setup, requested;
+          static int calls, waits, locked, parked;
+          static uint64_t mach_absolute_time(void) {return now;}
+          static uint64_t timer(HvMachine *m,HvCpu *cpu){assert(locked && !parked);++calls;return due;}
+          static void hv_big_unlock(HvMachine *m){assert(locked);locked=0;}
+          static void hv_big_lock(HvMachine *m){assert(!locked);locked=1;}
+          static void park(HvCpu *cpu){assert(!locked&&!parked);parked=1;now+=setup;}
+          static void unpark(HvCpu *cpu){assert(!locked&&parked);parked=0;}
+          static void test_mutex_lock(int *m){assert(!*m);*m=1;}
+          static void test_mutex_unlock(int *m){assert(*m);*m=0;}
+          static void test_wait(int *cv,int *mu,struct timespec *ts){
+              assert(parked&&!locked&&*mu&&ts->tv_sec==0&&ts->tv_nsec>0&&ts->tv_nsec<=10000000);
+              ++waits;requested=(uint64_t)ts->tv_nsec; now+=(requested*24+999)/1000;
+          }
+          #define pthread_mutex_lock test_mutex_lock
+          #define pthread_mutex_unlock test_mutex_unlock
+          #define pthread_cond_timedwait_relative_np test_wait
+          TIMERS
+            sed -n '/^static uint64_t wfi_due_before_park;/,/^static int wait_for_interrupt(/{p;};/^static int wait_for_interrupt(/,/^}$/ { /^static int wait_for_interrupt(/!p; }' core/dispatch.c
+            cat <<'TIMERS'
+
+          static uint64_t test(int rev,int64_t until,int delay,int pending,int spin,int irq) {
+              HvPerCpu p={0};HvMachine m={timer};HvCpu cpu={&m,&p};
+              p.wake_pending=pending; p.irq_line=irq;
+              now=3000000;due=until==-1?0:now+until;setup=delay;requested=0;
+              calls=waits=parked=0; locked=1;hv_knob[0]=spin;
+              int result=wait_for_interrupt(&cpu);
+              assert(result==0&&calls==(irq?1:2)&&locked&&!parked&&m.stats.wfi==!irq&&!p.wake_mu);
+              if (pending||irq) assert(!waits);if(!irq)assert(!p.wake_pending);
+              return requested;
+          }
+          int main(void) {
+              assert(test(279,-120,0,0,0,0)==0);
+              assert(test(279,0,0,0,0,0)==0);
+              assert(test(279,2400,3600,0,0,0)==0);
+              assert(test(279,2400,1200,0,0,0)==50000);
+              assert(test(279,-1,0,0,0,0)==10000000);
+              assert(test(279,1000000,2400,0,0,0)==9900000);
+              assert(test(279,150,0,1,0,0)==0);
+              assert(test(279,150,0,0,0,1)==0);
+              assert(henge_vm_elapsed_timers()==3);
+              for(int i=0;i<250000;i++){
+                  int delay=(i*1999u)%275000;
+                  int t=(i*3337u)%380000-1200;
+                  uint64_t limit=(t==-1||t>240000)?240000:t>0?t:0;
+                  int pending=(i%19)==0;
+                  uint64_t want=(pending||limit<=(uint64_t)delay)?0:(limit-delay)*1000/24;
+                  assert(test(279,t,delay,pending,0,0)==want);
+              }
+              puts("PASS elapsed deadlines, wakeups and 250000 timer cases on ARM");
+              return 0;
+          }
+          TIMERS
+          } > "$RUNNER_TEMP/Timers.c"
+          xcrun --sdk macosx clang -O2 -arch arm64 "$RUNNER_TEMP/Timers.c" -o "$RUNNER_TEMP/Timers"
+          "$RUNNER_TEMP/Timers"
           cp ios/Henge/EngineTuning.swift "$RUNNER_TEMP/Tuning.swift"
           cat >> "$RUNNER_TEMP/Tuning.swift" <<'SWIFT'
 
@@ -382,7 +605,7 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 278' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 279' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -413,6 +636,8 @@ jobs:
           git apply --whitespace=error ../Recipe/meter.patch
           echo 'f4f30e46fac8d14279a93190aa48aaf607429975eab2a0682a10e9ae497c12fa  ../Recipe/profile.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/profile.patch
+          echo 'e1296ab182038894051a52565c82856ac185c97aa5ce047c8b2b6cf579311503  ../Recipe/motion.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/motion.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -550,7 +775,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 278
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 279
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
