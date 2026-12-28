@@ -1,0 +1,310 @@
+diff --git a/core/cpu.h b/core/cpu.h
+--- a/core/cpu.h
++++ b/core/cpu.h
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ #ifndef HENGEVM_CPU_H
+ #define HENGEVM_CPU_H
+ 
+@@ -98,6 +100,9 @@
+        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
+     uint64_t ret_salt[2] __attribute__((aligned(128)));
+     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
++    uint64_t slow_thunk;        /* 0x518: memory miss handler */
++    uint64_t helper_info[2];    /* 0x520: private copy across a helper call */
++    uint64_t helper_join;       /* 0x530: return to the translated block */
+     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+        so toggling PAN (the kernel does it around every user copy) flushes nothing.
+        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
+@@ -214,6 +219,10 @@
+ #define HV_CPU_SPSEL       0x3fc
+ #define HV_CPU_SP_EL1      0x398
+ #define HV_CPU_IJC_TAB     0x440
++#define HV_CPU_SLOW_THUNK  0x518
++_Static_assert(offsetof(HvCpu, slow_thunk) == HV_CPU_SLOW_THUNK, "slow memory entry");
++_Static_assert(offsetof(HvCpu, helper_info) == 0x520 && offsetof(HvCpu, helper_join) == 0x530, "memory helper layout");
++_Static_assert(HV_TLB_PAGE_BITS == 14 && HV_TLB_BITS == 14 && HV_TLB_ADJ == 15 && sizeof(HvTlbEntry) == 32, "memory helper TLB layout");
+ #define HV_CPU_TLB         0x580
+ #define HV_CPU_RET_SALT    0x500
+ #define HV_CPU_GADDEND     0x4c0
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Includes Henge PR 250, GPL-2.0-or-later.
+    https://github.com/Leviidev/Henge/pull/250 at ba06f2ad8f04aed6381b5cb82a3f953b80501cb4. */
+ #ifndef HENGEVM_MACHINE_H
+@@ -280,6 +282,7 @@
+     HvJitMetadata slot_site; /* the B in each exit's stub that chaining rewrites to jump to the target */
+     HvJitMetadata slot_stub; /* what that B goes to while it isn't chained */
+     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */
++    int share_miss_code;      /* reuse memory miss handlers, selected once on boot */
+     int compact_jit_metadata; /* fixed for this machine; entries hold word offset + 1 instead of pointers */
+     /* Exits to another page (see put_branch_exit): the host addend the target
+        page's TLB entry must hold for the exit to go straight to the chained
+diff --git a/core/machine.c b/core/machine.c
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ #include "machine.h"
+ 
+ #include <mach/mach.h>
+@@ -17,6 +19,7 @@
+ extern void hv_chain_thunk(void);
+ extern void hv_ijc_thunk(void);
+ extern void hv_xjump_thunk(void);
++extern void hv_slow_thunk(void);
+ 
+ static int init_rest(HvMachine *m);
+ static uint64_t next_instance_id;
+@@ -111,6 +114,8 @@
+     /* As many blocks as the region holds (a block is at least ~160 bytes of
+        code), so the region filling, not this table, is what flushes; two
+        chainable exits each at most. Untouched entries cost nothing. */
++    const char *shared = getenv("HV_SHARE_MISS");
++    m->share_miss_code = shared && atoi(shared) == 1;
+     const char *compact = getenv("HV_COMPACT_JIT_METADATA");
+     m->compact_jit_metadata = compact && atoi(compact) != 0;
+     if (m->compact_jit_metadata && !hv_jit_metadata_compact_supported(&m->jit)) {
+@@ -663,6 +668,7 @@
+     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
+     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
+     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
++    cpu->slow_thunk = (uint64_t)hv_slow_thunk;
+     cpu->el = 1;
+     cpu->spsel = 1;
+     cpu->daif = HV_PSTATE_DAIF;
+diff --git a/host/enter.S b/host/enter.S
+--- a/host/enter.S
++++ b/host/enter.S
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ // Entering and leaving translated code.
+ //
+ // hv_enter(HvCpu *cpu, void *block) saves the host's callee-saved registers,
+@@ -33,6 +35,9 @@
+ #define CPU_IJC_TAB 0x440
+ #define CPU_MISS_SITE 0x3e8
+ #define IJC_BITS 18
++#define CPU_INFO 0x520
++#define CPU_JOIN 0x530
++#define CPU_TLB 0x580
+ 
+     .text
+     .p2align 2
+@@ -43,6 +48,7 @@
+     .globl _hv_chain_thunk
+     .globl _hv_ijc_thunk
+     .globl _hv_xjump_thunk
++    .globl _hv_slow_thunk
+     .globl _hv_fp_enter
+     .globl _hv_fp_leave
+ 
+@@ -417,6 +423,106 @@
+     ldr x1, [x28, #CPU_EXIT]
+     br x1
+ 
++// Around a call to C from translated code that keeps every guest register live: only what C may
++// clobber (it uses no SIMD: see read_desc in core/mmu.c). x6, x7 and x15 are free.
++.macro BEFORE_C
++    stp x0, x1, [x28, #0]
++    stp x2, x3, [x28, #16]
++    stp x4, x5, [x28, #32]
++    stp x8, x9, [x28, #64]
++    stp x10, x11, [x28, #80]
++    stp x12, x13, [x28, #96]
++    str x14, [x28, #112]
++    stp x16, x17, [x28, #128]
++    str x30, [x28, #240]
++    mrs x0, nzcv
++    str x0, [x28, #CPU_NZCV]
++    mov x0, sp
++    str x0, [x28, #CPU_SP]
++    ldr x0, [x28, #CPU_HOST_SP]
++    mov sp, x0
++    mov x0, x28
++.endm
++.macro AFTER_C                    // C's answer is in x0; it is in x6 after this
++    mov x6, x0
++    ldr x0, [x28, #CPU_SP]
++    mov sp, x0
++    ldr x0, [x28, #CPU_NZCV]
++    msr nzcv, x0
++    ldp x0, x1, [x28, #0]
++    ldp x2, x3, [x28, #16]
++    ldp x4, x5, [x28, #32]
++    ldp x8, x9, [x28, #64]
++    ldp x10, x11, [x28, #80]
++    ldp x12, x13, [x28, #96]
++    ldr x14, [x28, #112]
++    ldp x16, x17, [x28, #128]
++    ldr x30, [x28, #240]
++.endm
++
++// hv_slow_thunk: a load or store whose TLB check failed. x6 = the address, x15 = what the site says
++// (slow_stub): .word insn, .word op, .quad pc >> 2 | distance << 46. op: bits 7..0 the helper's, 8 a
++// store, 10..9 the TLB table, 16..11 bytes - 1, 17 a refill may do, 19 check exactly first, 24..20 and
++// 31..25 how far before the site's end the access and the whole translation begin.
++_hv_slow_thunk:
++    ldr w7, [x15, #4]
++    stp x0, x1, [x28]
++    tbz w7, #19, 3f
++    // The fast check refuses a page's last 15 bytes. Exactly: is the last byte in the page too?
++    ubfx x0, x6, #14, #14
++    add x0, x28, x0, lsl #5
++    ubfx w1, w7, #9, #2
++    add x0, x0, x1, lsl #19       // the table; x0 is as the site had x7
++    ldr x1, [x0, #CPU_TLB]
++    tbz w7, #8, 1f
++    ldr x1, [x0, #CPU_TLB + 8]
++1:  sub x1, x6, x1
++    ubfx x7, x7, #11, #6
++    add x1, x1, x7
++    sub x1, x1, #15
++    lsr x1, x1, #14
++    cbnz x1, 2f
++    mov x7, x0                    // it is: go on after the check
++    ldr w0, [x15, #12]
++    lsr w0, w0, #14
++    sub x0, x15, x0, lsl #2
++    ldr w1, [x15, #4]
++    ubfx x1, x1, #20, #5
++    sub x15, x0, x1, lsl #2
++    ldp x0, x1, [x28]
++    br x15
++2:  ldr w7, [x15, #4]
++3:  // Not there. What the helper needs, where it can keep it while the block's own place may go.
++    ldr w0, [x15]
++    str w0, [x28, #CPU_INFO + 8]
++    str w7, [x28, #CPU_INFO + 12]
++    ldur x0, [x15, #8]
++    sbfiz x1, x0, #2, #46
++    str x1, [x28, #CPU_INFO]
++    lsr x0, x0, #46
++    sub x0, x15, x0, lsl #2
++    str x0, [x28, #CPU_JOIN]
++    ldp x0, x1, [x28]
++    tbz w7, #17, 4f
++    BEFORE_C
++    mov x1, x6
++    ubfx w2, w7, #8, #11
++    bl _hv_tlb_refill
++    AFTER_C
++    cbnz x6, 5f
++    ldr w7, [x28, #CPU_INFO + 12] // filled: the access again, from the start of its translation
++    ldr x15, [x28, #CPU_JOIN]
++    lsr w7, w7, #25
++    sub x15, x15, x7, lsl #2
++    br x15
++4:  str x30, [x28, #240]
++    stp x0, x1, [x28]
++5:  add x0, x28, #CPU_INFO        // x0, x1 and x30 are in the HvCpu
++    bl _hv_helper_entry
++    ldr x0, [x28]
++    ldr x15, [x28, #CPU_JOIN]
++    br x15
++
+ // hv_fp_enter(cpu): the guest's FPCR and FPSR into the host registers.
+ _hv_fp_enter:
+     ldr x1, [x0, #CPU_FPCR]
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Includes optional selective grouping.
+     Includes Henge PR 250, GPL-2.0-or-later.
+    https://github.com/Leviidev/Henge/pull/250 at ba06f2ad8f04aed6381b5cb82a3f953b80501cb4. */
+@@ -60,6 +62,7 @@
+     uint64_t site;      /* guest PC of the instruction that branches out of line */
+     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
+     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
++    uint32_t flags;     /* the same for every load or store, with bit 9 only if a refill may do */
+     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
+ } Ool;
+ 
+@@ -89,6 +92,8 @@
+     int flat;           /* HV_K2: all in one, in the order written */
+     struct { uint32_t at, target; uint8_t from_cold; } rel[MAX_RELS]; /* a branch in one part to a word in the other */
+     uint32_t nrel;
++    struct { uint32_t at, join; } back[MAX_OOL]; /* memory descriptor to hot return address */
++    uint32_t nback;
+     uint32_t nhot, ncold; /* the finished block's parts in words, ncold with the pool */
+     uint64_t pool[MAX_LITS];
+     uint32_t npool;
+@@ -1117,7 +1122,8 @@
+                      /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
+                      .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
+                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+-                     .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
++                     .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags,
++                     .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
+     slow = e->nool - 1;
+     put(e, LDR_X(U, T, tlb + 24));
+     }
+@@ -1797,10 +1803,36 @@
+     return at;
+ }
+ 
++/* A load's or store's slow path as data for hv_slow_thunk, which checks exactly, refills the TLB or calls the helper:
++     [mov x6, address]; adr x15, data; ldr x7, handler; br x7
++     data: .word insn; .word op | flags << 8 | recheck << 19 | (join - after the check) << 20 | (join - retry) << 25
++           .quad pc >> 2 | (data - join, in words) << 46                                                             */
++static int slow_stub(Emit *e, const Ool *o) {
++    uint8_t r[4];
++    uint32_t after = o->join - (o->at + 1), retry = o->join - o->retry;
++    /* Only consecutive code and data in a single 1 MiB chunk. An address
++       outside the descriptor's canonical 48-bit PC range goes the usual way. */
++    if (!e->m->share_miss_code || !hv_tlb_tmajor || e->no_ijc || hv_knob[HV_K_TEST3] ||
++        (o->pc & 3) || (uint64_t)((int64_t)(o->pc << 16) >> 16) != o->pc || o->t != 7 || o->u != 15 || o->addr == 7 || o->addr == 15 || need_spill(o->restore, o->nrestore, r) ||
++        after >= 32 || retry >= 128 || o->flags >= 1u << 10 || e->nback >= MAX_OOL) return 0;
++    link_site(e, o->at);
++    if (o->addr != 6) put(e, MOV_X(6, o->addr));
++    put(e, 0x10000000u | 3u << 5 | 15); /* adr x15, .+12 */
++    put(e, LDR_X(7, 28, HV_CPU_SLOW_THUNK));
++    put(e, BR_X(7));
++    put(e, o->insn);
++    put(e, HV_OP_MEM | o->flags << 8 | (o->recheck ? 1u << 19 : 0) | after << 20 | retry << 25);
++    put(e, (uint32_t)(o->pc >> 2));
++    e->back[e->nback].at = e->n, e->back[e->nback++].join = o->join;
++    put(e, (uint32_t)(o->pc >> 34) & 0x3fff); /* and the distance, when it is known (hv_translate_place) */
++    return 1;
++}
++
+ /* Written in the cold part; everything it branches back to is in the hot one. */
+ static void emit_ool(Emit *e) {
+     for (uint32_t i = 0; i < e->nool; i++) {
+         Ool *o = &e->ool[i];
++        if (o->kind == OOL_SLOW && slow_stub(e, o)) continue;
+         int refill = o->kind == OOL_SLOW && o->rflags;
+         uint32_t retry = o->retry;
+         if (refill && !e->flat) { /* the refill's way back counts words, so a word near it to go on from */
+@@ -1993,6 +2025,7 @@
+ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
+     Emit *e = &E;
+     e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = 0;
++    e->nback = 0;
+     e->w = e->hot;
+     e->in_cold = 0;
+     e->flat = hv_knob[HV_K_TEST2];
+@@ -2115,6 +2148,13 @@
+         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
+         else patch_branch(&e->hot[at], (cold + target) - (dst + at));
+     }
++    for (uint32_t k = 0; k < e->nback; k++) {
++        uint32_t at = e->back[k].at;
++        uint32_t *w = &(e->flat ? e->hot : e->cold)[at];
++        ptrdiff_t distance = (e->flat ? dst : cold) + at - 3 - (dst + e->back[k].join);
++        if (distance < 0 || (size_t)distance >= (1u << 18)) return -1;
++        *w = (*w & 0x3fff) | (uint32_t)distance << 14;
++    }
+     /* Exits in the page to blocks that exist already (or back to this one's
+        start) are chained now, in the copy about to be written: no trip through
+        the dispatcher to do it. As chain() does for the rest. */
