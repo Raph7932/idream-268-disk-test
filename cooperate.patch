@@ -1,0 +1,115 @@
+diff --git a/core/machine.c b/core/machine.c
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -268,18 +268,22 @@
+     ack_wake(p);
+ }
+ 
+-void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
++/* The caller may have already made itself inactive for a whole broadcast.
++   In that case keep servicing incoming requests, but only re-enter once. */
++static void wait_ack(HvCpu *self, HvCpu *target, uint64_t seq, int batched) {
+     HvPerCpu *t = target->pc_state, *s = self ? self->pc_state : NULL;
+     HvMachine *mm = target->m;
+     uint64_t t0 = mm->stats_interval ? mach_absolute_time() : 0;
+-    if (s) {
++    if (s && !batched) {
+         __atomic_store_n(&s->tlb_live, 0, __ATOMIC_SEQ_CST); /* others need not wait for this one meanwhile */
+         ack_wake(s);
+     }
+     int mode = hv_knob[HV_K_SYNCWAIT];
+-    int sleep = mode == 2 ? __atomic_load_n(&host_thermal_pressure, __ATOMIC_RELAXED) : mode;
++    int pressure = __atomic_load_n(&host_thermal_pressure, __ATOMIC_RELAXED);
++    int sleep = mode == 2 || mode == 4 ? pressure : mode;
++    unsigned grace = mode == 3 && !pressure ? 192 : 64;
+     int probed = !t0, probed_long = !t0;
+-    if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
++    if (s && !batched) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
+     for (uint32_t spins = 0;; spins++) {
+         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
+         if (ack >= seq) break;
+@@ -301,7 +305,7 @@
+         }
+         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
+         if (self) hv_cpu_process_requests(self);
+-        if (sleep && spins >= 64) {
++        if (sleep && spins >= grace) {
+             __atomic_add_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
+             /* Asleep until ack_seq's low word moves or 100 us pass (a missed wake costs no more than that). */
+             if (__atomic_load_n(&t->ack_seq, __ATOMIC_SEQ_CST) == ack && __atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST))
+@@ -311,7 +315,7 @@
+             sched_yield();
+         }
+     }
+-    if (s) {
++    if (s && !batched) {
+         __atomic_store_n(&s->tlb_live, 1, __ATOMIC_SEQ_CST);
+         hv_cpu_process_requests(self); /* anything that came in while we were not live */
+         __atomic_store_n(&s->phase, HV_PHASE_HELPER, __ATOMIC_RELAXED); /* TLBIs are waited for from a helper */
+@@ -324,6 +328,42 @@
+         mm->stats.sync_len[b]++;
+         mm->stats.sync_len_ticks[b] += dt;
+     }
++}
++
++void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
++    wait_ack(self, target, seq, 0);
++}
++
++/* Work was posted to every target before entry. No guest instructions run
++   between acknowledgements. Already completed targets need only acquire
++   their release store. Others retain the full live check and bounded wait.
++   The owner still observes requests from peers before executing guest code. */
++void hv_cpu_sync_all(HvCpu *self, const uint64_t *seq) {
++    HvMachine *m = self->m;
++    HvPerCpu *s = self->pc_state;
++    int mode = hv_knob[HV_K_SYNCWAIT];
++    if (!s || (mode != 3 && mode != 4) || m->stats_interval) {
++        for (int i = 0; i < m->ncpus; ++i)
++            if (seq[i]) hv_cpu_sync(self, m->cpus[i], seq[i]);
++        return;
++    }
++    int parked = 0, posted = 0;
++    for (int i = 0; i < m->ncpus; ++i) {
++        if (!seq[i]) continue;
++        HvCpu *peer = m->cpus[i];
++        posted = 1;
++        if (__atomic_load_n(&peer->pc_state->ack_seq, __ATOMIC_ACQUIRE) >= seq[i]) continue;
++        if (!parked) {
++            __atomic_store_n(&s->tlb_live, 0, __ATOMIC_SEQ_CST);
++            ack_wake(s);
++            __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
++            parked = 1;
++        }
++        wait_ack(self, peer, seq[i], 1);
++    }
++    if (parked) __atomic_store_n(&s->tlb_live, 1, __ATOMIC_SEQ_CST);
++    if (posted) hv_cpu_process_requests(self);
++    if (parked) __atomic_store_n(&s->phase, HV_PHASE_HELPER, __ATOMIC_RELAXED);
+ }
+ 
+ void hv_big_lock(HvMachine *m) {
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -444,6 +444,7 @@
+ void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v);
+ /* Wait until target has done everything up to seq (or is parked, and will before it runs). */
+ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq);
++void hv_cpu_sync_all(HvCpu *self, const uint64_t *seq);
+ /* The owner: do what other CPUs asked. */
+ void hv_cpu_process_requests(HvCpu *cpu);
+ void hv_cpu_ack_wake(HvCpu *cpu);
+diff --git a/core/sysreg.c b/core/sysreg.c
+--- a/core/sysreg.c
++++ b/core/sysreg.c
+@@ -538,8 +538,7 @@
+                 if (m->stats_interval) m->stats.posted_kind[why]++;
+                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
+             }
+-            for (int i = 0; i < m->ncpus; i++)
+-                if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);
++            hv_cpu_sync_all(cpu, seq);
+         }
+         return 0;
+     }

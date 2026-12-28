@@ -1,0 +1,185 @@
+# GPL-3.0. Generated workloads only, no guest image or personal data.
+name: Compare CPU coordination
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sync:
+    if: github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JacobSalih/iDream
+          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
+          persist-credentials: false
+          path: Stock
+      - name: Check the reference and build the coordination test
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir Earlier Current
+          git -C Stock archive HEAD | tar -xf - -C Earlier
+          (cd Earlier
+          echo '4cd6748998b25ba193f675495b8f73566f5603feb6f21fb3ddc7541f45d1d66b  ../Recipe/disk.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/disk.patch
+          echo '455490693c92ef869bb63810bb8b69a9e0c2e1cbbd073dd1e2fe4def9bbeb476  ../Recipe/input.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/input.patch
+          echo 'cb1dfb1919f02e330beedc8b470e01503fdcfae7d89ff37d8030a373cab64aeb  ../Recipe/memory.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/memory.patch
+          echo '455db6c98d98a9d548677196c99e387f997b2dc6bdc0a75854594ed7e1de72dc  ../Recipe/shared.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/shared.patch
+          echo '5cf205539851adaf0aceca732efcf0c2229cd7d40668dd7b54c2dd42e2f1cc90  ../Recipe/tuning.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/tuning.patch
+          echo '03c81c4cd5932ac652caedd54194b3c0c585a40b758310e3bdd4aa916b93e1c8  ../Recipe/display.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/display.patch
+          echo 'd4663acf35415087feac7f7a2a7b1201249e3ce88b9b6a3c9288001faf6d0dc8  ../Recipe/runs.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/runs.patch
+          echo '603957882de2ea04b6d15839322e30ff6c29620ae59d64d204af5e02f351fbae  ../Recipe/jump.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/jump.patch
+          echo 'f9284849f35e47df00250550a287d02cc20862f9905071c82eb8b85b327f3a94  ../Recipe/meter.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/meter.patch
+          echo 'f4f30e46fac8d14279a93190aa48aaf607429975eab2a0682a10e9ae497c12fa  ../Recipe/profile.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/profile.patch
+          echo 'e1296ab182038894051a52565c82856ac185c97aa5ce047c8b2b6cf579311503  ../Recipe/motion.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/motion.patch
+          )
+          cd Earlier
+          echo '8f6d1802b1c8402f4075d600cfecec35af7b79833053f7a8c56e020f26e5b9a1  ../Recipe/cooperate.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/cooperate.patch
+          cat > tests/bench_ack.c <<'C'
+          /* GPL-2.0-or-later. Synthetic invalidate traffic only. */
+          #include "machine.h"
+          #include <assert.h>
+          #include <pthread.h>
+          #include <sched.h>
+          #include <stdatomic.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+
+          static HvMachine m;
+          static HvCpu cpus[8];
+          static atomic_int ready, start, finished;
+          static int n, pattern, rounds;
+
+          static uint64_t wall_time(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+          static uint64_t cpu_time(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+          static void check(HvCpu *self, const uint64_t *seq) {
+              assert(__atomic_load_n(&self->pc_state->tlb_live, __ATOMIC_SEQ_CST) == 1);
+              for (int i=0; i<n; ++i) {
+                  if (!seq[i]) continue;
+                  HvPerCpu *p = cpus[i].pc_state;
+                  assert(__atomic_load_n(&p->ack_seq, __ATOMIC_ACQUIRE) >= seq[i]);
+                  assert(!__atomic_load_n(&p->ack_waiters, __ATOMIC_SEQ_CST));
+              }
+          }
+          static void broadcast(HvCpu *self, int r) {
+              uint64_t seq[8]={0};
+              for (int i=0; i<n; ++i) {
+                  HvCpu *peer = &cpus[i];
+                  if (self==peer) continue;
+                  seq[i] = hv_cpu_post_tlbi(peer, 0, 8, 3, 1, (uint64_t)(r & 255) << 2);
+              }
+              hv_cpu_sync_all(self, seq);
+              /* For many simultaneous writers a peer could itself be parked
+                 during the wait. Check those at quiescence after all threads drain. */
+              if (pattern != 2) check(self,seq);
+          }
+          static void answer(HvCpu *cpu) {
+              HvPerCpu *p=cpu->pc_state;
+              unsigned spins=0;
+              while (atomic_load(&finished)<n) {
+                  if (n>3 && !(++spins & 127)) sched_yield();
+                  if (pattern==1 && cpu->index==1 &&
+                      __atomic_load_n(&p->req_seq,__ATOMIC_ACQUIRE)!=__atomic_load_n(&p->ack_seq,__ATOMIC_RELAXED)) {
+                      struct timespec nap={.tv_nsec=500000};
+                      nanosleep(&nap, NULL);
+                  }
+                  hv_cpu_process_requests(cpu);
+              }
+              hv_cpu_process_requests(cpu);
+          }
+          static void *worker(void *v) {
+              HvCpu *cpu=v;
+              __atomic_store_n(&cpu->pc_state->tlb_live,1,__ATOMIC_SEQ_CST);
+              atomic_fetch_add(&ready,1);
+              while (!atomic_load(&start)) sched_yield();
+              if (pattern==2) for (int r=0;r<rounds;r++) broadcast(cpu,r);
+              atomic_fetch_add(&finished,1);
+              answer(cpu);
+              return NULL;
+          }
+          int main(int argc,char **argv) {
+              if (argc!=4 || hv_machine_init(&m,4 << 20)) return 2;
+              n=atoi(argv[1]); pattern=atoi(argv[2]); int mode=atoi(argv[3]);
+              assert(n>=2 && n<=8 && mode>=2 && mode<=4 && pattern>=0 && pattern<=2);
+              hv_knob[HV_K_SYNCWAIT]=mode;
+              hv_set_host_thermal_pressure(0);
+              pthread_t threads[8];
+              rounds=pattern==0?(n>3?240:4000):pattern==1?120:300;
+              for(int i=0;i<n;i++)hv_cpu_reset_index(cpus+i,&m,(uint32_t)i);
+              assert(m.ncpus==n);
+              for(int i=1;i<n;i++)if(pthread_create(&threads[i],NULL,worker,cpus+i))return 3;
+              while (atomic_load(&ready)<n-1) sched_yield();
+              __atomic_store_n(&cpus[0].pc_state->tlb_live,1,__ATOMIC_SEQ_CST);
+              uint64_t t=wall_time(), c=cpu_time();
+              atomic_store(&start,1);
+              for (int r=0;r<rounds;r++)broadcast(&cpus[0],r);
+              atomic_fetch_add(&finished,1);
+              answer(&cpus[0]);
+              uint64_t end=wall_time(), spent=cpu_time()-c;
+              for (int i=1;i<n;i++)pthread_join(threads[i],NULL);
+              for (int i=0;i<n;i++) {
+                  HvPerCpu *p=cpus[i].pc_state;
+                  assert(p->tlb_live && !p->ack_waiters && p->req_seq==p->ack_seq && !p->nreq && !p->req_flags);
+                  uint64_t posted=pattern==2?(n-1)*rounds:(i==0?0:rounds);
+                  assert(p->ack_seq==posted);
+              }
+              printf("ACK %d %d %d %.3f %.3f\n",n,pattern,mode,(end-t)/1e6,spent/1e6);
+              hv_machine_free(&m);
+              return 0;
+          }
+
+          C
+          awk 'index($0,"$(B)/bench_sync_pressure:")==1 {print; getline; print}' Makefile | sed 's/bench_sync_pressure/bench_ack/g' > ack.mk
+          make -s -j3 -f Makefile -f ack.mk build/bench_ack build/bench_sync_pressure build/test_mmu build/test_exc build/test_jit
+          ulimit -s 65520
+          build/bench_sync_pressure
+          for mode in 2 3 4; do
+            for test in test_mmu test_exc test_jit; do
+              HV_SYNC_WAIT="$mode" "build/$test" | tail -1
+            done
+          done
+      - name: Exercise delayed replies, hot peers and simultaneous writers
+        working-directory: Earlier
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          python3 - <<'PY'
+          import subprocess,statistics
+          for cpus,case,count in [(2,1,12),(3,0,12),(3,2,12),(8,2,3),(8,0,3)]:
+              table={2:[],3:[],4:[]}
+              for r in range(count):
+                  modes=[2,3,4]
+                  modes=modes[r%3:]+modes[:r%3]
+                  if r%6>=3:modes.reverse()
+                  for mode in modes:
+                      text=subprocess.check_output(['build/bench_ack',str(cpus),str(case),str(mode)],timeout=45,text=True)
+                      record=next(line for line in text.splitlines() if line.startswith('ACK '))
+                      print('trial',r,record,flush=True)
+                      table[mode].append([float(x) for x in record.split()[4:]])
+              for mode in table:
+                  print('COORD',cpus,case,mode,*map(statistics.median,zip(*table[mode])),flush=True)
+          PY
