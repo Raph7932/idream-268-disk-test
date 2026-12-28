@@ -489,39 +489,70 @@ jobs:
           #include <stdatomic.h>
           #include <time.h>
           static HvMachine m;
-          static HvCpu cpus[6];
+          static HvCpu cpus[HV_MAX_CPUS];
+          enum { blocks = 4096, rounds = 200000 };
+          static int mixed;
+          static uint64_t *page;
           static _Atomic int ready, start;
           static void *worker(void *arg) {
               HvCpu *c = arg;
               atomic_fetch_add(&ready, 1);
               while (!atomic_load(&start)) sched_yield();
               int reason = hv_run(c);
+              uint64_t expected = (uint64_t)rounds * (rounds + 1) / 2;
               if (reason != HV_EXIT_HALT || c->x[0] != 0 || c->pc != m.stop_pc ||
-                  c->icount != 200000) {
+                  (!mixed && c->icount != rounds) ||
+                  (mixed && (c->x[5] != expected || page[c->index * 2048] != expected))) {
                   fprintf(stderr,"Unexpected exit %d, dispatches %llu\n",reason,(unsigned long long)c->icount);
                   exit(6);
               }
               return NULL;
           }
           int main(int argc, char **argv) {
-              int n = argc == 2 ? atoi(argv[1]) : 0;
-              if (n < 1 || n > 6 || hv_machine_init(&m, 8 << 20)) return 2;
-              uint32_t *p = aligned_alloc(16384, 16384);
-              if (!p) return 3;
-              memset(p, 0, 16384);
+              int n = argc >= 2 ? atoi(argv[1]) : 0;
+              mixed = argc == 3 && !strcmp(argv[2], "mixed");
+              if (n < 1 || n > HV_MAX_CPUS || hv_machine_init(&m, 16 << 20)) return 2;
+              size_t bytes = blocks * 32;
+              uint32_t *p = aligned_alloc(16384, bytes);
+              page = aligned_alloc(16384, 16384 * n);
+              if (!p || !page) return 3;
+              memset(p, 0, bytes);
+              memset(page, 0, 16384 * n);
               p[0] = 0xf1000400;  /* subs x0, x0, #1 */
               p[1] = 0x9a821023;  /* csel x3, x1, x2, ne */
               p[2] = 0xd61f0060;  /* br x3 */
-              if (hv_machine_add_ram(&m, 0x10000, 16384, p, 1)) return 4;
-              m.stop_pc = 0x12000;
-              m.chain = 0; /* Force dispatch. This isolates shared bookkeeping cost. */
-              pthread_t threads[6];
+              if (mixed) {
+                  /* Chaining on. Read, add and store to a private data page, then
+                     visit all 4096 code blocks in a nonadjacent permutation. */
+                  for (int i = 0; i < blocks; i++) {
+                      uint32_t *b = p + i * 8;
+                      int next = (i * 109 + 123) & (blocks - 1);
+                      uint32_t words = (uint32_t)((next - i) * 8 - 3);
+                      b[0] = 0xf9400085; /* ldr x5,[x4] */
+                      b[1] = 0x8b0000a5; /* add x5,x5,x0 */
+                      b[2] = 0xf9000085; /* str x5,[x4] */
+                      b[3] = 0x10000001 | ((words & 0x7ffff) << 5); /* adr x1,next */
+                      b[4] = 0xf1000400;
+                      b[5] = 0x9a821023;
+                      b[6] = 0xd61f0060;
+                  }
+              }
+              if (hv_machine_add_ram(&m, 0x10000, bytes, p, 1) ||
+                  hv_machine_add_ram(&m, 0x40000, 16384 * n, page, 0)) return 4;
+              m.stop_pc = 0x30000;
+              m.chain = mixed; /* Off only for the forced-dispatch control. */
+              pthread_t threads[HV_MAX_CPUS];
               for (int i = 0; i < n; i++) {
                   HvCpu *c = cpus + i;
                   hv_cpu_reset_index(c, &m, i);
                   c->pc = c->x[1] = 0x10000;
-                  c->x[0] = 200000;
+                  c->x[0] = rounds;
                   c->x[2] = m.stop_pc;
+                  if (mixed) {
+                      c->el = 0; c->spsel = 0;
+                      c->x[4] = 0x40000 + 16384 * i;
+                      c->pc += i * 257 * 32;
+                  }
                   c->off = 0;
               }
               for (int i = 0; i < n; i++)
@@ -530,8 +561,11 @@ jobs:
               uint64_t at = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
               atomic_store(&start, 1);
               for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
-              printf("%.4f\n", (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - at) / 1e6);
+              double elapsed = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - at) / 1e6;
+              if (mixed && (m.nblocks < blocks || m.stats.block_flushes)) return 7;
+              printf("%.4f\n", elapsed);
               hv_machine_free(&m);
+              free(page);
               free(p);
               return 0;
           }
@@ -578,9 +612,10 @@ jobs:
           for i in range(8):
               for name in (order if i%2 == 0 else order[::-1]):
                   if name == "Translate": continue
-                  for n in (1,3,6):
-                      x = subprocess.check_output([name+"/build/bench_multi",str(n)],text=True,timeout=25)
-                      table["forced_dispatch_"+str(n)][name].append(float(x.strip().splitlines()[-1]))
+                  for n in (1,3,6,8):
+                      for kind in ("forced_dispatch","mixed"):
+                          x = subprocess.check_output([name+"/build/bench_multi",str(n),kind],text=True,timeout=25)
+                          table[kind+"_"+str(n)][name].append(float(x.strip().splitlines()[-1]))
           summarize()
           PY
           Current/build/bench_sync_pressure
