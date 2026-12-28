@@ -1,0 +1,86 @@
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -443,6 +443,34 @@
+     return v;
+ }
+ 
++/* Reservation is thread-local, validity is machine-local. The global
++   counter is a high water mark. Only slots explicitly written by
++   put_branch_exit can become reachable from executable code. A flush
++   stops all active CPUs, advances jit_gen and resets nslots together. */
++typedef struct {
++    uint64_t instance;
++    uint32_t gen, next, end;
++} SlotBatch;
++
++static inline uint32_t take_slot(HvMachine *m, SlotBatch *s, uint32_t size) {
++    uint32_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE);
++    if (s->instance == m->instance_id && s->gen == gen && s->next < s->end)
++        return s->next++;
++    uint32_t first = __atomic_load_n(&m->nslots, __ATOMIC_RELAXED);
++    uint32_t end;
++    do {
++        if (first >= m->max_slots) return ~0u;
++        uint32_t available = m->max_slots - first;
++        end = first + (size < available ? size : available);
++    } while (!__atomic_compare_exchange_n(&m->nslots, &first, end, 0,
++                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED));
++    s->instance = m->instance_id;
++    s->gen = gen;
++    s->next = first + 1;
++    s->end = end;
++    return first;
++}
++
+ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
+     int check = !(plain && (target > e->cur_pc || plain == 2) && !check_exits_always());
+     int p0 = e->in_cold;
+@@ -451,7 +479,10 @@
+     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
+     uint64_t xa = same_page ? 0 : cross_addend(e, target);
+     if (same_page || xa) {
+-        slot_index = __atomic_fetch_add(&e->m->nslots, 1, __ATOMIC_RELAXED); /* translations run in parallel */
++        static __thread SlotBatch range;
++        uint32_t size = e->m->bench_batch;
++        if (size) slot_index = take_slot(e->m, &range, size);
++        else slot_index = __atomic_fetch_add(&e->m->nslots, 1, __ATOMIC_RELAXED);
+         if (slot_index >= e->m->max_slots) slot_index = ~0u; /* out of slots until the next flush: no chaining */
+     }
+     if (slot_index == ~0u) {
+diff --git a/core/dispatch.c b/core/dispatch.c
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -136,7 +136,7 @@
+     /* Blocks are prepended and never removed until all CPUs stop. In
+        shared startup work, notice a peer publishing the same translation
+        before writing duplicate executable bytes or taking the lock. */
+-    int coalesce = hv_knob[HV_K_GROUPS] == 7;
++    int coalesce = m->bench_dedupe || hv_knob[HV_K_GROUPS] == 7;
+     HvBlock *seen = coalesce ? __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE) : NULL;
+     uint32_t seen_gen = gen;
+     HvBlock *b = find(m, h, va, pa, flags, gen);
+diff --git a/core/machine.c b/core/machine.c
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -134,6 +134,9 @@
+     size_t bytes = m->jit.capacity * sizeof(uint32_t);
+     m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
+     m->max_slots = m->max_blocks * 2;
++    int p = getenv("COMPARE_PUBLISH") ? atoi(getenv("COMPARE_PUBLISH")) : 0;
++    m->bench_dedupe = p>=3;
++    m->bench_batch = p%3==1 ? 32 : p%3==2 ? 128 : 0;
+     m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
+     if (!m->blocks) return -1;
+     m->stop_pc = ~0ull;
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -302,6 +302,7 @@
+     uint64_t *slot_xa, *slot_xpa;
+     uint32_t *slot_xnext, nxchained;
+     uint32_t nslots;
++    uint32_t bench_batch, bench_dedupe;
+     HvCpu *cpu;              /* CPU 0: the one that polls devices */
+     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
+     int ncpus;
