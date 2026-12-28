@@ -733,10 +733,25 @@ jobs:
           for option in HV_JIT_SPLIT=1 HV_SUPERBLOCKS=1 HV_COMPACT_JIT_METADATA=1 HV_SUPERBLOCKS=0; do
             for test in test_jit test_mmu test_mem test_exc test_jit_metadata; do
               echo "Parallel memory $option $test"
-              env HV_GROUPS=6 HV_SHARE_MISS=1 HV_JUMP_MODE=2 HV_SYNC_WAIT=2 HV_SUPERBLOCKS=1 "$option" "build/$test" | tail -1
+              env HV_GROUPS=6 HV_SHARE_MISS=1 HV_JUMP_MODE=2 HV_SYNC_WAIT=2 HV_SUPERBLOCKS=1 "$option" "build/$test" | awk '/1 KB JIT region/ {print} {last=$0} END {print last}'
             done
           done
           echo "PASS 20 parallel memory suites with rollback control"
+          # Only the temporary host test tree. The split mapping requires
+          # 4096 bytes, but this stress test must still run out after 1024.
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("tests/test_jit.c")
+          body=p.read_text()
+          a="if (hv_machine_init(&small, 1024) != 0) return 1;"
+          b='printf("with a 1 KB JIT region:'
+          assert body.count(a)==body.count(b)==1
+          assert 'bytes < 4096' in Path('host/jit_region.c').read_text()
+          body=body.replace(a,'if (hv_machine_init(&small, getenv("HV_JIT_SPLIT") ? 4096 : 1024) != 0) return 1;\n        small.jit.capacity = 1024 / sizeof(uint32_t);')
+          body=body.replace(b,'if (!small.stats.block_flushes) return 1;\n        '+b)
+          p.write_text(body)
+          PY
+          make -s build/test_jit
       - name: Compare warm loops and translation churn
         run: |
           set -euo pipefail
