@@ -62,7 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           echo 'e89041103a742a5df9f39f57f8e29648a8f117282288417d13e0f7f175ecfe45  Recipe/lookup.patch' | sha256sum -c -
-          echo '98aa574a1be69bf49b9200e7f87944c13ba9e2edc9c880ad442053b659350704  Recipe/index-check.py' | sha256sum -c -
+          echo '7e1aedb63bda71faf07bcc5bf4d928058fd4abcfd5f273da21edccac2d8e28ef  Recipe/index-check.py' | sha256sum -c -
           (cd Current && git apply --whitespace=error ../Recipe/lookup.patch)
           python3 Recipe/index-check.py
           clang -std=gnu11 -O2 index.c -o compare

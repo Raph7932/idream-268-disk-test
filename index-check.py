@@ -13,7 +13,8 @@ p=r'''
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-static double stamp(void){return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);}
+#include <time.h>
+static double stamp(void){struct timespec t; clock_gettime(CLOCK_MONOTONIC_RAW,&t); return t.tv_sec*1e9+t.tv_nsec;}
 #define HV_K_GROUPS 0
 #define HV_WALK_ANY 0
 static int hv_knob[1];
