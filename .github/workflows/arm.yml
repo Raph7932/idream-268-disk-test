@@ -655,7 +655,11 @@ jobs:
           mkdir -p build
           flags=(-O2 -ffixed-x18 -std=gnu11 -D_GNU_SOURCE -Icore -Ihost -Itests -Icompat -Idevices -march=armv8.4-a -Wno-format -pthread)
           for f in core/{classify,operands,translate,dispatch,mmu,memop,exception,sysreg,machine}.c host/enter.S compat/{platform,region}.c; do
-            clang "${flags[@]}" -c "$f" -o "build/$(basename "$f").o"
+            # Match the upstream Makefile. The lightweight MMU refill is entered
+            # directly with the emulated floating point and vector state live.
+            extra=()
+            if [ "$f" = core/mmu.c ]; then extra+=(-mgeneral-regs-only); fi
+            clang "${flags[@]}" "${extra[@]}" -c "$f" -o "build/$(basename "$f").o"
           done
           for key in bench mem; do
             clang "${flags[@]}" -c tests/test_$key.c -o "build/check-$key.bin"
