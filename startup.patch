@@ -1,0 +1,107 @@
+diff --git a/core/dispatch.c b/core/dispatch.c
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -136,7 +136,8 @@
+     /* Blocks are prepended and never removed until all CPUs stop. In
+        shared startup work, notice a peer publishing the same translation
+        before writing duplicate executable bytes or taking the lock. */
+-    int coalesce = hv_knob[HV_K_GROUPS] == 7;
++    int policy = m->bench_publish;
++    int coalesce = policy == 2 || policy == 4 || policy == 5;
+     HvBlock *seen = coalesce ? __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE) : NULL;
+     uint32_t seen_gen = gen;
+     HvBlock *b = find(m, h, va, pa, flags, gen);
+@@ -158,6 +159,13 @@
+         for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
+             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
+         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
++    }
++    if (policy == 5 && (__atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE) != seen || gen != seen_gen)) {
++        b = find(m, h, va, pa, flags, gen);
++        if (b) {
++            jc[j].va = va, jc[j].b = b;
++            return b;
++        }
+     }
+     /* Translate without the lock, into this thread's buffer... */
+     HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
+@@ -201,8 +209,42 @@
+         __atomic_fetch_add(&cpu->pc_state->build_ticks, mach_absolute_time() - build_start, __ATOMIC_RELAXED);
+         __atomic_fetch_add(&cpu->pc_state->compiled, 1, __ATOMIC_RELAXED);
+     }
++    if (policy >= 3) {
++        /* Benchmark of lock striping. Hash entries are immutable after
++           publication, the same bucket always uses one lock. Bound the
++           reservation counter, and never expose an incomplete record
++           through a hash chain. This variant is for the post-join tests. */
++        pthread_mutex_t *guard = &m->pub[h & 63].mu;
++        pthread_mutex_lock(guard);
++        HvBlock *head = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE);
++        b = coalesce && head == seen ? NULL : find(m, h, va, pa, flags, gen);
++        if (b) {
++            pthread_mutex_unlock(guard);
++            jc[j].va = va, jc[j].b = b;
++            return b;
++        }
++        int index = __atomic_load_n(&m->nblocks, __ATOMIC_RELAXED);
++        do {
++            if ((uint32_t)index >= m->max_blocks ||
++                __atomic_load_n(&m->flush_pending, __ATOMIC_ACQUIRE)) {
++                pthread_mutex_unlock(guard);
++                goto flush_unlocked;
++            }
++        } while (!__atomic_compare_exchange_n(&m->nblocks, &index, index+1, 0,
++                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED));
++        b = &m->blocks[index];
++        nb.next = head;
++        *b = nb;
++        __atomic_add_fetch(&m->stats.translations, 1, __ATOMIC_RELAXED);
++        __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
++        pthread_mutex_unlock(guard);
++        jc[j].va = va, jc[j].b = b;
++        return b;
++    }
+     /* ...then take the lock only to publish it. */
+-    if (pthread_mutex_trylock(&m->tr_mu) != 0) {
++    if (policy && !timed && !m->stats_interval) {
++        pthread_mutex_lock(&m->tr_mu);
++    } else if (pthread_mutex_trylock(&m->tr_mu) != 0) {
+         uint64_t w0 = m->stats_interval || timed ? mach_absolute_time() : 0;
+         pthread_mutex_lock(&m->tr_mu);
+         if (timed) __atomic_fetch_add(&cpu->pc_state->publish_ticks, mach_absolute_time() - w0, __ATOMIC_RELAXED);
+diff --git a/core/machine.c b/core/machine.c
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -85,6 +85,9 @@
+     pthread_mutex_init(&m->dev_mu, &ra);
+     pthread_mutexattr_destroy(&ra);
+     pthread_mutex_init(&m->tr_mu, NULL);
++    int pub = getenv("COMPARE_PUBLISH") ? atoi(getenv("COMPARE_PUBLISH")) : 0;
++    m->bench_publish = pub >= 0 && pub <= 5 ? pub : 0;
++    for (int i=0; i<64; i++) pthread_mutex_init(&m->pub[i].mu, NULL);
+     pthread_mutex_init(&m->stw_mu, NULL);
+     pthread_cond_init(&m->stw_cv, NULL);
+     for (int i = 0; i < HV_MAX_CPUS; i++) {
+@@ -441,6 +444,7 @@
+         pthread_mutex_destroy(&m->big_mu);
+         pthread_cond_destroy(&m->big_cv);
+         pthread_mutex_destroy(&m->dev_mu);
++        for (int i=0; i<64; i++) pthread_mutex_destroy(&m->pub[i].mu);
+         pthread_mutex_destroy(&m->tr_mu);
+         pthread_mutex_destroy(&m->stw_mu);
+         pthread_cond_destroy(&m->stw_cv);
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -313,6 +313,11 @@
+     pthread_mutex_t dev_mu;
+     /* Translating and inserting blocks, the JIT region and the slots. */
+     pthread_mutex_t tr_mu;
++    /* Synthetic test. Fixed before any CPU runs. Only hash readers use
++       block descriptors during test runs. Inspect the dense array after
++       joining all workers. */
++    int bench_publish;
++    struct { pthread_mutex_t mu; unsigned char spacing[128]; } pub[64];
+     /* Stopping every CPU to flush all translations. */
+     pthread_mutex_t stw_mu;
+     pthread_cond_t stw_cv;
