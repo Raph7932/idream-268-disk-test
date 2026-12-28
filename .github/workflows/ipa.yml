@@ -18,6 +18,7 @@ on:
           - both
           - helper
           - package
+          - benchmark
         default: both
 
 permissions:
@@ -29,7 +30,7 @@ concurrency:
 
 jobs:
   package:
-    if: github.event.repository.private == false && inputs.target != 'helper'
+    if: github.event.repository.private == false && (inputs.target == 'package' || inputs.target == 'both')
     runs-on: ${{ inputs.compatibility && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 55
     env:
@@ -383,7 +384,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
   engine:
-    if: github.event.repository.private == false && inputs.target != 'helper'
+    if: github.event.repository.private == false && (inputs.target == 'package' || inputs.target == 'both')
     runs-on: macos-26
     timeout-minutes: 12
     steps:
@@ -449,8 +450,140 @@ jobs:
           make -s -j3 build/test_devices
           build/test_devices
           echo "PASS ARM64 device checks"
+  benchmark:
+    if: github.event.repository.private == false && inputs.target == 'benchmark'
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JacobSalih/iDream
+          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
+          persist-credentials: false
+          path: Stock
+      - name: Build interleaved CPU comparison
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          for build in Translate Current Optimized; do
+            mkdir "$build"
+            git -C Stock archive HEAD | tar -xf - -C "$build"
+          done
+          (cd Translate && git apply --include=core/translate.c ../Recipe/input.patch)
+          for build in Current Optimized; do
+            (cd "$build" && git apply ../Recipe/disk.patch && git apply ../Recipe/input.patch)
+          done
+          cat > multi.c <<'C'
+          #include "dispatch.h"
+          #include <pthread.h>
+          #include <sched.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <stdatomic.h>
+          #include <time.h>
+          static HvMachine m;
+          static HvCpu cpus[6];
+          static _Atomic int ready, start;
+          static void *worker(void *arg) {
+              HvCpu *c = arg;
+              atomic_fetch_add(&ready, 1);
+              while (!atomic_load(&start)) sched_yield();
+              int reason = hv_run(c);
+              if (reason != HV_EXIT_HALT || c->x[0] != 0 || c->pc != m.stop_pc ||
+                  c->icount != 200000) {
+                  fprintf(stderr,"Unexpected exit %d, dispatches %llu\n",reason,(unsigned long long)c->icount);
+                  exit(6);
+              }
+              return NULL;
+          }
+          int main(int argc, char **argv) {
+              int n = argc == 2 ? atoi(argv[1]) : 0;
+              if (n < 1 || n > 6 || hv_machine_init(&m, 8 << 20)) return 2;
+              uint32_t *p = aligned_alloc(16384, 16384);
+              if (!p) return 3;
+              memset(p, 0, 16384);
+              p[0] = 0xf1000400;  /* subs x0, x0, #1 */
+              p[1] = 0x9a821023;  /* csel x3, x1, x2, ne */
+              p[2] = 0xd61f0060;  /* br x3 */
+              if (hv_machine_add_ram(&m, 0x10000, 16384, p, 1)) return 4;
+              m.stop_pc = 0x12000;
+              m.chain = 0; /* Force dispatch. This isolates shared bookkeeping cost. */
+              pthread_t threads[6];
+              for (int i = 0; i < n; i++) {
+                  HvCpu *c = cpus + i;
+                  hv_cpu_reset_index(c, &m, i);
+                  c->pc = c->x[1] = 0x10000;
+                  c->x[0] = 200000;
+                  c->x[2] = m.stop_pc;
+                  c->off = 0;
+              }
+              for (int i = 0; i < n; i++)
+                  if (pthread_create(threads+i, NULL, worker, cpus+i)) return 5;
+              while (atomic_load(&ready) < n) sched_yield();
+              uint64_t at = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+              atomic_store(&start, 1);
+              for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
+              printf("%.4f\n", (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - at) / 1e6);
+              hv_machine_free(&m);
+              free(p);
+              return 0;
+          }
+          C
+          for build in Stock Translate Current Optimized; do
+            cp multi.c "$build/tests/bench_multi.c"
+            awk 'index($0,"$(B)/bench_sync_pressure:")==1 {print; getline; print}' "$build/Makefile" | sed 's/bench_sync_pressure/bench_multi/g' > "$build/multi.mk"
+            opt=-O2
+            if [ "$build" = Optimized ]; then opt=-O3; fi
+            make -s -j3 -C "$build" -f Makefile -f multi.mk CFLAGS="-std=c11 -Wall -Wextra $opt -mcpu=apple-m1 -g -Icore -Ihost -Idevices" build/test_bench build/bench_multi build/bench_sync_pressure
+          done
+      - name: Compare repeated runs with superblocks
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          export HV_SUPERBLOCKS=1
+          python3 - <<'PY'
+          import json, statistics as st, subprocess, collections
+          def loop(build, *args):
+              cmd = [build+"/build/test_bench", *map(str,args)]
+              return [json.loads(line) for line in subprocess.check_output(cmd, text=True, timeout=40).splitlines() if line.startswith("{")]
+          table = collections.defaultdict(lambda: collections.defaultdict(list))
+          order = ["Stock", "Translate", "Current", "Optimized"]
+          for i in range(8):
+              sequence = order[i%4:] + order[:i%4]
+              if i>=4: sequence.reverse()
+              for name in sequence:
+                  rows = loop(name,"--batch",5,32)
+                  assert len(rows) == 20
+                  for case in sorted(set(s["workload"] for s in rows)):
+                      series = [s for s in rows if s["workload"] == case and s["round"] > 0]
+                      table[case][name].append(st.median(s["jit_ms"] for s in series))
+                      table[case+"_native"][name].append(st.median(s["native_ms"] for s in series))
+                  table["translate"][name].append(st.median(s["jit_ms"] for s in loop(name,"--churn",3,1000,3)))
+          def summarize():
+              for work,columns in table.items():
+                  base = columns["Stock"]
+                  for name,values in columns.items():
+                      relative=[v/b-1 for v,b in zip(values,base)]
+                      print("MEDIAN", work, name, round(st.median(values),3), "ms", "paired%",round(100*st.median(relative),2),
+                            "wins",sum(x<0 for x in relative), "of",len(values), "samples", ",".join(str(round(x,2)) for x in values), flush=True)
+          summarize()
+          table.clear()
+          for i in range(8):
+              for name in (order if i%2 == 0 else order[::-1]):
+                  if name == "Translate": continue
+                  for n in (1,3,6):
+                      x = subprocess.check_output([name+"/build/bench_multi",str(n)],text=True,timeout=25)
+                      table["forced_dispatch_"+str(n)][name].append(float(x.strip().splitlines()[-1]))
+          summarize()
+          PY
+          Current/build/bench_sync_pressure
   helper:
-    if: github.event.repository.private == false && inputs.target != 'package'
+    if: github.event.repository.private == false && (inputs.target == 'helper' || inputs.target == 'both')
     runs-on: ${{ inputs.compatibility && inputs.target == 'helper' && 'macos-15' || inputs.compatibility && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 12
     permissions:
