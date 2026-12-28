@@ -110,7 +110,7 @@ jobs:
                       }
                       return false
                   }
-                  expect(swipeUp.actions.last == .hidTouchFrame(tsMs: 10200), "Finish the lift frame")
+                  expect(Array(swipeUp.actions.suffix(2)) == [.hidTouchFrame(tsMs: 10200), .releaseStickyKeys], "Finish the lift frame and release sticky keys")
           SWIFT
           sed -e "/let swipeUp = direct.touchesEnded/r $RUNNER_TEMP/lift.swift" \
               -e 's/swipeUp.actions.contains(.hidTouch(id: 9, phase: 2, x: 0, y: 0, tsMs: 10200))/liftMatchesMove(9)/' \
