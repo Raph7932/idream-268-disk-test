@@ -1,0 +1,261 @@
+diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 to leave display timing to macOS.
+ /* The guest driver's view of the graphics device, worked out from its symbols
+    and from tracing ParavirtualizedGraphics.framework (HV_PVG_TRACE=2):
+ 
+@@ -60,10 +61,6 @@
+ #define MAX_CHANNELS 16
+ 
+ struct HvPvgLite {
+-    _Atomic int display_tick;
+-    _Atomic int wants_tick;
+-    int link_driven;
+-    uint64_t blank_period, blank_next;
+     HvMachine *m;
+     HvGic *gic;
+     int gfx_irq, iosfc_irq;
+@@ -93,7 +90,6 @@
+     _Atomic(HvPvgMetal *) metal; /* release-published after the cached layer is applied */
+     int metal_tried;
+     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
+-    uint64_t vblanks;        /* refresh events sent (HV_PVG_VBLANK) */
+ };
+ 
+ /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
+@@ -741,47 +737,11 @@
+ }
+ 
+ /* Device work no doorbell took care of: a channel that had to wait for another one's work. */
+-/* A physical display tick can wake an idle CPU. Only the device thread touches
+-   guest memory. Missed frames are coalesced, never replayed as a burst. */
+-static _Atomic uint64_t guest_pulses;
+-uint64_t henge_vm_guest_pulses(void) {
+-    return atomic_load_explicit(&guest_pulses, memory_order_relaxed);
+-}
+-
+-void hv_pvg_lite_tick(HvPvgLite *p) {
+-    if (!p || !p->link_driven || !atomic_load_explicit(&p->wants_tick,memory_order_relaxed)) return;
+-    if (!atomic_exchange_explicit(&p->display_tick,1,memory_order_release))
+-        hv_machine_wake(p->m);
+-}
+-
+-static void vblank(HvPvgLite *p) {
+-    if ((!p->link_driven && !p->blank_period) || !p->display_pa) return;
+-    // Avoid translating the display page on every CPU poll between refreshes.
+-    // Recheck the guest mask before delivery. Keep polling while disarmed.
+-    if (p->link_driven && atomic_load_explicit(&p->wants_tick,memory_order_relaxed) &&
+-        !atomic_load_explicit(&p->display_tick,memory_order_relaxed)) return;
+-    uint8_t *d = hv_phys_ptr(p->m,p->display_pa,0x4000);
+-    int wants = d && (__atomic_load_n((uint32_t *)(d + 0x104),__ATOMIC_ACQUIRE) & 8);
+-    if (p->link_driven) {
+-        if (atomic_load_explicit(&p->wants_tick,memory_order_relaxed) != wants)
+-            atomic_store_explicit(&p->wants_tick,wants,memory_order_relaxed);
+-        if (!atomic_load_explicit(&p->display_tick,memory_order_relaxed)) return;
+-        if (!atomic_exchange_explicit(&p->display_tick,0,memory_order_acquire) || !wants) return;
+-    } else {
+-        if (!wants) return;
+-        uint64_t now = mach_absolute_time();
+-        if (now < p->blank_next) return;
+-        p->blank_next = now + p->blank_period;
+-    }
+-    __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
+-    p->vblanks++;
+-    atomic_fetch_add_explicit(&guest_pulses, 1, memory_order_relaxed);
+-    hv_gicv3_pend(p->gic, p->gfx_irq);
+-}
+-
++/* macOS 27 times refresh itself. Bit 8 can destroy display attributes
++   (Henge #165, #190). Keep the mode notification (4) in display_set_page
++   and never signal a disconnect from a host display callback. */
+ void hv_pvg_lite_poll(HvPvgLite *p) {
+     if (!p) return;
+-    vblank(p);
+     uint32_t chans = p->chan_pending;
+     if (chans) {
+         p->chan_pending = 0;
+@@ -844,16 +804,6 @@
+ 
+ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
+     HvPvgLite *p = calloc(1, sizeof *p);
+-    atomic_init(&p->display_tick,0);
+-    atomic_init(&p->wants_tick,0);
+-    const char *hz = getenv("HV_HZ"), *opt = getenv("HV_PVG_VBLANK");
+-    int frequency = hz && atoi(hz) > 0 ? atoi(hz) : 60;
+-    p->link_driven = frequency == 120 && (!opt || atoi(opt) != 0);
+-    if (opt && atoi(opt) && !p->link_driven) {
+-        mach_timebase_info_data_t scale;
+-        mach_timebase_info(&scale);
+-        p->blank_period = 1000000000ull * scale.denom / scale.numer / frequency;
+-    }
+     p->layer_lock = OS_UNFAIR_LOCK_INIT;
+     atomic_init(&p->metal, NULL);
+     p->m = m;
+@@ -951,7 +901,6 @@
+                    *(const uint32_t *)(d + 0x100), *(const uint32_t *)(d + 0x104), *(const uint32_t *)(d + 0x108),
+                    *(const uint32_t *)(d + 0x10c), *(const uint32_t *)(d + 0xf98), *(const uint32_t *)(d + 0xfb0), d[0xfa9],
+                    *(const uint32_t *)(d + 0xfbc), *(const uint32_t *)(d + 0xfc0));
+-    fprintf(f, "devstate pvg: vblanks %llu\n", (unsigned long long)p->vblanks);
+     fprintf(f, "devstate pvg: status %x chan_pending %x draining %x stamps_pending %x root_rp %x metal %p swaps %llu\n",
+             __atomic_load_n(&p->status, __ATOMIC_ACQUIRE), p->chan_pending, p->draining, p->stamps_pending, p->root_rp,
+             (void *)atomic_load(&p->metal), (unsigned long long)p->swaps);
+diff --git a/devices/pvg_lite.h b/devices/pvg_lite.h
+--- a/devices/pvg_lite.h
++++ b/devices/pvg_lite.h
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 to leave display timing to macOS.
+ #ifndef HENGEVM_PVG_LITE_H
+ #define HENGEVM_PVG_LITE_H
+ 
+@@ -14,7 +15,6 @@
+ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq);
+ void hv_pvg_lite_destroy(HvPvgLite *p);
+ /* Completes doorbells rung since the last call. Device lock held. */
+-void hv_pvg_lite_tick(HvPvgLite *p);
+ void hv_pvg_lite_poll(HvPvgLite *p);
+ /* The newest frame, BGRA, width * 4 bytes per row, if drawing has produced one. Returns 0 if so. */
+ int hv_pvg_lite_frame(HvPvgLite *p, const uint8_t **pixels, uint32_t *width, uint32_t *height);
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 to leave display timing to macOS.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import SwiftUI
+ import QuartzCore
+@@ -82,7 +83,7 @@
+     let ticks: UInt64
+     let swaps: UInt64
+     let frames: UInt64
+-    let pulses: UInt64
++    let presentations: UInt64
+     let wait: UInt64
+     let encode: UInt64
+     let gpu: UInt64
+@@ -106,7 +107,7 @@
+         let gpuMs = rate(gpu, start.gpu, 1000)
+         let waiting = rate(wait, start.wait, 10000)
+         return "\(fresh) fresh FPS · \(source) Mac swaps/s\n" +
+-            "\(rate(ticks, start.ticks)) Hz link · \(rate(pulses, start.pulses)) pulses/s\n" +
++            "\(rate(ticks, start.ticks)) Hz link · \(rate(presentations, start.presentations)) shown/s\n" +
+             "Encode \(ms) · GPU \(gpuMs) ms/s · \(waiting)% wait\n" +
+             "JIT flushes \(generation - start.generation) · +\(mib) MiB reserved · \(start.heat) → \(heat)"
+     }
+@@ -217,7 +218,6 @@
+             budget.observe(now: CACurrentMediaTime(), active: active)
+             adjust()
+         }
+-        henge_vm_display_tick()
+     }
+ }
+ 
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 to leave display timing to macOS.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import SwiftUI
+ import GameController
+@@ -77,7 +78,6 @@
+ 
+     @State private var presentedFPS = 0
+     @State private var swapFPS = 0
+-    @State private var pulseHz = 0
+     @State private var waitPercent = 0
+     @State private var contentFPS = 0
+     @State private var sampleAfter: TimeInterval?
+@@ -235,7 +235,7 @@
+                             if nativeTouch { Label("USB Touch", systemImage: "hand.draw.fill") }
+                             else if touchMode == .directPointer { Label("Direct Touch", systemImage: "hand.point.up.left") }
+                             if showFrameMeter {
+-                                Text("\(hostHz) Hz link · \(pulseHz) pulses/s").monospacedDigit()
++                                Text("\(hostHz) Hz link · Mac timed").monospacedDigit()
+                                 Text("\(swapFPS) Mac/s · \(presentedFPS) shown/s · \(waitPercent)% wait").monospacedDigit()
+                                 Text("\(contentFPS) fresh/s · Enc \(encodeRate) · GPU \(gpuRate) ms/s").monospacedDigit()
+                                 Text(pointerSummary)
+@@ -819,7 +819,7 @@
+                     Text("After a 3-second lead-in, drag a Finder window continuously for 10 seconds. Reopen Details for the result. Only counters are sampled.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     LabeledContent("Display link", value: "\(hostHz) Hz")
+-                    LabeledContent("Guest refresh signals", value: "\(pulseHz)/s")
++                    LabeledContent("Mac display timing", value: "macOS")
+                     LabeledContent("Mac frame swaps", value: "\(swapFPS)/s")
+                     LabeledContent("Waiting for a drawable", value: "\(waitPercent)%")
+                     LabeledContent("Metal presentations", value: "\(presentedFPS) FPS")
+@@ -1186,7 +1186,6 @@
+         var meterTime = lastTime
+         var meterFrames = henge_vm_presented_frames()
+         var meterSwaps = henge_vm_guest_swaps()
+-        var meterPulses = henge_vm_guest_pulses()
+         var meterWait = henge_vm_drawable_wait_us()
+         var meterContent = henge_vm_content_frames()
+         var meterEncode = henge_vm_encode_us()
+@@ -1241,13 +1240,10 @@
+             let ticks = GuestRefresh.ticks
+             if seconds > 0.4 {
+                 let swaps = henge_vm_guest_swaps()
+-                let pulses = henge_vm_guest_pulses()
+                 let waitUs = henge_vm_drawable_wait_us()
+                 swapFPS = Int((Double(swaps &- meterSwaps) / seconds).rounded())
+-                pulseHz = Int((Double(pulses &- meterPulses) / seconds).rounded())
+                 waitPercent = min(100, Int((Double(waitUs &- meterWait) / (10000 * seconds)).rounded()))
+                 meterSwaps = swaps
+-                meterPulses = pulses
+                 meterWait = waitUs
+                 let content = henge_vm_content_frames()
+                 let encoded = henge_vm_encode_us()
+@@ -1257,7 +1253,7 @@
+                 gpuRate = Int((Double(gpu &- meterGPU) / (1000 * seconds)).rounded())
+                 if let due = sampleAfter, sampled >= due {
+                     let snap = FrameSample(time: sampled, ticks: ticks, swaps: swaps,
+-                        frames: content, pulses: pulses, wait: waitUs, encode: encoded, gpu: gpu,
++                        frames: content, presentations: total, wait: waitUs, encode: encoded, gpu: gpu,
+                         generation: henge_vm_jit_generation(), heat: Self.thermalLabel(thermalState),
+                         reservedBytes: henge_vm_jit_reserved_bytes())
+                     if let first = sampleStart {
+diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 to leave display timing to macOS.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ /* The engine (HengeVM, ../host/vm.h) as the Swift side sees it. */
+ #ifndef HENGE_VM_H
+@@ -122,14 +123,12 @@
+ void henge_vm_absolute_pointer(int px, int py, int buttons); /* 0..32767 absolute touch pointer */
+ int henge_touch_link_take(void);
+ void henge_vm_touch_panel(int enabled, const uint8_t *frame);
+-void henge_vm_display_tick(void);
+ uint64_t henge_vm_jit_reserved_bytes(void);
+ uint32_t henge_vm_jit_generation(void);
+ uint64_t henge_vm_content_frames(void);
+ uint64_t henge_vm_encode_us(void);
+ uint64_t henge_vm_gpu_us(void);
+ uint64_t henge_vm_guest_swaps(void);
+-uint64_t henge_vm_guest_pulses(void);
+ uint64_t henge_vm_drawable_wait_us(void);
+ uint64_t henge_vm_presented_frames(void);
+ void henge_vm_absolute_cancel(void);
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 to leave display timing to macOS.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ #include "pvg_lite.h"
+ #include "share.h"
+@@ -558,11 +559,6 @@
+        Main-thread layer detachment need not wait for disk/GPU teardown. */
+     hv_vm_set_display_layer(layer);
+ }
+-void henge_vm_display_tick(void) {
+-    if (state != 1 || pthread_rwlock_tryrdlock(&api_lock) != 0) return;
+-    if (state == 1) hv_pvg_lite_tick(hv_vm_board()->pvg);
+-    pthread_rwlock_unlock(&api_lock);
+-}
+ uint64_t henge_vm_gpu_frames(void) {
+     if (!lock_running()) return 0;
+     uint64_t result = hv_vm_gpu_frames();

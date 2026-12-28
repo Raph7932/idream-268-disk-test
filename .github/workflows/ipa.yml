@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-276-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-277-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -85,6 +85,12 @@ jobs:
           git apply --whitespace=error ../Recipe/shared.patch
           echo '5cf205539851adaf0aceca732efcf0c2229cd7d40668dd7b54c2dd42e2f1cc90  ../Recipe/tuning.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/tuning.patch
+          echo '03c81c4cd5932ac652caedd54194b3c0c585a40b758310e3bdd4aa916b93e1c8  ../Recipe/display.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/display.patch
+          if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
+          grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
+          grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
+          echo "PASS guest-timed display, unchanged refresh mode and event 4"
           git diff --check
           if [ "${{ inputs.compatibility }}" = true ]; then
             python3 - <<'PY'
@@ -286,12 +292,12 @@ jobs:
               policy.heat = .critical
               precondition(policy.target == 30)
           }
-          let first = FrameSample(time: 3, ticks: 10, swaps: 2, frames: 1, pulses: 0, wait: 0,
+          let first = FrameSample(time: 3, ticks: 10, swaps: 2, frames: 1, presentations: 0, wait: 0,
                                   encode: 0, gpu: 0, generation: 1, heat: "Fair")
-          let last = FrameSample(time: 13, ticks: 1210, swaps: 402, frames: 391, pulses: 1200, wait: 500000,
+          let last = FrameSample(time: 13, ticks: 1210, swaps: 402, frames: 391, presentations: 410, wait: 500000,
                                  encode: 1400000, gpu: 700000, generation: 2, heat: "Fair", reservedBytes: 48 << 20)
           let result = last.summary(since: first)
-          for fragment in ["39 fresh FPS", "40 Mac swaps/s", "120 Hz link", "120 pulses/s",
+          for fragment in ["39 fresh FPS", "40 Mac swaps/s", "120 Hz link", "41 shown/s",
                            "Encode 140", "GPU 70", "5% wait", "JIT flushes 1", "+48 MiB reserved"] {
               precondition(result.contains(fragment))
           }
@@ -345,7 +351,7 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 276' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 277' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -366,6 +372,12 @@ jobs:
           git apply --whitespace=error ../Recipe/shared.patch
           echo '5cf205539851adaf0aceca732efcf0c2229cd7d40668dd7b54c2dd42e2f1cc90  ../Recipe/tuning.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/tuning.patch
+          echo '03c81c4cd5932ac652caedd54194b3c0c585a40b758310e3bdd4aa916b93e1c8  ../Recipe/display.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/display.patch
+          if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
+          grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
+          grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
+          echo "PASS guest-timed display, unchanged refresh mode and event 4"
           make -s -j3 build/test_bench build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
           make -s -j3 -C ../Baseline build/test_bench
       - name: Test translations and memory
@@ -488,7 +500,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 276
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 277
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
