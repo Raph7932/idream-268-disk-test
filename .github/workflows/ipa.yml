@@ -19,6 +19,7 @@ on:
           - helper
           - package
           - benchmark
+          - benchmark-27
         default: both
 
 permissions:
@@ -451,8 +452,8 @@ jobs:
           build/test_devices
           echo "PASS ARM64 device checks"
   benchmark:
-    if: github.event.repository.private == false && inputs.target == 'benchmark'
-    runs-on: macos-26
+    if: github.event.repository.private == false && (inputs.target == 'benchmark' || inputs.target == 'benchmark-27')
+    runs-on: ${{ inputs.target == 'benchmark-27' && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
