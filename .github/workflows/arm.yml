@@ -24,7 +24,7 @@ jobs:
           ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
           persist-credentials: false
           path: Stock
-      - name: Reproduce the 279 source and apply one engine patch
+      - name: Reproduce 279 and prepare 280
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
@@ -58,16 +58,25 @@ jobs:
           cd Current
           echo 'b7ba28903420a95c0e7e67803fdd9e63c8891be8fc9b5c5b492812cf750284d2  ../Recipe/address.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/address.patch
-      - name: Check a saved-mapping index and measure the cost of building it
+      - name: Check saved-slot scans in isolation then restore and verify 280
         run: |
           set -euo pipefail
-          echo 'e89041103a742a5df9f39f57f8e29648a8f117282288417d13e0f7f175ecfe45  Recipe/lookup.patch' | sha256sum -c -
-          echo '7e1aedb63bda71faf07bcc5bf4d928058fd4abcfd5f273da21edccac2d8e28ef  Recipe/index-check.py' | sha256sum -c -
-          (cd Current && git apply --whitespace=error ../Recipe/lookup.patch)
-          python3 Recipe/index-check.py
-          clang -std=gnu11 -O2 index.c -o compare
+          echo 'e0fc3c8193063ac7bb0c06ee38161fd3e4ba0793f25c485e441dc27202b28f21  Recipe/slots.patch' | sha256sum -c -
+          echo '51c08a561f290b20784eb4b786a6f148545bcadaea8fbd938030cd34452ad20b  Recipe/slot-check.py' | sha256sum -c -
+          (cd Current && git apply --whitespace=error ../Recipe/slots.patch)
+          python3 Recipe/slot-check.py
+          clang -std=gnu11 -O2 -fno-vectorize -fno-slp-vectorize index.c -o compare
           ./compare
-          (cd Current && git apply --reverse ../Recipe/lookup.patch)
+          (cd Current && git apply --reverse ../Recipe/slots.patch)
+          echo 'aea42e1e25454e1234be922f3405f9509acff4fc668d8131b6056b4e57552fb5  Recipe/timing.patch' | sha256sum -c -
+          (cd Current && git apply --whitespace=error ../Recipe/timing.patch)
+          echo 'cd09c1258ed3076a4759db01e28b7d88abc10d94ab3aef333e4be4ad9abe457b  Current/core/dispatch.c' | sha256sum -c -
+          echo 'deae2603c9403d5651e233b108ec7f980c777ea5d2fca17a06fc50b83657ed73  Current/core/translate.c' | sha256sum -c -
+          echo '86c1f9a29bea2ef22cc81443450b1a4e3017cb673d777c9c849648dd12c24b2d  Current/core/sysreg.c' | sha256sum -c -
+          echo 'b7fd15e44fc12189c2f563bbdbae2e0a56f61c384bf4d392bae492a2dd3028cb  Current/core/mmu.c' | sha256sum -c -
+          echo '00eca5bebb5fd7d3a6fe06ed05981199874350246ee3237e4d65807d91c7b671  Current/core/machine.h' | sha256sum -c -
+          echo '6a52ef95737b878a02e1761e46e61612843554c16bc1b79d5a84508d8dbb604b  Current/core/machine.c' | sha256sum -c -
+          echo 'cf9e2282a2eecd8b9e6eb5e951c9ae2788f9cdb60bd06105eb5f9c48118cd199  Current/host/enter.S' | sha256sum -c -
       - name: Create a mixed workload and a cold translation workload
         run: |
           set -euo pipefail
@@ -676,10 +685,10 @@ jobs:
           set -euo pipefail
           ulimit -s 65520
           export HV_SUPERBLOCKS=1 HV_JUMP_MODE=2 HV_SHARE_MISS=1
-          for groups in 3 4 5 6 7; do
+          for groups in 3 6 rollback; do
             build=Current
             if [ "$groups" = 3 ]; then build=Earlier; fi
-            export HV_GROUPS="$groups"
+            if [ "$groups" = rollback ]; then export HV_GROUPS=3; else export HV_GROUPS="$groups"; fi
             for setting in HV_JIT_SPLIT=1 HV_JIT_CAP=0 HV_TLBT=0 HV_COMPACT_JIT_METADATA=1 HV_RECHECK=0 HV_SUPERBLOCKS=0; do
               for suite in test_mem; do
                 echo "Check $build $groups $setting $suite"
@@ -692,7 +701,7 @@ jobs:
               done
             done
           done
-      - name: Time 20 paired rounds with alternating order
+      - name: Time 24 matched rounds for 279 and both 280 settings
         run: |
           set -euo pipefail
           ulimit -s 65520
@@ -703,12 +712,12 @@ jobs:
           import os,subprocess,json
           table=defaultdict(lambda:defaultdict(list))
           sizes=defaultdict(list)
-          for i in range(20):
-              order=['312','412','512','612','712']
-              order=order[i%5:]+order[:i%5]
-              if i%10>=5: order.reverse()
+          for i in range(24):
+              order=['312','612','R12']
+              order=order[i%3:]+order[:i%3]
+              if i%6>=3: order.reverse()
               for flag in order:
-                  g,m,j=flag
+                  g,m,j=flag.replace('R','3')
                   env=dict(os.environ,HV_GROUPS=g,HV_SHARE_MISS=m,HV_JUMP_MODE=j,COMPARE_WARM='1')
                   build='Earlier' if flag=='312' else 'Current'
                   def run(tool,*args):
@@ -746,6 +755,6 @@ jobs:
           for key,data in table.items():
               print('PAIRED',key,json.dumps(data,separators=(',',':')))
           for (flag,key),data in sorted(sizes.items()):
-              assert len(data)==20 and min(map(sum,data))>0
+              assert len(data)==24 and min(map(sum,data))>0
               print('SIZE',flag,key,int(median(h for h,c in data)),int(median(c for h,c in data)))
           PY
