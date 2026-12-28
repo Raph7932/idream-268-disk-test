@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-280-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-281-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -101,6 +101,8 @@ jobs:
           git apply --whitespace=error ../Recipe/address.patch
           echo 'aea42e1e25454e1234be922f3405f9509acff4fc668d8131b6056b4e57552fb5  ../Recipe/timing.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/timing.patch
+          echo '820ee8bf7e13b9a685355ac9d9976a3f2e5ed130fbe675f35b5771ab0fbfd55b  ../Recipe/worker.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/worker.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -363,6 +365,9 @@ jobs:
           for phrase in ["Frame gaps 16.7 ms", "Mac gaps 9.2 ms", "Parallel memory", "101 blocks/s", "5 duplicate/s", "Build 230", "Lock 80", "TLBI 120"] {
               precondition(dual.contains(phrase), dual)
           }
+          aEnd.translation = 7
+          precondition(aEnd.summary(since: aStart).contains("Parallel + startup"))
+          aEnd.translation = 6
           aEnd.engine[3] = 0
           precondition(!aEnd.summary(since: aStart).contains("blocks/s"))
           aEnd.engine = [1]
@@ -623,7 +628,7 @@ jobs:
               preferences.set(v, forKey: EngineTuning.accessModeKey)
               check(g,m)
           }
-          for (v,g,m,j) in [(4,"0","1","2"), (5,"3","1","2"), (0,"0","0","0"), (4,"0","1","2"), (7,"0","0","0")] {
+          for (v,g,m,j) in [(4,"0","1","2"), (5,"3","1","2"), (0,"0","0","0"), (4,"0","1","2"), (8,"0","0","0")] {
               preferences.set(v, forKey: EngineTuning.accessModeKey)
               check(g,m,j)
           }
@@ -635,6 +640,12 @@ jobs:
           check("3","1","2")
           precondition(String(cString: getenv("HV_SYNC_WAIT")!) == "2")
           print("PASS 280 settings and same-process return to 279 mode")
+          for (v,g,m,j) in [(7,"7","1","2"),(6,"6","1","2"),(7,"7","1","2"),(5,"3","1","2"),(0,"0","0","0")] {
+              preferences.set(v, forKey: EngineTuning.accessModeKey)
+              check(g,m,j)
+              precondition(String(cString: getenv("HV_SYNC_WAIT")!) == "2")
+          }
+          print("PASS 281 startup, parallel, fast branch and standard mode transitions")
           preferences.set(5, forKey: EngineTuning.accessModeKey)
           try "HV_GROUPS=1\nHV_JUMP_MODE=0\nHV_SHARE_MISS=0 # test\n".write(to: temp.appendingPathComponent("henge-env.txt"), atomically: true, encoding: .utf8)
           check("1","0")
@@ -645,7 +656,7 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 280' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 281' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -682,6 +693,8 @@ jobs:
           git apply --whitespace=error ../Recipe/address.patch
           echo 'aea42e1e25454e1234be922f3405f9509acff4fc668d8131b6056b4e57552fb5  ../Recipe/timing.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/timing.patch
+          echo '820ee8bf7e13b9a685355ac9d9976a3f2e5ed130fbe675f35b5771ab0fbfd55b  ../Recipe/worker.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/worker.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -752,6 +765,13 @@ jobs:
             done
           done
           echo "PASS 20 parallel memory suites with rollback control"
+          for option in HV_JIT_SPLIT=1 HV_SUPERBLOCKS=1 HV_COMPACT_JIT_METADATA=1 HV_SUPERBLOCKS=0; do
+            for test in test_jit test_mmu test_mem test_exc test_jit_metadata; do
+              echo "Worker mode $option $test"
+              env HV_GROUPS=7 HV_SHARE_MISS=1 HV_JUMP_MODE=2 HV_SYNC_WAIT=2 HV_SUPERBLOCKS=1 "$option" "build/$test" | awk '/1 KB JIT region/ {print} {last=$0} END {print last}'
+            done
+          done
+          echo "PASS 20 startup suites with rollback control"
       - name: Compare warm loops and translation churn
         run: |
           set -euo pipefail
@@ -841,7 +861,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 280
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 281
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
