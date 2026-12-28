@@ -1,5 +1,5 @@
 # GPL-3.0. Generated workloads only, no guest image or personal data.
-name: Test independent branch reservations against build 280
+name: Audit chainable direct branches and CPU cost against build 280
 on:
   workflow_dispatch:
 permissions:
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-26]
+        os: [ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -134,15 +134,16 @@ jobs:
                      visit all 4096 code blocks in a nonadjacent permutation. */
                   for (int i = 0; i < blocks; i++) {
                       uint32_t *b = p + i * 8;
-                      int next = (i * 109 + 123) & (blocks - 1);
-                      uint32_t words = (uint32_t)((next - i) * 8 - 3);
+                      int j = (i * 109 + 123) & 511;
+                      int next = j ? (i & ~511) | j : ((i + 512) & ~511) & (blocks - 1);
+                      uint32_t words = (uint32_t)((next - i) * 8 - 4);
                       b[0] = 0xf9400085; /* ldr x5,[x4] */
                       b[1] = 0x8b0000a5; /* add x5,x5,x0 */
                       b[2] = 0xf9000085; /* str x5,[x4] */
-                      b[3] = 0x10000001 | ((words & 0x7ffff) << 5); /* adr x1,next */
-                      b[4] = 0xf1000400;
-                      b[5] = 0x9a821023;
-                      b[6] = 0xd61f0060;
+                      b[3] = 0xf1000400; /* subs x0,x0,#1 */
+                      b[4] = 0x54000001 | ((words & 0x7ffff) << 5); /* b.ne next */
+                      b[5] = 0xd61f0040; /* br x2 at the end */
+                      b[6] = 0xd503201f;
                   }
               }
               if (hv_machine_add_ram(&m, 0x10000, bytes, p, 1) ||
@@ -166,6 +167,7 @@ jobs:
               for (int i = 0; i < n; i++)
                   if (pthread_create(threads+i, NULL, worker, cpus+i)) return 5;
               while (atomic_load(&ready) < n) sched_yield();
+              clock_t proc0 = clock();
               uint64_t at = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
               atomic_store(&start, 1);
               if (mixed && getenv("COMPARE_WARM")) {
@@ -177,7 +179,13 @@ jobs:
               }
               for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
               double elapsed = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - at) / 1e6;
-              if (mixed && (m.nblocks < blocks || m.stats.block_flushes)) return 7;
+              if (mixed && (m.nblocks < blocks || m.nblocks > blocks+n || m.stats.block_flushes)) return 7;
+              double cpu_ms = 1000.0*(clock()-proc0)/CLOCKS_PER_SEC;
+              unsigned linked=0;
+              for (unsigned k=0;k<m.nslots && k<m.max_slots;k++)
+                  linked += m.slots[k] != 0;
+              printf("cost %.4f %u %u\n",cpu_ms,m.nslots,linked);
+              if (m.nslots < blocks*9/10 || m.nslots > m.max_slots || linked < blocks*8/10) return 34;
               printf("%.4f\n", elapsed);
               if (getenv("AUDIT_BLOCKS")) {
                   unsigned char *used = calloc((size_t)m.nblocks,1);
@@ -260,15 +268,16 @@ jobs:
                      visit all 32768 code blocks in a nonadjacent permutation. */
                   for (int i = 0; i < blocks; i++) {
                       uint32_t *b = p + i * 8;
-                      int next = (i * 109 + 123) & (blocks - 1);
-                      uint32_t words = (uint32_t)((next - i) * 8 - 3);
+                      int j = (i * 109 + 123) & 511;
+                      int next = j ? (i & ~511) | j : ((i + 512) & ~511) & (blocks - 1);
+                      uint32_t words = (uint32_t)((next - i) * 8 - 4);
                       b[0] = 0xf9400085; /* ldr x5,[x4] */
                       b[1] = 0x8b0000a5; /* add x5,x5,x0 */
                       b[2] = 0xf9000085; /* str x5,[x4] */
-                      b[3] = 0x10000001 | ((words & 0x7ffff) << 5); /* adr x1,next */
-                      b[4] = 0xf1000400;
-                      b[5] = 0x9a821023;
-                      b[6] = 0xd61f0060;
+                      b[3] = 0xf1000400; /* subs x0,x0,#1 */
+                      b[4] = 0x54000001 | ((words & 0x7ffff) << 5); /* b.ne next */
+                      b[5] = 0xd61f0040; /* br x2 at the end */
+                      b[6] = 0xd503201f;
                   }
               }
               if (hv_machine_add_ram(&m, 0x10000, bytes, p, 1) ||
@@ -292,6 +301,7 @@ jobs:
               for (int i = 0; i < n; i++)
                   if (pthread_create(threads+i, NULL, worker, cpus+i)) return 5;
               while (atomic_load(&ready) < n) sched_yield();
+              clock_t proc0 = clock();
               uint64_t at = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
               atomic_store(&start, 1);
               if (mixed && getenv("COMPARE_WARM")) {
@@ -303,7 +313,13 @@ jobs:
               }
               for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
               double elapsed = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - at) / 1e6;
-              if (mixed && (m.nblocks < blocks || m.stats.block_flushes)) return 7;
+              if (mixed && (m.nblocks < blocks || m.nblocks > blocks+n || m.stats.block_flushes)) return 7;
+              double cpu_ms = 1000.0*(clock()-proc0)/CLOCKS_PER_SEC;
+              unsigned linked=0;
+              for (unsigned k=0;k<m.nslots && k<m.max_slots;k++)
+                  linked += m.slots[k] != 0;
+              printf("cost %.4f %u %u\n",cpu_ms,m.nslots,linked);
+              if (m.nslots < blocks*9/10 || m.nslots > m.max_slots || linked < blocks*8/10) return 34;
               printf("count %d %zu\n", (int)m.nblocks, m.jit.used * 4); printf("%.4f\n", elapsed);
               if (getenv("AUDIT_BLOCKS")) {
                   unsigned char *used = calloc((size_t)m.nblocks,1);
@@ -845,14 +861,17 @@ jobs:
                       if ret.returncode: print(mode,kind,ret.returncode,ret.stdout[-500:],ret.stderr[-700:],flush=True)
                       ret.check_returncode()
                       rows=ret.stdout.strip().splitlines()
+                      cost=next(x for x in rows if x.startswith('cost ')).split()
+                      for key,value in zip(('cpu','slots','linked'),cost[1:]):
+                          vals[kind+'_'+key][mode].append(float(value))
                       if kind=='mixed':
                           vals['warm'][mode].append(float(rows[-1]))
                           vals[kind][mode].append(float(next(x for x in rows if x.startswith('first ')).split()[1]))
                       else:
                           data=next(x for x in rows if x.startswith('count ')).split()
-                          assert data[1]=='32768',data
+                          assert 32768<=int(data[1])<=32776,data
                           vals[kind][mode].append(float(rows[-1]))
                           vals[kind+'_bytes'][mode].append(int(data[2]))
               print('Checked round',i+1,flush=True)
-          for kind,data in vals.items():print('CHECKED',kind,json.dumps(data,separators=(',',':')))
+          for kind,data in vals.items():print('DIRECT',kind,json.dumps(data,separators=(',',':')))
           PY
