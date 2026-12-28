@@ -1,0 +1,425 @@
+diff --git a/core/cpu.h b/core/cpu.h
+--- a/core/cpu.h
++++ b/core/cpu.h
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ #ifndef HENGEVM_CPU_H
+@@ -103,6 +105,10 @@
+     uint64_t slow_thunk;        /* 0x518: memory miss handler */
+     uint64_t helper_info[2];    /* 0x520: private copy across a helper call */
+     uint64_t helper_join;       /* 0x530: return to the translated block */
++    uint64_t jump_miss;       /* 0x538: not found in either way */
++    uint64_t jump_return;     /* 0x540: return not predicted */
++    uint64_t jump_second;     /* 0x548: try the second way */
++    uint64_t jump_flags, jump_addr; /* 0x550 and 0x558: per-CPU scratch */
+     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+        so toggling PAN (the kernel does it around every user copy) flushes nothing.
+        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
+@@ -223,6 +229,12 @@
+ _Static_assert(offsetof(HvCpu, slow_thunk) == HV_CPU_SLOW_THUNK, "slow memory entry");
+ _Static_assert(offsetof(HvCpu, helper_info) == 0x520 && offsetof(HvCpu, helper_join) == 0x530, "memory helper layout");
+ _Static_assert(HV_TLB_PAGE_BITS == 14 && HV_TLB_BITS == 14 && HV_TLB_ADJ == 15 && sizeof(HvTlbEntry) == 32, "memory helper TLB layout");
++#define HV_CPU_JUMP_MISS    0x538
++#define HV_CPU_JUMP_RETURN  0x540
++#define HV_CPU_JUMP_SECOND  0x548
++_Static_assert(offsetof(HvCpu, jump_miss) == HV_CPU_JUMP_MISS && offsetof(HvCpu, jump_return) == HV_CPU_JUMP_RETURN &&
++               offsetof(HvCpu, jump_second) == HV_CPU_JUMP_SECOND, "indirect helper locations");
++_Static_assert(offsetof(HvCpu, jump_flags) == 0x550 && offsetof(HvCpu, jump_addr) == 0x558, "jump scratch");
+ #define HV_CPU_TLB         0x580
+ #define HV_CPU_RET_SALT    0x500
+ #define HV_CPU_GADDEND     0x4c0
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+@@ -284,6 +286,7 @@
+     HvJitMetadata slot_site; /* the B in each exit's stub that chaining rewrites to jump to the target */
+     HvJitMetadata slot_stub; /* what that B goes to while it isn't chained */
+     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */
++    int jump_mode;            /* shared fallback code for indirect jumps */
+     int share_miss_code;      /* reuse memory miss handlers, selected once on boot */
+     int compact_jit_metadata; /* fixed for this machine; entries hold word offset + 1 instead of pointers */
+     /* Exits to another page (see put_branch_exit): the host addend the target
+diff --git a/core/machine.c b/core/machine.c
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ #include "machine.h"
+@@ -20,6 +22,9 @@
+ extern void hv_ijc_thunk(void);
+ extern void hv_xjump_thunk(void);
+ extern void hv_slow_thunk(void);
++extern void hv_dense_miss(void);
++extern void hv_dense_ret(void);
++extern void hv_dense_second(void);
+ 
+ static int init_rest(HvMachine *m);
+ static uint64_t next_instance_id;
+@@ -116,6 +121,9 @@
+        chainable exits each at most. Untouched entries cost nothing. */
+     const char *shared = getenv("HV_SHARE_MISS");
+     m->share_miss_code = shared && atoi(shared) == 1;
++    const char *jump = getenv("HV_JUMP_MODE");
++    int jm = jump ? atoi(jump) : 0;
++    m->jump_mode = jm == 1 || jm == 2 ? jm : 0;
+     const char *compact = getenv("HV_COMPACT_JIT_METADATA");
+     m->compact_jit_metadata = compact && atoi(compact) != 0;
+     if (m->compact_jit_metadata && !hv_jit_metadata_compact_supported(&m->jit)) {
+@@ -669,6 +677,9 @@
+     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
+     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+     cpu->slow_thunk = (uint64_t)hv_slow_thunk;
++    cpu->jump_miss = (uint64_t)hv_dense_miss;
++    cpu->jump_return = (uint64_t)hv_dense_ret;
++    cpu->jump_second = (uint64_t)hv_dense_second;
+     cpu->el = 1;
+     cpu->spsel = 1;
+     cpu->daif = HV_PSTATE_DAIF;
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Checked short runs of memory operations. */
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+@@ -265,6 +267,19 @@
+    block's flags. Guest x0/x1 stay in their registers on the hit path, and
+    nothing is stored: the target block just runs. A miss (or exit_req) saves
+    x0/x1 and pc and leaves for the dispatcher, which fills the cache. */
++/* The assembly implements all 16 flag combinations. Detailed profiling and
++   unchained blocks keep the original exact miss-site path. */
++static int dense_jump(Emit *e) {
++    return !e->no_ijc && !e->m->stats_interval && e->flags < HV_IJC_TABLES ? e->m->jump_mode : 0;
++}
++
++static void put_jump_handler(Emit *e, uint32_t off) {
++    put(e, 0xd2800007u | e->flags << 5); /* movz x7, flags */
++    put(e, LDR_X(6, 28, off));
++    put(e, BR_X(6));
++}
++_Static_assert(HV_IJC_BITS == 18 && HV_IJC_TABLES == 16 && HV_BLOCK_EL1 == 1, "shared branch lookup");
++
+ static void put_ijc_jump(Emit *e, int check) {
+     if (e->no_ijc) {
+         put(e, STP_X(0, 1, 28, 0));
+@@ -291,21 +306,37 @@
+     put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));           /* ubfx x7, x7, #2, #bits - 1: the set */
+     put(e, LDR_X(6, 28, HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1))));
+     put(e, ADD_LSL(6, 6, 7, 5));
+-    put(e, LDR_X(7, 6, 0));                                 /* way 0's tag */
++    int mode = dense_jump(e);
++    if (mode == 2) put(e, LDP_X(7, 6, 6, 0)); /* no writeback, read the tag and entry together */
++    else put(e, LDR_X(7, 6, 0));
+     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
+     uint32_t to_way1 = e->n;
+     put(e, CBNZ_X(7));
+-    put(e, LDR_X(6, 6, 8));
++    if (mode != 2) put(e, LDR_X(6, 6, 8));
+     put(e, BR_X(6));                                        /* hit: x0, x1 are the guest's */
+     if (!p0) cold_on(e);
+     link_here(e, to_way1, p0);
+-    put(e, LDR_X(7, 6, 16));                                /* way 1's */
+-    put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
+-    uint32_t to_miss = e->n;
+-    put(e, CBNZ_X(7));
+-    put(e, LDR_X(6, 6, 24));
+-    put(e, BR_X(6));
+-    patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);  /* miss: x15 is the tag, so the VA is x15 ^ salt */
++    if (mode != 2) {
++        put(e, LDR_X(7, 6, 16));                                /* way 1's */
++        put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
++        uint32_t to_miss = e->n;
++        put(e, CBNZ_X(7));
++        put(e, LDR_X(6, 6, 24));
++        put(e, BR_X(6));
++        patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);  /* miss: x15 is the tag, so the VA is x15 ^ salt */
++    }
++    if (mode) {
++        put_jump_handler(e, mode == 2 ? HV_CPU_JUMP_SECOND : HV_CPU_JUMP_MISS);
++        if (check) {
++            link_here(e, to_exit, p0);
++            put(e, STP_X(0, 1, 28, 0));
++            put(e, STR_X(15, 28, HV_CPU_PC));
++            put(e, LDR_X(1, 28, HV_CPU_EXIT));
++            put(e, BR_X(1));
++        }
++        if (!p0) cold_off(e);
++        return;
++    }
+     put(e, LDR_X(7, 28, salt));
+     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15: the VA */
+     put(e, STR_X(30, 28, HV_CPU_X(30)));
+@@ -795,7 +826,8 @@
+     if (!p0) cold_on(e);
+     link_here(e, to_miss, p0);
+     put(e, MOV_X(15, 30));
+-    put_ijc_jump(e, 1);
++    if (dense_jump(e)) put_jump_handler(e, HV_CPU_JUMP_RETURN);
++    else put_ijc_jump(e, 1);
+     if (!p0) cold_off(e);
+ }
+ 
+@@ -1077,7 +1109,7 @@
+     } else if (literal) {
+         put_lit(e, A, pc + op.imm);
+     } else {
+-        int sp_imm = hv_knob[HV_K_GROUPS] >= 3 && sp_base && op.imm != 0 &&
++        int sp_imm = hv_knob[HV_K_GROUPS] == 3 && sp_base && op.imm != 0 &&
+                      (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE);
+         if (base_stolen && !sp_imm) {
+             put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
+@@ -1999,9 +2031,9 @@
+         /* Plain fallback copies cost space. Require at least three operations
+            and avoid copying long arithmetic runs between sparse accesses. */
+         int mode = hv_knob[HV_K_GROUPS];
+-        g->local = mode >= 3 && register_run(e, k, code);
++        g->local = mode == 3 && register_run(e, k, code);
+         if (mode >= 2 && !g->local &&
+-            (mode == 5 || g->accesses < 3 || g->last - g->first + 1 > 4 * g->accesses)) continue;
++            (g->accesses < 3 || g->last - g->first + 1 > 4 * g->accesses)) continue;
+         for (int s = 0; s < GROUP_SLOTS; s++)
+             if (slot_free[s] <= g->first) {
+                 g->slot = (uint8_t)s, g->live = 1;
+@@ -2040,12 +2072,7 @@
+             e->cur_pc = va + 4ull * i;
+             e->cur_i = i;
+             e->u_prev = e->u_live = 0;
+-            /* A/B variant: put only the existing ordinary memory helpers in
+-               the rare failure leg of a small local group. A fault still
+-               uses that operation's PC and the original instruction word. */
+-            if (hv_knob[HV_K_GROUPS] == 4 && g->local && e->gid[i] == (int)k)
+-                put_helper(e, e->cur_pc, code[i], HV_OP_MEM);
+-            else if (translate_one(e, code[i], va + 4ull * i)) return -1;
++            if (translate_one(e, code[i], va + 4ull * i)) return -1;
+         }
+         put(e, B_OP);
+         patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
+diff --git a/host/enter.S b/host/enter.S
+--- a/host/enter.S
++++ b/host/enter.S
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ // Entering and leaving translated code.
+@@ -49,6 +51,9 @@
+     .globl _hv_ijc_thunk
+     .globl _hv_xjump_thunk
+     .globl _hv_slow_thunk
++    .globl _hv_dense_miss
++    .globl _hv_dense_ret
++    .globl _hv_dense_second
+     .globl _hv_fp_enter
+     .globl _hv_fp_leave
+ 
+@@ -523,6 +528,71 @@
+     ldr x15, [x28, #CPU_JOIN]
+     br x15
+ 
++// Dense jumps. x15 carries a tag on a miss, or the destination VA on a return.
++// An ordinary miss of the paired load must rebuild the set address for way 1.
++_hv_dense_second:
++    str x7, [x28, #0x550]
++    add x7, x28, x7, lsl #3
++    ldr x7, [x7, #CPU_IJC_TAB]
++    eor x6, x15, x15, lsr #16
++    eor x6, x6, x15, lsr #46
++    ubfx x6, x6, #2, #(IJC_BITS - 1)
++    add x6, x7, x6, lsl #5
++    b Ldense_way1
++
++Ldense_exit:
++    stp x0, x1, [x28]
++    str x15, [x28, #CPU_PC]
++    ldr x1, [x28, #CPU_EXIT]
++    br x1
++
++// hv_dense_ret: to the guest VA in x15 through the branch cache of a block with flags x7.
++_hv_dense_ret:
++    ldr w6, [x28, #CPU_EXIT_REQ]
++    cbnz w6, Ldense_exit
++    and x6, x7, #1
++    add x6, x28, x6, lsl #3
++    ldr x6, [x6, #CPU_IJC_SALT]
++    eor x15, x15, x6              // the tag
++    str x7, [x28, #0x550]         // saved flags
++    add x7, x28, x7, lsl #3
++    ldr x7, [x7, #CPU_IJC_TAB]
++    eor x6, x15, x15, lsr #16
++    eor x6, x6, x15, lsr #46
++    ubfx x6, x6, #2, #(IJC_BITS - 1)
++    add x6, x7, x6, lsl #5        // the set: two entries
++    ldr x7, [x6]
++    eor x7, x7, x15
++    cbnz x7, Ldense_way1
++    ldr x6, [x6, #8]
++    br x6
++Ldense_way1:
++    ldp x7, x6, [x6, #16]
++    eor x7, x7, x15
++    cbnz x7, Ldense_resolve
++    br x6
++Ldense_resolve:
++    ldr x7, [x28, #0x550]
++// hv_dense_miss: tag x15 is not in the branch cache of a block with flags x7.
++_hv_dense_miss:
++    and x6, x7, #1
++    add x6, x28, x6, lsl #3
++    ldr x6, [x6, #CPU_IJC_SALT]
++    eor x15, x15, x6              // the VA
++    str x15, [x28, #0x558]
++    BEFORE_C
++    mov x1, x15
++    mov w2, w7
++    bl _hv_ijc_resolve
++    AFTER_C
++    cbz x6, Ldense_not_found
++    isb                           // a block found in the hash may be one another CPU just wrote
++    br x6
++Ldense_not_found:
++    ldr x15, [x28, #0x558]
++    str xzr, [x28, #CPU_MISS_SITE]
++    b Ldense_exit
++
+ // hv_fp_enter(cpu): the guest's FPCR and FPSR into the host registers.
+ _hv_fp_enter:
+     ldr x1, [x0, #CPU_FPCR]
+diff --git a/tests/jit_programs.S b/tests/jit_programs.S
+--- a/tests/jit_programs.S
++++ b/tests/jit_programs.S
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ // Small programs run natively and through the JIT; test_jit.c compares every
+ // register, SP, NZCV, FPSR and FPCR afterwards. They do no loads or stores
+ // (those come with the MMU tests), but SP is used as an ordinary operand.
+@@ -241,6 +243,40 @@
+     .endr
+ END long_block
+ 
++// Returns to where no call left a record: the return table misses, and the branch cache answers
++// (or does not know the place yet).
++PROGRAM ret_elsewhere
++    mov x0, #0
++    mov x1, #6
++1:  adr x30, 2f
++    tbz x1, #0, 3f
++    adr x30, 4f
++3:  ret
++2:  add x0, x0, #1
++    b 5f
++4:  add x0, x0, #100
++5:  subs x1, x1, #1
++    b.ne 1b
++END ret_elsewhere
++
++// Branches and calls to other pages, each many times: chained with a check of the target page's mapping.
++PROGRAM far_pages
++    mov x0, #0
++    mov x1, #5
++1:  b 2f
++    .p2align 14
++2:  add x0, x0, x1
++    bl 4f
++    subs x1, x1, #1
++    b.ne 1b
++    b 3f
++    .p2align 14
++4:  eor x0, x0, x0, lsl #3
++    ret
++    .p2align 14
++3:  mov x2, x0
++END far_pages
++
+ // JIT only (the host would really sign): with unsigned pointers every PAC
+ // instruction must leave the registers as they were; PACGA gives 0.
+ PROGRAM pac
+diff --git a/tests/test_jit.c b/tests/test_jit.c
+--- a/tests/test_jit.c
++++ b/tests/test_jit.c
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
++   https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ #include "harness.h"
+ 
+ #include <stdlib.h>
+@@ -13,13 +15,22 @@
+ DECLARE_PROGRAM(long_block);
+ DECLARE_PROGRAM(pstate_bits);
+ DECLARE_PROGRAM(pac);
++DECLARE_PROGRAM(ret_elsewhere);
++DECLARE_PROGRAM(far_pages);
+ extern const char jit_programs_begin[], jit_programs_finish[];
+ 
+ static const TestProgram programs[] = {
+     TEST_PROGRAM(arith),   TEST_PROGRAM(loop),   TEST_PROGRAM(condbr),
+     TEST_PROGRAM(csel_ops), TEST_PROGRAM(bl_sub), TEST_PROGRAM(simd_fp),
+     TEST_PROGRAM(stolen),  TEST_PROGRAM(pcrel),  TEST_PROGRAM(long_block), TEST_PROGRAM(pstate_bits),
++    TEST_PROGRAM(ret_elsewhere), TEST_PROGRAM(far_pages),
+ };
++
++/* EL0, so the indirect-branch cache takes these low (user) addresses. */
++static void at_el0(HvCpu *cpu) {
++    cpu->el = 0;
++    cpu->spsel = 0;
++}
+ 
+ int main(void) {
+     setvbuf(stdout, NULL, _IONBF, 0);
+@@ -51,6 +62,41 @@
+             int bad = run_jit(&m, p, &init, &jit, NULL);
+             if (!bad) bad = compare_cpus(p->name, &native, &jit);
+             printf("%-12s seed %d: %s\n", p->name, variant, bad ? "FAIL" : "ok");
++            failed += bad != 0;
++        }
++    }
++    /* Again at EL0, twice each: the second run finds the blocks chained, but a new CPU's empty TLB. */
++    for (size_t i = 0; i < count; i++) {
++        if (programs[i].native == (const void *)pstate_bits_native) continue; /* EL1 only */
++        for (int run = 0; run < 2; run++) {
++            static HvCpu init, native, jit;
++            memset(&init, 0, sizeof init);
++            seed_cpu(&init, i * 2 + 1, sp);
++            run_native(&programs[i], &init, &native, NULL);
++            int bad = run_jit(&m, &programs[i], &init, &jit, at_el0);
++            if (!bad) bad = compare_cpus(programs[i].name, &native, &jit);
++            printf("%-12s EL0 run %d: %s\n", programs[i].name, run, bad ? "FAIL" : "ok");
++            failed += bad != 0;
++        }
++    }
++    /* And from an address that is not the host's, where a branch to another page is chained with a check of that
++       page's mapping. On the second run the check fails (a new CPU's TLB is empty) and the exit looks the page up. */
++    {
++        static HvCpu init, native, jit;
++        static const TestProgram far = TEST_PROGRAM(far_pages);
++        const uint64_t at = 0x40000000, moved = at - (uint64_t)(uintptr_t)jit_programs_begin;
++        hv_machine_add_ram(&m, at, jit_programs_finish - jit_programs_begin, (void *)jit_programs_begin, 1);
++        TestProgram there = far;
++        there.start = (const void *)(uintptr_t)((uint64_t)(uintptr_t)far.start + moved);
++        there.end = (const void *)(uintptr_t)((uint64_t)(uintptr_t)far.end + moved);
++        memset(&init, 0, sizeof init);
++        seed_cpu(&init, 7, sp);
++        run_native(&far, &init, &native, NULL);
++        native.x[30] += moved; /* it still says where the last call came from */
++        for (int run = 0; run < 2; run++) {
++            int bad = run_jit(&m, &there, &init, &jit, at_el0);
++            if (!bad) bad = compare_cpus("far_pages", &native, &jit);
++            printf("%-12s moved run %d: %s\n", "far_pages", run, bad ? "FAIL" : "ok");
+             failed += bad != 0;
+         }
+     }
