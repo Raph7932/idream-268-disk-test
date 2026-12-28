@@ -1,3 +1,271 @@
+diff --git a/core/dispatch.c b/core/dispatch.c
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -432,7 +432,7 @@
+                             "miss site %llx\n  recent:", b ? (unsigned long long)b->va : 0ull, b ? b->flags : 0, lo, m->nblocks,
+                     (unsigned long long)m->stats.block_flushes, (unsigned long long)cpu->last_stub,
+                     (unsigned long long)cpu->miss_site);
+-            for (int k = 15; k >= 0; k--) fprintf(stderr, " %llx", (unsigned long long)m->stats.recent[(m->stats.nrecent - 1 - k) & 15]);
++            for (int k = 15; k >= 0; k--) fprintf(stderr, " %llx", (unsigned long long)cpu->pc_state->dispatch_recent[(cpu->pc_state->dispatch_count - 1 - k) & 15]);
+             fprintf(stderr, "\n  (%s) el changes, oldest first:\n", what);
+             for (int k = 15; k >= 0; k--) {
+                 uint32_t i = (m->stats.nelchg - 1 - k) & 15;
+@@ -995,7 +995,7 @@
+                         last_reason, why, (unsigned long long)cpu->miss_site, (unsigned long long)cpu->elr_el1,
+                         (unsigned long long)cpu->spsr_el1, (unsigned long long)cpu->x[30], (unsigned long long)m->stats.fast_resumes);
+                 for (int k = 0; k < 16; k++)
+-                    fprintf(stderr, " %llx", (unsigned long long)m->stats.recent[(m->stats.nrecent + k) & 15]);
++                    fprintf(stderr, " %llx", (unsigned long long)cpu->pc_state->dispatch_recent[(cpu->pc_state->dispatch_count + k) & 15]);
+                 fprintf(stderr, "\n");
+             }
+         }
+@@ -1098,7 +1098,9 @@
+         prev_pc = cpu->pc;
+         prev_b = b;
+         if (m->stats_interval) m->stats.why[why]++;
+-        m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
++        HvPerCpu *local_stats = cpu->pc_state;
++        uint64_t seq = __atomic_load_n(&local_stats->dispatch_count, __ATOMIC_RELAXED);
++        local_stats->dispatch_recent[seq & 15] = cpu->pc | cpu->el;
+         if (why == 5 && m->stats_interval) {
+             int kind = 6;
+             /* A plain walk: fetching could raise an abort in the guest. */
+@@ -1120,8 +1122,14 @@
+         cpu->exit_reason = HV_EXIT_BRANCH;
+         cpu->last_stub = 0;
+         cpu->icount++;
+-        m->stats.blocks++;
+-        if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xffff) == 0) print_stats(cpu, 0);
++        __atomic_store_n(&local_stats->dispatch_count, seq + 1, __ATOMIC_RELAXED);
++        /* The single-CPU benchmark expects a live aggregate. For multicore
++           profiling only the reporting thread materializes it, on demand. */
++        if (m->ncpus <= 1) m->stats.blocks = seq + 1;
++        if (m->stats_interval && cpu->index == 0 && ((seq + 1) & 0xffff) == 0) {
++            m->stats.blocks = hv_dispatch_total(m);
++            print_stats(cpu, 0);
++        }
+         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= m->jit.used || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
+             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
+         hv_enter(cpu, b->code);
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Includes Henge PR 250, GPL-2.0-or-later.
++   https://github.com/Leviidev/Henge/pull/250 at ba06f2ad8f04aed6381b5cb82a3f953b80501cb4. */
+ #ifndef HENGEVM_MACHINE_H
+ #define HENGEVM_MACHINE_H
+ 
+@@ -47,22 +49,25 @@
+ } HvMmio;
+ 
+ typedef struct HvBlock {
+-    uint32_t jit_gen; /* full flushes when it was made */
+     uint64_t va, pa;
+-    uint32_t flags;      /* HV_BLOCK_* state the translation depends on */
++    uint16_t flags;      /* HV_BLOCK_* state the translation depends on */
++    uint16_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
++    uint32_t gen;        /* page_gen of its page when translated */
+     uint32_t ninsns;
+-    uint32_t gen;        /* page_gen of its page when translated */
++    uint32_t jit_gen;    /* full flushes when it was made */
+     struct HvRam *ram;   /* where its page lives, for a quick staleness check */
+     uint64_t pg;
+     uint32_t *code;
+     struct HvBlock *next;
+-    uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+ } HvBlock;
++_Static_assert(sizeof(HvBlock) == 64, "host block descriptor size");
+ 
+ #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
+ #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
+ #define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
+ #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
++
++_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN) <= UINT16_MAX, "HvBlock.flags width");
+ 
+ #define HV_MAX_RAM 8
+ #define HV_MAX_MMIO 48
+@@ -137,6 +142,7 @@
+ } HvStats;
+ 
+ #define HV_MAX_CPUS 8
++_Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
+ #define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, 16 bits each */
+ 
+ /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
+@@ -215,6 +221,10 @@
+     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
+     HvTlbStash stash[HV_STASHES];
+     uint64_t stash_clock;
++    /* Only the owner writes these. Avoid bouncing a single cache line among
++       processors on each return to the dispatcher. No snapshot dependency. */
++    uint64_t dispatch_count;
++    uint64_t dispatch_recent[16];
+ } HvPerCpu;
+ 
+ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
+@@ -356,6 +366,13 @@
+     return 0;
+ }
+ 
++static inline uint64_t hv_dispatch_total(const HvMachine *m) {
++    uint64_t total = 0;
++    for (int c = 0; c < HV_MAX_CPUS; ++c)
++        total += __atomic_load_n(&m->percpu[c].dispatch_count, __ATOMIC_RELAXED);
++    return total;
++}
++
+ static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
+     uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;
+     return (uint32_t)(h ^ (h >> 29)) & (HV_BLOCK_HASH - 1);
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Includes Henge PR 250, GPL-2.0-or-later.
++   https://github.com/Leviidev/Henge/pull/250 at ba06f2ad8f04aed6381b5cb82a3f953b80501cb4. */
+ #include "translate.h"
+ 
+ #include <string.h>
+@@ -25,6 +27,13 @@
+ #define WORDS_PER_INSN_MAX 96 /* stop the block before the buffer could overflow */
+ #define MAX_RELS 8192
+ #define JIT_CHUNK_WORDS (256u * 1024) /* 1 MB: CBZ, B.cond and LDR (literal) reach both ways from anywhere in it */
++
++/* The out-of-line exact recheck ends in a cbz back into the hot part, and that cbz
++   reaches imm19 words: -1 MB .. +1 MB. The cold part sits at the far end of a chunk
++   and the access it resumes at near the start of one, so the worst case is
++   JIT_CHUNK_WORDS - 2 words back (see emit_ool and the cross-part patch in
++   hv_translate_place, which writes a 19-bit field without a range check). */
++_Static_assert(JIT_CHUNK_WORDS - 2 <= (1u << 18), "the out-of-line recheck's cbz must reach the hot part");
+ 
+ enum { FIX_LDR, FIX_ADR };
+ 
+@@ -1091,9 +1100,8 @@
+     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
+     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+-                     /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path (on by default,
+-                        see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
+-                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
++                     /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
++                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
+                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
+     slow = e->nool - 1;
+@@ -1787,8 +1795,7 @@
+             put(e, SUB_X(o->u, o->addr, o->u));
+             put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
+             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
+-            put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
+-            put(e, B_OP);
++            put(e, CBZ_X(o->u));
+             plink(e, e->n - 1, 1, o->at + 1, 0);
+         }
+         if (o->kind == OOL_GROUP) {
+diff --git a/devices/gicv3.c b/devices/gicv3.c
+--- a/devices/gicv3.c
++++ b/devices/gicv3.c
+@@ -1,3 +1,5 @@
++/* Modified 2026-12-28. Includes Henge PR 250, GPL-2.0-or-later.
++   https://github.com/Leviidev/Henge/pull/250 at ba06f2ad8f04aed6381b5cb82a3f953b80501cb4. */
+ #include "gicv3.h"
+ 
+ #include <pthread.h>
+@@ -74,16 +76,23 @@
+     return best;
+ }
+ 
++static void update_cpu(HvGic *g, int c) {
++    int i = hppi(g, c, 1);
++    HvPerCpu *p = &g->m->percpu[c];
++    int irq = i != SPURIOUS && F(g, c, group, i) == 1, fiq = i != SPURIOUS && F(g, c, group, i) == 0;
++    int raised = (irq && !p->irq_line) || (fiq && !p->fiq_line);
++    p->irq_line = irq;
++    p->fiq_line = fiq;
++    if (raised && g->m->cpus[c] && g->m->ncpus > 1) hv_cpu_wake(g->m->cpus[c]); /* it may be asleep in WFI, or running */
++}
++
+ static void hv_gicv3_update_body(HvGic *g) {
+-    for (int c = 0; c < ncpus(g); c++) {
+-        int i = hppi(g, c, 1);
+-        HvPerCpu *p = &g->m->percpu[c];
+-        int irq = i != SPURIOUS && F(g, c, group, i) == 1, fiq = i != SPURIOUS && F(g, c, group, i) == 0;
+-        int raised = (irq && !p->irq_line) || (fiq && !p->fiq_line);
+-        p->irq_line = irq;
+-        p->fiq_line = fiq;
+-        if (raised && g->m->cpus[c] && g->m->ncpus > 1) hv_cpu_wake(g->m->cpus[c]); /* it may be asleep in WFI, or running */
+-    }
++    for (int c = 0; c < ncpus(g); c++) update_cpu(g, c);
++}
++
++static void update_intid(HvGic *g, int c, int intid) {
++    if (intid >= 32) hv_gicv3_update_body(g);
++    else if (c < ncpus(g)) update_cpu(g, c);
+ }
+ 
+ static void hv_gicv3_set_irq_body(HvGic *g, int intid, int level) {
+@@ -102,7 +111,7 @@
+     if (k->level[intid] == level) return; /* the timer re-asserts every tick */
+     if (k->edge[intid] && level) k->latch[intid] = 1;
+     k->level[intid] = (uint8_t)level;
+-    hv_gicv3_update(g);
++    update_intid(g, c, intid);
+ }
+ 
+ static void hv_gicv3_pend_body(HvGic *g, int intid) {
+@@ -120,7 +129,7 @@
+     F(g, c, latch, i) = 0;
+     HvGicCpu *k = &g->cpu[c];
+     if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, F(g, c, priority, i), (uint8_t)grp};
+-    hv_gicv3_update(g);
++    update_intid(g, c, i);
+     return (uint64_t)i;
+ }
+ 
+@@ -129,7 +138,7 @@
+     HvGicCpu *k = &g->cpu[c];
+     if (k->depth) k->depth--; /* priority drop: the most recent acknowledge */
+     if (!(k->icc_ctlr & 2)) F(g, c, active, intid) = 0; /* EOImode 0 also deactivates */
+-    hv_gicv3_update(g);
++    update_intid(g, c, intid);
+ }
+ 
+ static uint64_t icc_read_body(HvMachine *m, HvCpu *cpu, uint32_t reg) {
+@@ -166,7 +175,7 @@
+     HvGicCpu *k = &g->cpu[c];
+     switch (reg) {
+     case R(3, 0, 4, 6, 0): k->pmr = v & 0xff; break;
+-    case R(3, 0, 12, 12, 1): case R(3, 0, 12, 8, 1): end_of_interrupt(g, c, (int)(v & 0xffffff)); break; /* EOIR1/0 */
++    case R(3, 0, 12, 12, 1): case R(3, 0, 12, 8, 1): end_of_interrupt(g, c, (int)(v & 0xffffff)); return; /* EOIR1/0 */
+     case R(3, 0, 12, 11, 1):                                           /* DIR */
+         if ((v & 0xffffff) < HV_GIC_NUM_IRQS) F(g, c, active, (int)(v & 0xffffff)) = 0;
+         break;
+@@ -296,7 +305,7 @@
+ 
+ static uint64_t dist_read_body(void *opaque, uint64_t off, unsigned size) {
+     HvGic *g = opaque;
+-    if (off >= 0x6100 && off < 0x6100 + 8 * HV_GIC_NUM_IRQS) { /* IROUTER<n>, n >= 32 */
++    if (off >= 0x6100 && off < 0x6000 + 8 * HV_GIC_NUM_IRQS) { /* IROUTER<n>, n >= 32 */
+         uint64_t v = g->route[(off - 0x6000) / 8];
+         return size == 8 ? v : (uint32_t)(v >> ((off & 4) * 8));
+     }
+@@ -315,11 +324,13 @@
+ 
+ static void dist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+     HvGic *g = opaque;
+-    if (off >= 0x6100 && off < 0x6100 + 8 * HV_GIC_NUM_IRQS) {
++    if (off >= 0x6100 && off < 0x6000 + 8 * HV_GIC_NUM_IRQS) {
+         uint64_t *r = &g->route[(off - 0x6000) / 8];
++        uint64_t old = *r;
+         if (size == 8) *r = v;
+         else if (off & 4) *r = (*r & 0xffffffffull) | v << 32;
+         else *r = (*r & ~0xffffffffull) | (uint32_t)v;
++        if (*r != old) hv_gicv3_update_body(g);
+         return;
+     }
+     uint32_t a = (uint32_t)off & ~3u, mask = size_mask(off, size);
 diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
 --- a/devices/pvg_lite.c
 +++ b/devices/pvg_lite.c
@@ -12,7 +280,20 @@ diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
      HvMachine *m;
      HvGic *gic;
      int gfx_irq, iosfc_irq;
-@@ -731,26 +735,41 @@
+@@ -307,6 +311,12 @@
+ }
+ 
+ int hv_pvg_lite_task_read(HvPvgLite *p, uint32_t task, uint64_t offset, void *to, uint32_t length) {
++    if (length == 12 && (offset & 0x3fff) <= 0x4000 - 12) {
++        uint8_t *entry = task_ptr(p, task, offset, NULL);
++        if (!entry) return -1;
++        memcpy(to, entry, 12);
++        return 0;
++    }
+     return task_read(p, task, offset, to, length);
+ }
+ 
+@@ -731,26 +741,41 @@
  }
  
  /* Device work no doorbell took care of: a channel that had to wait for another one's work. */
@@ -71,7 +352,7 @@ diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
      hv_gicv3_pend(p->gic, p->gfx_irq);
  }
  
-@@ -819,6 +838,16 @@
+@@ -819,6 +844,16 @@
  
  HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
      HvPvgLite *p = calloc(1, sizeof *p);
@@ -102,11 +383,31 @@ diff --git a/devices/pvg_lite.h b/devices/pvg_lite.h
 diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
 --- a/devices/pvg_metal.m
 +++ b/devices/pvg_metal.m
-@@ -18,6 +18,18 @@
+@@ -18,6 +18,38 @@
  #include <sys/utsname.h>
  
  /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
 +/* Count only drawables that reached a presentation, including cursor updates. */
++static _Atomic uint64_t hv_last_shown_swap, hv_content_frames, hv_encode_us, hv_gpu_us;
++uint64_t henge_vm_content_frames(void) {
++    return atomic_load_explicit(&hv_content_frames, memory_order_relaxed);
++}
++uint64_t henge_vm_encode_us(void) {
++    return atomic_load_explicit(&hv_encode_us, memory_order_relaxed);
++}
++uint64_t henge_vm_gpu_us(void) {
++    return atomic_load_explicit(&hv_gpu_us, memory_order_relaxed);
++}
++static void count_shown_swap(uint64_t serial) {
++    uint64_t prev = atomic_load_explicit(&hv_last_shown_swap, memory_order_relaxed);
++    while (serial > prev) {
++        if (atomic_compare_exchange_weak_explicit(&hv_last_shown_swap, &prev, serial,
++                                                  memory_order_relaxed, memory_order_relaxed)) {
++            atomic_fetch_add_explicit(&hv_content_frames, 1, memory_order_relaxed);
++            break;
++        }
++    }
++}
 +static _Atomic uint64_t guest_swaps, drawable_wait_us;
 +uint64_t henge_vm_guest_swaps(void) {
 +    return atomic_load_explicit(&guest_swaps, memory_order_relaxed);
@@ -121,17 +422,56 @@ diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
  static _Atomic int hv_cursor_scale_val = 0;
  static _Atomic int hv_cursor_sharp_val = -1;
  
-@@ -219,6 +231,9 @@
+@@ -219,6 +251,10 @@
      os_unfair_lock screen_lock; /* what to show, and the pointer as the presenter reads it */
      id<MTLTexture> screen_tex;
      BOOL screen_half, screen_dirty, presenter_running;
 +    BOOL sampled_cursor;
++    uint64_t screen_swap; /* same lock and lifetime as screen_tex */
 +    uint32_t sampled_where;
 +    uint8_t sampled_visible;
      BOOL drawable_retry_pending;
      double drawable_retry_cooldown; /* fresh work coalesces one wake at its expiry */
      uint64_t screen_requests; /* fresh frames/cursor changes, not automatic retries */
-@@ -2637,7 +2652,11 @@
+@@ -1229,7 +1265,8 @@
+     uint64_t list = hv_pvg_lite_task_objects(lite, task);
+     uint32_t e[3];
+     if (!list || hv_pvg_lite_task_read(lite, task, list + (uint64_t)ref * 12, e, 12)) return nil;
+-    HvTaskObjectTable *objs = [self taskTable:task];
++    HvTaskObjectTable *objs = task < 512 ? task_tables[task] : nil;
++    if (!objs) objs = [self taskTable:task];
+     HvObject *o = [objs objectForRef:ref];
+     if (o && !memcmp(o->entry, e, 12)) {
+         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
+@@ -2207,6 +2244,10 @@
+     atomic_fetch_add(&inflight, 1);
+     dispatch_group_enter(completions);
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        /* Read timestamps after completion, with no additional GPU waits. */
++        double begin = done.GPUStartTime, end = done.GPUEndTime;
++        if (begin > 0 && end > begin && end - begin < 60)
++            atomic_fetch_add_explicit(&hv_gpu_us, (uint64_t)((end - begin) * 1e6 + 0.5), memory_order_relaxed);
+         if (done.error) {
+             self->failed++;
+             fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
+@@ -2378,6 +2419,8 @@
+     double t1 = now_seconds();
+     [self commit:cb channel:ch stamp:stamp complete:YES readback:readback];
+     double t2 = now_seconds();
++    if (t1 > t_begin && t1 - t_begin < 60)
++        atomic_fetch_add_explicit(&hv_encode_us, (uint64_t)((t1 - t_begin) * 1e6 + 0.5), memory_order_relaxed);
+     encode_time += t1 - t_begin, gpu_wait_time += t2 - t1;
+     if (++execs % 2000 == 0) {
+         static double t0;
+@@ -2590,6 +2633,7 @@
+         if (!surface->scanout) { [self complain:[NSString stringWithFormat:@"no scanout for surface %llu, row %llu", mapping, surface->row]]; return; }
+     }
+     os_unfair_lock_lock(&screen_lock);
++    screen_swap = atomic_load_explicit(&guest_swaps, memory_order_relaxed);
+     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
+     screen_dirty = YES;
+     [self kickPresenter:YES];
+@@ -2637,7 +2681,11 @@
              target.drawableSize = want;
              [CATransaction commit];
          }
@@ -143,7 +483,7 @@ diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
          if (!drawable) {
              os_unfair_lock_lock(&screen_lock);
              screen_dirty = YES;
-@@ -2674,8 +2693,14 @@
+@@ -2674,8 +2722,15 @@
          os_unfair_lock_lock(&screen_lock);
          tex = screen_tex, half = screen_half, ctex = cursor_tex, shown = cursor_shown;
          cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
@@ -155,10 +495,11 @@ diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
 +        sampled_cursor = same_target && same_size && cursor_page;
 +        sampled_where = cursor_xy;
 +        sampled_visible = cursor_flag;
++        const uint64_t swap_serial = screen_swap;
          if (same_target && same_size) {
              screen_dirty = NO;
              drawable_retry_deadline = 0;
-@@ -2703,9 +2728,8 @@
+@@ -2703,9 +2758,8 @@
              [e setFragmentBytes:&half_mode length:sizeof half_mode atIndex:0];
          }
          [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
@@ -170,18 +511,20 @@ diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
              const float scale = cursor_scale();
              float x = (float)(where & 0xffff) - hx * scale, y = (float)(where >> 16) - hy * scale;
              float cw = cw0 * scale, ch = ch0 * scale;
-@@ -2743,6 +2767,10 @@
+@@ -2743,6 +2797,12 @@
          // returned must not be followed by a commit to its old target.
          os_unfair_lock_lock(&screen_lock);
          if (layer_generation == generation && layer == target) {
 +            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-+                if (shown.presentedTime > 0)
++                if (shown.presentedTime > 0) {
 +                    atomic_fetch_add_explicit(&hv_shown,1,memory_order_relaxed);
++                    count_shown_swap(swap_serial);
++                }
 +            }];
              [cb presentDrawable:drawable];
              [cb commit];
              gpu_frames++;
-@@ -2972,6 +3000,7 @@
+@@ -2972,6 +3032,7 @@
                      if (op == 8 && n >= 16) {
                          uint64_t shown = (uint64_t)args[3] << 32 | args[2];
                          if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
@@ -189,7 +532,7 @@ diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
                          cp_note_swap(r, shown, args, n);
                          [r present:shown];
                      }
-@@ -3018,10 +3047,20 @@
+@@ -3018,10 +3079,20 @@
  void hv_pvg_metal_cursor_moved(HvPvgMetal *m) {
      if (!m) return;
      HvReplay *r = (__bridge HvReplay *)m;
@@ -477,17 +820,50 @@ diff --git a/host/share.c b/host/share.c
 diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
 --- a/ios/Henge/BootDisplay.swift
 +++ b/ios/Henge/BootDisplay.swift
-@@ -75,6 +75,102 @@
+@@ -75,6 +75,148 @@
  }
  
  /// A layer the engine draws the Mac's frames into, with the GPU, without the main thread.
 +/// Policy is independent of guest time, audio timing and presentation acknowledgements.
++struct FrameSample {
++    let time: TimeInterval
++    let ticks: UInt64
++    let swaps: UInt64
++    let frames: UInt64
++    let pulses: UInt64
++    let wait: UInt64
++    let encode: UInt64
++    let gpu: UInt64
++    let generation: UInt32
++    let heat: String
++
++    func summary(since start: FrameSample) -> String {
++        let dt = time - start.time
++        guard dt >= 10, dt < 12, generation >= start.generation else {
++            return "Measurement interrupted. Run again while the Mac is active."
++        }
++        func rate(_ n: UInt64, _ old: UInt64, _ scale: Double = 1) -> Int {
++            Int((Double(n &- old) / (dt * scale)).rounded())
++        }
++        let fresh = rate(frames, start.frames)
++        let source = rate(swaps, start.swaps)
++        let ms = rate(encode, start.encode, 1000)
++        let gpuMs = rate(gpu, start.gpu, 1000)
++        let waiting = rate(wait, start.wait, 10000)
++        return "\(fresh) fresh FPS · \(source) Mac swaps/s\n" +
++            "\(rate(ticks, start.ticks)) Hz link · \(rate(pulses, start.pulses)) pulses/s\n" +
++            "Encode \(ms) · GPU \(gpuMs) ms/s · \(waiting)% wait\n" +
++            "JIT flushes \(generation - start.generation) · \(start.heat) → \(heat)"
++    }
++}
++
 +struct DisplayBudget {
 +    var maximum: Int
 +    var adaptive: Bool
 +    var heat: ProcessInfo.ThermalState
 +    var quietSince: TimeInterval?
 +    private(set) var resting = false
++    var preferHighRefresh = false
 +
 +    init(maximum: Int, adaptive: Bool, heat: ProcessInfo.ThermalState) {
 +        self.maximum = maximum
@@ -500,7 +876,7 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
 +        if resting { return min(30, maximum) }
 +        switch heat {
 +        case .nominal: return maximum
-+        case .fair: return min(60, maximum)
++        case .fair: return preferHighRefresh && maximum == 120 ? maximum : min(60, maximum)
 +        case .serious, .critical: return min(30, maximum)
 +        @unknown default: return min(60, maximum)
 +        }
@@ -526,10 +902,22 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
 +    private var lastSwap: UInt64 = 0
 +    private var applied = 0
 +
++    private static var preferHighRefresh: Bool {
++        UserDefaults.standard.object(forKey: "henge.preferHighRefresh") as? Bool ?? true
++    }
++
++    static func inputBegan() {
++        guard let current = primary, current.budget.adaptive else { return }
++        let asleep = current.budget.resting
++        current.budget.observe(now: 0, active: true)
++        if asleep { current.adjust() }
++    }
++
 +    static func update(adaptive: Bool, heat: ProcessInfo.ThermalState) {
 +        guard let current = primary else { return }
 +        current.budget.adaptive = adaptive
 +        current.budget.heat = heat
++        current.budget.preferHighRefresh = preferHighRefresh
 +        if !adaptive { current.budget.observe(now: 0, active: true) }
 +        current.adjust()
 +    }
@@ -550,6 +938,7 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
 +        let hz = min(wanted, screen.maximumFramesPerSecond)
 +        let adaptive = UserDefaults.standard.object(forKey: "henge.adaptiveCooling") as? Bool ?? true
 +        budget = DisplayBudget(maximum: max(1,hz), adaptive: adaptive, heat: ProcessInfo.processInfo.thermalState)
++        budget.preferHighRefresh = Self.preferHighRefresh
 +        Self.primary = self
 +        let clock = CADisplayLink(target: self, selector: #selector(fired))
 +        link = clock
@@ -580,7 +969,7 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
  private struct GPUScreen: UIViewRepresentable {
      let display: DisplayRouter
      let role: DisplayTargetSelection.Role
-@@ -92,6 +188,7 @@
+@@ -92,6 +234,7 @@
          private let role: DisplayTargetSelection.Role
          private var attached = false
          private var lastSize: CGSize = .zero
@@ -588,7 +977,7 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
  
          init(display: DisplayRouter, role: DisplayTargetSelection.Role, surface: UUID) {
              self.id = surface
-@@ -123,6 +220,9 @@
+@@ -123,6 +266,9 @@
                  attached = true
                  lastSize = bounds.size
                  display.connect(id, layer: metal, role: role)
@@ -598,7 +987,7 @@ diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
              } else if lastSize != bounds.size {
                  lastSize = bounds.size
                  display.refresh(id)
-@@ -132,6 +232,7 @@
+@@ -132,6 +278,7 @@
          func detach() {
              guard attached else { return }
              attached = false
@@ -966,7 +1355,33 @@ new file mode 100644
 diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
 --- a/ios/Henge/Native/henge-vm.c
 +++ b/ios/Henge/Native/henge-vm.c
-@@ -529,6 +529,12 @@
+@@ -92,7 +92,7 @@
+     case HV_HALT_PANIC: exit_outcome = HENGE_VM_OUTCOME_PANIC; break;
+     }
+     if (sync_failed) exit_outcome = HENGE_VM_OUTCOME_STORAGE_ERROR;
+-    stopped_blocks = hv_vm_machine()->stats.blocks;
++    stopped_blocks = hv_dispatch_total(hv_vm_machine());
+     stopped_tx = hv_net_tx_frames;
+     stopped_rx = hv_net_rx_frames;
+     /* The restore stack owns separate USB workers for the installer session.
+@@ -399,9 +399,15 @@
+     pthread_rwlock_unlock(&api_lock);
+     return result;
+ }
++uint32_t henge_vm_jit_generation(void) {
++    pthread_rwlock_rdlock(&api_lock);
++    uint32_t result = state == 1 ? __atomic_load_n(&hv_vm_machine()->jit_gen, __ATOMIC_RELAXED) : 0;
++    pthread_rwlock_unlock(&api_lock);
++    return result;
++}
+ uint64_t henge_vm_blocks(void) {
+     pthread_rwlock_rdlock(&api_lock);
+-    uint64_t result = state == 1 ? hv_vm_machine()->stats.blocks : stopped_blocks;
++    uint64_t result = state == 1 ? hv_dispatch_total(hv_vm_machine()) : stopped_blocks;
+     pthread_rwlock_unlock(&api_lock);
+     return result;
+ }
+@@ -529,6 +535,12 @@
      hv_vm_absolute_pointer(px, py, buttons);
      pthread_rwlock_unlock(&api_lock);
  }
@@ -979,7 +1394,7 @@ diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
  void henge_vm_absolute_cancel(void) {
      if (!lock_running()) return;
      hv_vm_absolute_cancel();
-@@ -538,6 +544,11 @@
+@@ -538,6 +550,11 @@
      /* vm.c serializes this with unpublishing the old display before free.
         Main-thread layer detachment need not wait for disk/GPU teardown. */
      hv_vm_set_display_layer(layer);
@@ -994,13 +1409,17 @@ diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
 diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
 --- a/ios/Henge/Native/henge-vm.h
 +++ b/ios/Henge/Native/henge-vm.h
-@@ -119,6 +119,13 @@
+@@ -119,6 +119,17 @@
  void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger that moved */
  void henge_vm_touch_button(int down); /* the pad's full press (a click) */
  void henge_vm_absolute_pointer(int px, int py, int buttons); /* 0..32767 absolute touch pointer */
 +int henge_touch_link_take(void);
 +void henge_vm_touch_panel(int enabled, const uint8_t *frame);
 +void henge_vm_display_tick(void);
++uint32_t henge_vm_jit_generation(void);
++uint64_t henge_vm_content_frames(void);
++uint64_t henge_vm_encode_us(void);
++uint64_t henge_vm_gpu_us(void);
 +uint64_t henge_vm_guest_swaps(void);
 +uint64_t henge_vm_guest_pulses(void);
 +uint64_t henge_vm_drawable_wait_us(void);
@@ -1135,7 +1554,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
  
  /// A running Mac. Upright, its screen sits above a trackpad; on its side the screen fills the device
  /// and is its own trackpad. Zoomed in, the screen fills the device either way and follows the pointer.
-@@ -47,7 +66,22 @@
+@@ -47,7 +66,29 @@
      @State private var controlsHidden = false
      @State private var showRevealHint = false
      @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
@@ -1152,14 +1571,21 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +    @State private var swapFPS = 0
 +    @State private var pulseHz = 0
 +    @State private var waitPercent = 0
++    @State private var contentFPS = 0
++    @State private var sampleAfter: TimeInterval?
++    @State private var sampleStart: FrameSample?
++    @State private var sampleReport = ""
++    @State private var encodeRate = 0
++    @State private var gpuRate = 0
 +    @State private var hostHz = 0
 +    @AppStorage("henge.adaptiveCooling") private var adaptiveCooling = true
++    @AppStorage("henge.preferHighRefresh") private var preferHighRefresh = true
 +    @AppStorage("henge.showFrameMeter") private var showFrameMeter = false
 +
      @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
      @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
      /// Once per install: macOS's moving wallpapers and aerial screen saver are video, decoded by the emulated
-@@ -65,7 +99,9 @@
+@@ -65,7 +106,9 @@
  
  
      private var touchMode: TrackpadTouchMode {
@@ -1170,7 +1596,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
      }
  
      private var systemIMEBinding: Binding<Bool> {
-@@ -114,7 +150,9 @@
+@@ -114,7 +157,9 @@
                  typing: keyboard == .systemIME,
                  sillKeyboardOpen: false,
                  centre: zoomCentre,
@@ -1181,7 +1607,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              )
              ZStack(alignment: .topLeading) {
                  (landscape || zoomed ? Color.black : Desk.page)
-@@ -184,15 +222,22 @@
+@@ -184,15 +229,23 @@
                          floatingControls(layout)
                              .zIndex(10)
                      }
@@ -1201,6 +1627,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                            if showFrameMeter {
 +                                Text("\(hostHz) Hz link · \(pulseHz) pulses/s").monospacedDigit()
 +                                Text("\(swapFPS) Mac/s · \(presentedFPS) shown/s · \(waitPercent)% wait").monospacedDigit()
++                                Text("\(contentFPS) fresh/s · Enc \(encodeRate) · GPU \(gpuRate) ms/s").monospacedDigit()
 +                                Text(pointerSummary)
 +                                Text("Heat · \(Self.thermalLabel(thermalState))")
 +                            }
@@ -1213,7 +1640,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      }
                      if showRevealHint {
                          Label(L10n.text("Tap with four fingers to show the toolbar"), systemImage: "hand.tap")
-@@ -204,7 +249,7 @@
+@@ -204,7 +257,7 @@
                              .transition(.opacity)
                              .allowsHitTesting(false)
                      }
@@ -1222,7 +1649,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                          Label(L10n.text("Tip: Switch to a solid static wallpaper and set Screen Saver to \"Never\" in macOS System Settings for noticeably smoother performance."), systemImage: "speedometer")
                              .font(.system(size: 15, weight: .medium))
                              .foregroundStyle(.white)
-@@ -225,6 +270,7 @@
+@@ -225,6 +278,7 @@
                  }
                  if let error { errorCard(error, layout) }
                  KeyboardCatcher(
@@ -1230,7 +1657,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      active: systemIMEBinding,
                      switchToSill: {
                          keyboard = .sill
-@@ -238,21 +284,17 @@
+@@ -238,21 +292,17 @@
              .animation(.easeInOut(duration: 0.22), value: controlsHidden)
              .animation(.easeInOut(duration: 0.25), value: showRevealHint)
              .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
@@ -1256,7 +1683,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          .confirmationDialog(L10n.format("Force shut down \"%@\"?", String(describing: mac.name)), isPresented: $confirmStop, titleVisibility: .visible) {
              Button(L10n.text("Force Shut Down"), role: .destructive) { finish() }
          } message: {
-@@ -262,12 +304,27 @@
+@@ -262,12 +312,28 @@
              zoomFollowing?.cancel()
              zoomFollowing = on ? Task { await followPointer() } : nil
          }
@@ -1271,6 +1698,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +            }
 +        }
 +        .onChange(of: adaptiveCooling) { _ in applyHostHeat(ProcessInfo.processInfo.thermalState) }
++        .onChange(of: preferHighRefresh) { _ in applyHostHeat(ProcessInfo.processInfo.thermalState) }
 +        .onChange(of: pointerNeeded) { needsPointer in
 +            PointerLock.captureEnabled = lockMouse
 +            PointerLock.set(!needsPointer)
@@ -1285,7 +1713,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  return
              }
              HardwareKeys.releaseAll()
-@@ -275,6 +332,7 @@
+@@ -275,6 +341,7 @@
              HardwareMouse.shared.releaseButtons()
              henge_vm_absolute_cancel()
              VolumeClicks.shared.releaseButtons()
@@ -1293,7 +1721,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              if phase == .inactive { InstantResume.pause() }
              if phase == .background && bootRAM > 0 { InstantResume.suspend(currentMac, ramMB: bootRAM, cpus: bootCPUs) }
          }
-@@ -288,6 +346,7 @@
+@@ -288,6 +355,7 @@
          .onChange(of: cursorScale) { value in henge_vm_set_cursor_style(Int32(value), sharpCursor ? 1 : 0) }
          .onChange(of: sharpCursor) { value in henge_vm_set_cursor_style(Int32(cursorScale), value ? 1 : 0) }
          .onAppear {
@@ -1301,7 +1729,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              UIApplication.shared.isIdleTimerDisabled = true
              henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
              HardwareMouse.shared.start(scrollSpeed: scrollSpeed)
-@@ -295,6 +354,7 @@
+@@ -295,6 +363,7 @@
          }
          .onDisappear {
              UIApplication.shared.isIdleTimerDisabled = false
@@ -1309,7 +1737,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              zoomFollowing?.cancel()
              StickyKeys.shared.releaseAll()
              HardwareKeys.releaseAll()
-@@ -332,21 +392,38 @@
+@@ -332,21 +401,38 @@
              CGSize(width: min(touch.width / max(screen.width, 1), 1), height: min(touch.height / max(screen.height, 1), 1))
          }
  
@@ -1350,7 +1778,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
              } else if landscape, big {
                  // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
                  let bar: CGFloat = 62
-@@ -382,7 +459,7 @@
+@@ -382,7 +468,7 @@
              } else {
                  let width = full.width - 16
                  let height = width / aspect
@@ -1359,7 +1787,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                  touch = screen
                  fillsPhone = false
                  toolsY = screen.maxY + 10
-@@ -427,7 +504,7 @@
+@@ -427,7 +513,7 @@
          return VStack(spacing: 0) {
              ZStack {
                  Trackpad(
@@ -1368,7 +1796,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
                      pointerSpeed: mouseSpeed,
                      scrollSpeed: scrollSpeed,
                      reverseScrolling: reverseScrolling,
-@@ -491,8 +568,14 @@
+@@ -491,8 +577,14 @@
      }
  
      private func selectTouchMode(_ mode: TrackpadTouchMode) {
@@ -1384,7 +1812,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          UIImpactFeedbackGenerator(style: .light).impactOccurred()
      }
  
-@@ -510,6 +593,9 @@
+@@ -510,6 +602,9 @@
                  label: "Direct Touch Pointer",
                  onGlass: onGlass
              )
@@ -1394,7 +1822,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          }
          .padding(3)
          .background(onGlass ? Color.white.opacity(0.12) : Desk.raised, in: Capsule())
-@@ -683,6 +769,33 @@
+@@ -683,6 +778,58 @@
      private var details: some View {
          NavigationStack {
              List {
@@ -1414,21 +1842,46 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                            .font(.footnote).foregroundStyle(.secondary)
 +                    }
 +                    Toggle("Adaptive cooling", isOn: $adaptiveCooling)
-+                    Text("Requests up to the selected refresh rate. The host link drops to 30 Hz at rest, up to 60 Hz when warm, and up to 30 Hz under high heat.")
++                    if adaptiveCooling {
++                        Toggle("Prefer 120 Hz while active", isOn: $preferHighRefresh)
++                    }
++                    Text("With adaptive cooling, the link requests 30 Hz at rest and under high heat. At Fair, keep a selected 120 Hz while active or turn off the preference to cap it at 60 Hz. iPadOS may set a lower rate.")
 +                        .font(.footnote).foregroundStyle(.secondary)
 +                    Toggle("Show frame rate", isOn: $showFrameMeter)
++                    Button(sampleAfter == nil ? "Measure 10 seconds" : "Cancel measurement") {
++                        if sampleAfter == nil {
++                            sampleStart = nil
++                            sampleReport = "Starting in 3 seconds…"
++                            sampleAfter = ProcessInfo.processInfo.systemUptime + 3
++                            showDetails = false
++                        } else {
++                            sampleStart = nil
++                            sampleAfter = nil
++                            sampleReport = ""
++                        }
++                    }
++                    if !sampleReport.isEmpty {
++                        Text(sampleReport).monospacedDigit().font(.footnote)
++                    }
++                    Text("After a 3-second lead-in, drag a Finder window continuously for 10 seconds. Reopen Details for the result. Only counters are sampled.")
++                        .font(.footnote).foregroundStyle(.secondary)
 +                    LabeledContent("Display link", value: "\(hostHz) Hz")
 +                    LabeledContent("Guest refresh signals", value: "\(pulseHz)/s")
 +                    LabeledContent("Mac frame swaps", value: "\(swapFPS)/s")
 +                    LabeledContent("Waiting for a drawable", value: "\(waitPercent)%")
 +                    LabeledContent("Metal presentations", value: "\(presentedFPS) FPS")
++                    LabeledContent("Presented Mac swaps", value: "\(contentFPS) FPS")
++                    LabeledContent("Metal encoding", value: "\(encodeRate) ms/s")
++                    LabeledContent("GPU command time", value: "\(gpuRate) ms/s")
++                    Text("Fresh counts displayed Mac swaps once, excluding pointer redraws. Encoding and GPU command times can overlap.")
++                        .font(.footnote).foregroundStyle(.secondary)
 +                    Text("If automatic setup is unavailable, open Touch Link, then tap the drawing hand. The middle hand restores direct clicks.")
 +                        .font(.footnote).foregroundStyle(.secondary)
 +                }
                  Section(phase) {
                      let ramText = bootRAM % 1024 == 0
                          ? "\(bootRAM / 1024) GB"
-@@ -875,7 +988,8 @@
+@@ -875,7 +1022,8 @@
      }
  
      private func applyHostHeat(_ state: ProcessInfo.ThermalState) {
@@ -1438,7 +1891,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          henge_vm_set_host_thermal_pressure(high ? 1 : 0)
          thermalState = state
          HengeLog.log("session", "thermal state: \(Self.thermalLabel(state))")
-@@ -897,6 +1011,12 @@
+@@ -897,6 +1045,12 @@
          controlsHidden = false
          keyboard = .none
          sillKeyboard.releaseAll()
@@ -1451,7 +1904,7 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
          showRevealHint = false
          zoomCentre = CGPoint(x: 0.5, y: 0.5)
          map = nil
-@@ -1028,6 +1148,12 @@
+@@ -1028,6 +1182,15 @@
          var lastTime = ProcessInfo.processInfo.systemUptime
          var lastGPUSample = lastTime
          var lastGPUFrames = henge_vm_gpu_frames()
@@ -1460,11 +1913,14 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +        var meterSwaps = henge_vm_guest_swaps()
 +        var meterPulses = henge_vm_guest_pulses()
 +        var meterWait = henge_vm_drawable_wait_us()
++        var meterContent = henge_vm_content_frames()
++        var meterEncode = henge_vm_encode_us()
++        var meterGPU = henge_vm_gpu_us()
 +        var meterTicks = GuestRefresh.ticks
          var tick = 0
          while !Task.isCancelled {
              state = henge_vm_state()
-@@ -1056,8 +1182,46 @@
+@@ -1056,8 +1219,69 @@
                  }
                  break
              }
@@ -1497,6 +1953,29 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 +                meterSwaps = swaps
 +                meterPulses = pulses
 +                meterWait = waitUs
++                let content = henge_vm_content_frames()
++                let encoded = henge_vm_encode_us()
++                let gpu = henge_vm_gpu_us()
++                contentFPS = Int((Double(content &- meterContent) / seconds).rounded())
++                encodeRate = Int((Double(encoded &- meterEncode) / (1000 * seconds)).rounded())
++                gpuRate = Int((Double(gpu &- meterGPU) / (1000 * seconds)).rounded())
++                if let due = sampleAfter, sampled >= due {
++                    let snap = FrameSample(time: sampled, ticks: ticks, swaps: swaps,
++                        frames: content, pulses: pulses, wait: waitUs, encode: encoded, gpu: gpu,
++                        generation: henge_vm_jit_generation(), heat: Self.thermalLabel(thermalState))
++                    if let first = sampleStart {
++                        sampleReport = snap.summary(since: first)
++                        sampleAfter = nil
++                        sampleStart = nil
++                    } else {
++                        sampleStart = snap
++                        sampleReport = "Measuring…"
++                        sampleAfter = sampled + 10
++                    }
++                }
++                meterContent = content
++                meterEncode = encoded
++                meterGPU = gpu
 +                presentedFPS = Int((Double(total &- meterFrames) / seconds).rounded())
 +                hostHz = Int((Double(ticks &- meterTicks) / seconds).rounded())
 +                if Device.isPad && !pointerNeeded {
@@ -1514,29 +1993,33 @@ diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
 diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
 --- a/ios/Henge/SettingsView.swift
 +++ b/ios/Henge/SettingsView.swift
-@@ -21,7 +21,9 @@
+@@ -21,7 +21,10 @@
      @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
      @AppStorage(PhysicalMouseButtons.swapKey) private var swapMouseButtons = false
      @AppStorage(TrackpadTouchMode.storageKey) private var sillTouchMode = TrackpadTouchMode.trackpad.rawValue
 -    @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
 +    @AppStorage(EngineTuning.refreshKey) private var refreshRate = Device.maxDisplayRefreshHz
 +    @AppStorage("henge.adaptiveCooling") private var adaptiveCooling = true
++    @AppStorage("henge.preferHighRefresh") private var preferHighRefresh = true
 +    @AppStorage("henge.showFrameMeter") private var showFrameMeter = false
      @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = false
      @AppStorage(EngineTuning.pCoreQosKey) private var pCoreQos = false
      @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
-@@ -156,6 +158,10 @@
+@@ -156,6 +159,13 @@
                      .pickerStyle(.segmented)
                      Toggle(L10n.text("Boost Virtual CPU Scheduling Priority"), isOn: $pCoreQos)
                      Toggle(L10n.text("Faster Virtual Disk Writes"), isOn: $fastFlush)
 +                    Toggle("Adaptive cooling", isOn: $adaptiveCooling)
-+                    Text("Requests up to the selected refresh rate. The host link drops to 30 Hz at rest, up to 60 Hz when warm, and up to 30 Hz under high heat.")
++                    if adaptiveCooling {
++                        Toggle("Prefer 120 Hz while active", isOn: $preferHighRefresh)
++                    }
++                    Text("With adaptive cooling, the link requests 30 Hz at rest and under high heat. At Fair, keep a selected 120 Hz while active or turn off the preference to cap it at 60 Hz. iPadOS may set a lower rate.")
 +                        .font(.footnote).foregroundStyle(.secondary)
 +                    Toggle("Show frame rate", isOn: $showFrameMeter)
                      Toggle(L10n.text("Faster Idle Wakeup (Slightly Higher Power Use)"), isOn: $wfiSpin)
                      Toggle(L10n.text("Superblocks Translation Optimization (Experimental)"), isOn: $superblocks)
                      Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
-@@ -174,7 +180,7 @@
+@@ -174,7 +184,7 @@
                      }
                      .help(L10n.text("Preserves code cache capacity and active blocks; applies on next Mac boot."))
                      .accessibilityIdentifier("jit-compact-metadata-toggle")
@@ -1596,7 +2079,7 @@ diff --git a/ios/Henge/Trackpad.swift b/ios/Henge/Trackpad.swift
          }
  
          /// Over the Mac there is only the Mac's pointer, if iPadOS hasn't locked its own away.
-@@ -70,10 +86,77 @@
+@@ -70,10 +86,79 @@
          required init?(coder: NSCoder) { fatalError("made in code") }
  
          func setTouchMode(_ mode: TrackpadTouchMode) {
@@ -1639,6 +2122,7 @@ diff --git a/ios/Henge/Trackpad.swift b/ios/Henge/Trackpad.swift
 +        }
 +        @objc private func pointed(_ g: UIHoverGestureRecognizer) {
 +            guard mappedPointer, g.state == .began || g.state == .changed else { return }
++            GuestRefresh.inputBegan()
 +            let point = g.location(in: self)
 +            sendPoint(point, pointerButtons) // absolutePoint clamps the margin to the nearest Mac edge
 +        }
@@ -1646,6 +2130,7 @@ diff --git a/ios/Henge/Trackpad.swift b/ios/Henge/Trackpad.swift
 +            let d = g.translation(in: self)
 +            g.setTranslation(.zero, in: self)
 +            guard mappedPointer, screenRect.contains(g.location(in: self)), g.numberOfTouches == 0 else { return }
++            GuestRefresh.inputBegan()
 +            let gain = CGFloat(scrollSpeed * (reverseScrolling ? 1.0 : -1.0))
 +            func steps(_ x: CGFloat) -> Int32 {
 +                if x == 0 { return 0 }
@@ -1674,15 +2159,16 @@ diff --git a/ios/Henge/Trackpad.swift b/ios/Henge/Trackpad.swift
          }
  
          private func makeSamples(_ touches: Set<UITouch>) -> [SillTouchSample] {
-@@ -89,6 +172,7 @@
+@@ -89,6 +174,8 @@
          }
  
          override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
++            GuestRefresh.inputBegan()
 +            if route(touches, event: event, phase: 0) { return }
              let samples = makeSamples(touches)
              guard !samples.isEmpty else { return }
              flushPendingClickRelease()
-@@ -111,6 +195,7 @@
+@@ -111,6 +198,7 @@
          }
  
          override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1690,7 +2176,7 @@ diff --git a/ios/Henge/Trackpad.swift b/ios/Henge/Trackpad.swift
              let samples = makeSamples(touches)
              guard !samples.isEmpty else { return }
              let ts = event?.timestamp ?? samples[0].timestamp
-@@ -130,10 +215,12 @@
+@@ -130,10 +218,12 @@
          }
  
          override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1703,3 +2189,15 @@ diff --git a/ios/Henge/Trackpad.swift b/ios/Henge/Trackpad.swift
              endTouches(touches)
          }
  
+diff --git a/tests/test_jit_metadata.c b/tests/test_jit_metadata.c
+--- a/tests/test_jit_metadata.c
++++ b/tests/test_jit_metadata.c
+@@ -57,7 +57,7 @@
+     m.max_slots = 8;
+     m.compact_jit_metadata = compact;
+     HvJitMetadata *tables[] = {&m.slot_site, &m.slot_stub, &m.slot_cond};
+-    CHECK(sizeof(HvBlock) == 80);
++    CHECK(sizeof(HvBlock) == 64);
+     CHECK(sizeof *m.slots == 8);
+     CHECK(hv_jit_metadata_entry_bytes(&m) == (compact ? 4 : 8));
+     for (size_t t = 0; t < 3; t++) {

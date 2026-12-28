@@ -2,6 +2,7 @@
 # GPL-3.0. Corresponding sources are the two public revisions below,
 # the patch in this repository and the build commands in this workflow.
 # Use a clean macOS shutdown before switching builds. Snapshots are build-specific.
+# Includes Henge PR 250 (GPL-2.0-or-later), https://github.com/Leviidev/Henge/pull/250.
 name: iDream native touch and display test
 on:
   workflow_dispatch:
@@ -34,7 +35,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-274-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-275-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -69,7 +70,7 @@ jobs:
           git diff --check
           git diff --stat
           test "$(git diff --name-only | LC_ALL=C sort)" = "$(printf '%s\n' devices/virtio_blk.c host/disk.c ios/Henge/EngineTuning.swift ios/Henge/SettingsView.swift)"
-          echo '6b07d221d23201c1749109dd204515614a6b3d926204bee84fe29452e3af4642  ../Recipe/input.patch' | shasum -a 256 -c -
+          echo '455490693c92ef869bb63810bb8b69a9e0c2e1cbbd073dd1e2fe4def9bbeb476  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --check ../Recipe/input.patch
           git apply --whitespace=error ../Recipe/input.patch
           git diff --check
@@ -214,6 +215,7 @@ jobs:
             echo 'import SwiftUI'
             echo 'enum Device { static let isPad = true }'
             sed -n '/^struct DisplayBudget {/,/^}$/p' ios/Henge/BootDisplay.swift
+            sed -n '/^struct FrameSample {/,/^}$/p' ios/Henge/BootDisplay.swift
             sed -n '/^enum TouchStartup:/,/^}$/p' ios/Henge/SessionView.swift
             sed -n '/^    private struct Layout {/,/^    }$/p' ios/Henge/SessionView.swift | sed 's/private struct Layout/struct Layout/'
             cat <<'SWIFT'
@@ -258,6 +260,31 @@ jobs:
               precondition(budget.target == limit)
           }
           print("PASS 21 cooling checks")
+          for limit in [30,60,120] {
+              var policy = DisplayBudget(maximum: limit, adaptive: true, heat: .fair)
+              policy.preferHighRefresh = true
+              precondition(policy.target == limit)
+              policy.observe(now: 0, active: false)
+              policy.observe(now: 3, active: false)
+              precondition(policy.target == 30)
+              policy.observe(now: 3.1, active: true)
+              precondition(policy.target == limit)
+              policy.heat = .serious
+              precondition(policy.target == 30)
+              policy.heat = .critical
+              precondition(policy.target == 30)
+          }
+          let first = FrameSample(time: 3, ticks: 10, swaps: 2, frames: 1, pulses: 0, wait: 0,
+                                  encode: 0, gpu: 0, generation: 1, heat: "Fair")
+          let last = FrameSample(time: 13, ticks: 1210, swaps: 402, frames: 391, pulses: 1200, wait: 500000,
+                                 encode: 1400000, gpu: 700000, generation: 2, heat: "Fair")
+          let result = last.summary(since: first)
+          for fragment in ["39 fresh FPS", "40 Mac swaps/s", "120 Hz link", "120 pulses/s",
+                           "Encode 140", "GPU 70", "5% wait", "JIT flushes 1"] {
+              precondition(result.contains(fragment))
+          }
+          precondition(first.summary(since: first).contains("interrupted"))
+          print("PASS active refresh and frame sample checks")
           var startup = TouchStartup.waiting
           precondition(startup.receive(1, enabled: false) == .none)
           precondition(startup.receive(1, enabled: true) == .attach)
@@ -277,7 +304,7 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 274' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 275' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -340,7 +367,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 274
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 275
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
@@ -355,6 +382,73 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+  engine:
+    if: github.event.repository.private == false && inputs.target != 'helper'
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JacobSalih/iDream
+          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
+          persist-credentials: false
+          path: Henge
+      - name: Compile both ARM64 engines
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir Baseline
+          git -C Henge archive HEAD | tar -xf - -C Baseline
+          cd Henge
+          git apply --whitespace=error ../Recipe/disk.patch
+          git apply --whitespace=error ../Recipe/input.patch
+          make -s -j3 build/test_bench build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
+          make -s -j3 -C ../Baseline build/test_bench
+      - name: Test translations and memory
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          for suite in test_jit test_mem test_mmu test_exc test_jit_metadata; do
+            echo "Testing $suite"
+            build/"$suite"
+          done
+          echo "PASS ARM64 engine checks"
+      - name: Compare warm loops and translation churn
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          for build in Baseline Henge Henge Baseline; do
+            "$build/build/test_bench" --batch 5 4 >> "$build.jsonl"
+            "$build/build/test_bench" --churn 5 1000 2 >> "$build.jsonl"
+          done
+          python3 - <<'PY'
+          import json, statistics
+          def rows(name):
+              return [json.loads(x) for x in open(name + ".jsonl") if x.startswith("{")]
+          a, b = rows("Baseline"), rows("Henge")
+          assert len(a) == len(b) == 50
+          for kind in sorted(set(row["workload"] for row in a)):
+              def values(data, key):
+                  return [row[key] for row in data if row["workload"] == kind]
+              for key in ("jit_ms","cold_ms","jit_words"):
+                  if not all(key in x for x in a if x["workload"] == kind):
+                      continue
+                  av, bv = [statistics.median(values(d,key)) for d in (a,b)]
+                  print(f"ARM64 {kind} {key} base={av:.5f} current={bv:.5f} delta={100*(bv/av-1):+.2f}%" if av else kind+" zero baseline")
+          PY
+      - name: Test interrupt controller and devices
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          make -s -j3 build/test_devices
+          build/test_devices
+          echo "PASS ARM64 device checks"
   helper:
     if: github.event.repository.private == false && inputs.target != 'package'
     runs-on: ${{ inputs.compatibility && inputs.target == 'helper' && 'macos-15' || inputs.compatibility && 'macos-26' || 'xcode-27' }}
