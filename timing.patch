@@ -1,0 +1,466 @@
+diff --git a/core/dispatch.c b/core/dispatch.c
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -146,6 +146,8 @@
+     }
+ 
+     if (m->flush_pending) goto flush_unlocked;
++    const int timed = __atomic_load_n(&m->timing_active, __ATOMIC_RELAXED);
++    const uint64_t build_start = timed ? mach_absolute_time() : 0;
+     /* Writes to this page must take the slow path from now on so we notice them:
+        before its code is read (so a write after that, or the IC IVAU after it,
+        invalidates what we make), and without the lock (it may scan every CPU's
+@@ -175,6 +177,11 @@
+             seen = now;
+             b = find(m, h, va, pa, flags, gen);
+             if (b) {
++                if (timed) {
++                    __atomic_fetch_add(&cpu->pc_state->build_ticks, mach_absolute_time() - build_start, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&cpu->pc_state->compiled, 1, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&cpu->pc_state->contested, 1, __ATOMIC_RELAXED);
++                }
+                 jc[j].va = va, jc[j].b = b;
+                 return b;
+             }
+@@ -190,10 +197,15 @@
+     if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
+         fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
+     block_dump(&nb, code);
++    if (timed) {
++        __atomic_fetch_add(&cpu->pc_state->build_ticks, mach_absolute_time() - build_start, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&cpu->pc_state->compiled, 1, __ATOMIC_RELAXED);
++    }
+     /* ...then take the lock only to publish it. */
+     if (pthread_mutex_trylock(&m->tr_mu) != 0) {
+-        uint64_t w0 = m->stats_interval ? mach_absolute_time() : 0;
++        uint64_t w0 = m->stats_interval || timed ? mach_absolute_time() : 0;
+         pthread_mutex_lock(&m->tr_mu);
++        if (timed) __atomic_fetch_add(&cpu->pc_state->publish_ticks, mach_absolute_time() - w0, __ATOMIC_RELAXED);
+         if (m->stats_interval) {
+             m->stats.tr_waits++;
+             m->stats.tr_wait_ticks += mach_absolute_time() - w0;
+@@ -204,6 +216,7 @@
+         NULL : find(m, h, va, pa, flags, gen);
+     if (b) {
+         pthread_mutex_unlock(&m->tr_mu);
++        if (timed) __atomic_fetch_add(&cpu->pc_state->contested, 1, __ATOMIC_RELAXED);
+         jc[j].va = va, jc[j].b = b;
+         return b;
+     }
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -2083,6 +2083,13 @@
+         g->local = mode >= 3 && register_run(e, k, code);
+         int short_pair = mode >= 5 && !hv_knob[HV_K_TEST3] && g->accesses == 2 &&
+                          g->hi - g->lo <= 256 && g->last - g->first <= 3;
++        /* Short interleaved runs only pay off for dense transfers.
++           Keep the existing plain path for sparse arithmetic and helpers.
++           Single-base local runs already prove their arithmetic safe. */
++        if (short_pair && mode == 6 && !g->local) {
++            for (uint32_t i = g->first + 1; i < g->last; ++i)
++                if (e->gid[i] < 0) { short_pair = 0; break; }
++        }
+         if (mode >= 2 && !g->local && !short_pair &&
+             (g->accesses < 3 || g->last - g->first + 1 > 4 * g->accesses)) continue;
+         for (int s = 0; s < GROUP_SLOTS; s++)
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -230,6 +230,10 @@
+        processors on each return to the dispatcher. No snapshot dependency. */
+     uint64_t dispatch_count;
+     uint64_t dispatch_recent[16];
++    /* Local elapsed time samples, outside the guest state. Each virtual
++       CPU writes only its own totals, while the manual meter is active. */
++    uint64_t build_ticks, publish_ticks, invalidation_ticks;
++    uint64_t compiled, contested;
+ } HvPerCpu;
+ 
+ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
+@@ -269,6 +273,7 @@
+     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
+     uint64_t stop_pc2;   /* debugging: a second such place */
+     uint64_t jit_reserved_bytes; /* successful reservations, cumulative across flushes */
++    uint32_t timing_active;
+     uint64_t instance_id; /* fixed for this lifecycle, even when the machine and prewarmed JIT addresses are reused */
+     uint32_t jit_gen;    /* full flushes so far, as blocks see them (HV_JIT_POISON checks) */
+     int gen_checks;
+diff --git a/core/sysreg.c b/core/sysreg.c
+--- a/core/sysreg.c
++++ b/core/sysreg.c
+@@ -489,6 +489,7 @@
+            it to its own TLB, and this one waits until they have (a TLBI has
+            finished for everyone once the DSB after it completes). */
+         HvMachine *m = cpu->m;
++        uint64_t begin = m && cpu->pc_state && __atomic_load_n(&m->timing_active, __ATOMIC_RELAXED) ? mach_absolute_time() : 0;
+         hv_tlbi_apply(cpu, op1, crn, crm, op2, xt);
+         int broadcast = (crm == 1 || crm == 2 || crm == 3 || crm == 5) && m && m->ncpus > 1;
+         if (broadcast) {
+@@ -541,6 +542,7 @@
+             for (int i = 0; i < m->ncpus; i++)
+                 if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);
+         }
++        if (begin) __atomic_fetch_add(&cpu->pc_state->invalidation_ticks, mach_absolute_time() - begin, __ATOMIC_RELAXED);
+         return 0;
+     }
+     if (crn == 7) return 0; /* other cache maintenance: caches are coherent here */
+diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -58,8 +58,28 @@
+     }
+ }
+ static _Atomic uint64_t guest_swaps, drawable_wait_us;
++/* Serial Metal worker publishes the submit time of each actual swap.
++   Do not infer guest cadence from rounded display-link intervals. */
++static struct { _Atomic uint64_t number, us; } swap_stamps[FRAME_STAMPS];
++uint64_t henge_vm_swap_stamp(uint64_t number) {
++    unsigned i = (unsigned)(number % FRAME_STAMPS);
++    if (!number || atomic_load_explicit(&swap_stamps[i].number, memory_order_acquire) != number) return 0;
++    uint64_t us = atomic_load_explicit(&swap_stamps[i].us, memory_order_acquire);
++    return atomic_load_explicit(&swap_stamps[i].number, memory_order_acquire) == number ? us : 0;
++}
+ uint64_t henge_vm_guest_swaps(void) {
+-    return atomic_load_explicit(&guest_swaps, memory_order_relaxed);
++    return atomic_load_explicit(&guest_swaps, memory_order_acquire);
++}
++/* One serial worker. Publish the count after its timestamp so a reader
++   taking the final measurement cannot observe an empty last slot. */
++static void count_submitted_swap(double submitted) {
++    uint64_t serial = atomic_load_explicit(&guest_swaps, memory_order_relaxed) + 1;
++    unsigned i = (unsigned)(serial % FRAME_STAMPS);
++    uint64_t us = submitted > 0 && submitted < 1e12 ? (uint64_t)(submitted * 1e6 + 0.5) : 0;
++    atomic_store_explicit(&swap_stamps[i].number, 0, memory_order_release);
++    atomic_store_explicit(&swap_stamps[i].us, us, memory_order_release);
++    atomic_store_explicit(&swap_stamps[i].number, serial, memory_order_release);
++    atomic_store_explicit(&guest_swaps, serial, memory_order_release);
+ }
+ uint64_t henge_vm_drawable_wait_us(void) {
+     return atomic_load_explicit(&drawable_wait_us, memory_order_relaxed);
+@@ -3229,7 +3249,7 @@
+                     if (op == 8 && n >= 16) {
+                         uint64_t shown = (uint64_t)args[3] << 32 | args[2];
+                         if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
+-                        atomic_fetch_add_explicit(&guest_swaps, 1, memory_order_relaxed);
++                        count_submitted_swap(submitted);
+                         cp_note_swap(r, shown, args, n);
+                         [r present:shown];
+                     }
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -19,6 +19,39 @@
+             return .activate
+         default:
+             return .none
++        }
++    }
++}
++
++private struct ActivityDetails: View {
++    let history: StartupHistory
++    var body: some View {
++        DisclosureGroup("Session activity") {
++            if let last = history.points.last {
++                VStack(alignment: .leading, spacing: 8) {
++                    Text(String(format: "App CPU %.1f cores · Peak %.1f", last.cores, history.peak))
++                    HStack(alignment: .bottom, spacing: 3) {
++                        ForEach(0..<30, id: \.self) { i in
++                            let index = i + history.points.count - 30
++                            let value = index >= 0 ? history.points[index].cores : 0.0
++                            let fraction = value / max(1, history.peak)
++                            RoundedRectangle(cornerRadius: 2)
++                                .fill(Color.accentColor.opacity(index < 0 ? 0.12 : 0.85))
++                                .frame(maxWidth: .infinity)
++                                .frame(height: max(2, CGFloat(fraction * 42)))
++                        }
++                    }
++                    .frame(height: 44, alignment: .bottom)
++                    .accessibilityHidden(true)
++                    Text(String(format: "JIT space reserved %.1f MiB/s", last.code))
++                    Text("Each bar averages about 10 seconds. The latest is on the right. Includes background work and apps. The graph stays on this device.")
++                        .foregroundStyle(.secondary)
++                }
++                .font(.footnote).monospacedDigit()
++                .padding(.vertical, 6)
++            } else {
++                Text("Waiting for the first full interval…").font(.footnote)
++            }
+         }
+     }
+ }
+@@ -85,6 +118,7 @@
+     @State private var sampleAfter: TimeInterval?
+     @State private var sampleStart: FrameSample?
+     @State private var sampleReport = ""
++    @State private var activityHistory = StartupHistory()
+     @State private var encodeRate = 0
+     @State private var gpuRate = 0
+     @State private var hostHz = 0
+@@ -820,13 +854,15 @@
+                             sampleStart = nil
+                             sampleAfter = nil
+                             sampleReport = ""
++                            _ = henge_vm_engine_times(nil, 0, 0)
+                         }
+                     }
+                     if !sampleReport.isEmpty {
+                         Text(sampleReport).monospacedDigit().font(.footnote).fixedSize(horizontal: false, vertical: true)
+                     }
+-                    Text("After a 3-second lead-in, drag a Finder window continuously for 10 seconds. Reopen Details for the result. Only counters and frame times are sampled. App CPU includes all host work. P95 is the gap that 95% of measured intervals fit within.")
++                    Text("After 3 seconds, drag a Finder window for 10 seconds. Reopen Details for results. Mac gaps measure new swaps. Frame gaps measure new presentations. P95 covers 95% of intervals. Build, lock and TLBI show total worker time translating code, waiting to publish it and invalidating cached mappings. Concurrent work can exceed 1,000 ms/s.")
+                         .font(.footnote).foregroundStyle(.secondary)
++                    ActivityDetails(history: activityHistory)
+                     LabeledContent("Display link", value: "\(hostHz) Hz")
+                     LabeledContent("Mac display timing", value: "macOS")
+                     LabeledContent("Mac frame swaps", value: "\(swapFPS)/s")
+@@ -1200,6 +1236,11 @@
+         var meterEncode = henge_vm_encode_us()
+         var meterGPU = henge_vm_gpu_us()
+         var meterTicks = GuestRefresh.ticks
++        var nextHistory = lastTime
++        activityHistory = StartupHistory()
++        sampleStart = nil
++        sampleAfter = nil
++        sampleReport = ""
+         var tick = 0
+         while !Task.isCancelled {
+             state = henge_vm_state()
+@@ -1244,6 +1285,11 @@
+             tick += 1
+             let report = tick % 10 == 0
+             let sampled = ProcessInfo.processInfo.systemUptime
++            if state == 1 && sampled >= nextHistory {
++                activityHistory.take(time: sampled, cpu: henge_vm_app_cpu_us(),
++                                     bytes: henge_vm_jit_reserved_bytes())
++                nextHistory = sampled + 10
++            }
+             let seconds = max(sampled - meterTime, 0.001)
+             let total = henge_vm_presented_frames()
+             let ticks = GuestRefresh.ticks
+@@ -1265,15 +1311,21 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
++                    var engine = [UInt64](repeating: 0, count: 5)
++                    let begin: Int32 = sampleStart == nil ? 1 : 0
++                    let valid = engine.withUnsafeMutableBufferPointer { p in
++                        Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
++                    }
+                     let snap = FrameSample(time: sampled, ticks: ticks, swaps: swaps,
+                         frames: content, presentations: total, wait: waitUs, encode: encoded, gpu: gpu,
+                         generation: henge_vm_jit_generation(), heat: Self.thermalLabel(thermalState),
+                         reservedBytes: henge_vm_jit_reserved_bytes(), appCPU: henge_vm_app_cpu_us(),
+                         pointerUpdates: henge_vm_cursor_updates(), elapsedTimers: henge_vm_elapsed_timers(),
+                         swapQueueUS: henge_vm_swap_queue_us(), translation: Int(henge_vm_active_translation()),
+-                        coreTimes: Array(cores.prefix(n)))
++                        coreTimes: Array(cores.prefix(n)), engine: Array(engine.prefix(valid)))
+                     if let first = sampleStart {
+-                        sampleReport = snap.summary(since: first, readStamp: { henge_vm_frame_stamp($0) })
++                        sampleReport = snap.summary(since: first, readStamp: { henge_vm_frame_stamp($0) },
++                                                    readSwapStamp: { henge_vm_swap_stamp($0) })
+                         sampleAfter = nil
+                         sampleStart = nil
+                     } else {
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -99,10 +99,22 @@
+     var swapQueueUS: UInt64 = 0
+     var translation: Int = -1
+     var coreTimes: [UInt64] = []
++    var engine: [UInt64] = []
++
++    private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
++        guard engine.count == 5, start.engine.count == 5,
++              engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
++        func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
++        func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
++        let built = Int((Double(diff(3)) / dt).rounded())
++        let duplicates = Int((Double(diff(4)) / dt).rounded())
++        return "\nJIT \(built) blocks/s · \(duplicates) duplicate/s" +
++            "\nBuild \(ms(0)) · Lock \(ms(1)) · TLBI \(ms(2)) ms/s"
++    }
+ 
+     private func motion(since start: FrameSample, seconds dt: Double) -> String {
+         let names = ["Standard", "Shared code", "Grouped accesses", "Shared and grouped",
+-                     "Fast branches", "Fast branches + memory"]
++                     "Fast branches", "Fast branches + memory", "Parallel memory"]
+         let mode = names.indices.contains(translation) ? names[translation] : "Custom or unavailable"
+         let shown = presentations - start.presentations
+         let mac = frames - start.frames
+@@ -129,7 +141,7 @@
+ 
+     // Nearest-rank percentiles from distinct Mac swaps that actually reached
+     // the screen. The first gap starts inside this sample, never before it.
+-    static func spacing(after first: UInt64, through last: UInt64, read: (UInt64) -> UInt64) -> String {
++    static func spacing(after first: UInt64, through last: UInt64, label: String = "Frame gaps", read: (UInt64) -> UInt64) -> String {
+         guard last > first, last - first >= 21, last - first <= 2048 else { return "" }
+         var previous = read(first + 1)
+         guard previous != 0 else { return "" }
+@@ -144,10 +156,11 @@
+         gaps.sort()
+         let p50 = Double(gaps[(gaps.count + 1) / 2 - 1]) / 1000
+         let p95 = Double(gaps[(95 * gaps.count + 99) / 100 - 1]) / 1000
+-        return String(format: "\nFrame gaps %.1f ms median · %.1f ms P95", p50, p95)
+-    }
+-
+-    func summary(since start: FrameSample, readStamp: ((UInt64) -> UInt64)? = nil) -> String {
++        return "\n\(label)" + String(format: " %.1f ms median · %.1f ms P95", p50, p95)
++    }
++
++    func summary(since start: FrameSample, readStamp: ((UInt64) -> UInt64)? = nil,
++                 readSwapStamp: ((UInt64) -> UInt64)? = nil) -> String {
+         let dt = time - start.time
+         guard dt >= 10, dt < 12, generation >= start.generation, reservedBytes >= start.reservedBytes,
+               frames >= start.frames, swaps >= start.swaps, presentations >= start.presentations,
+@@ -159,6 +172,7 @@
+             Int((Double(n &- old) / (dt * scale)).rounded())
+         }
+         let spacing = readStamp.map { Self.spacing(after: start.frames, through: frames, read: $0) } ?? ""
++        let macSpacing = readSwapStamp.map { Self.spacing(after: start.swaps, through: swaps, label: "Mac gaps", read: $0) } ?? ""
+         let cpu = appCPU > start.appCPU && start.appCPU > 0 ?
+             String(format: "\nApp CPU %.1f cores on average", Double(appCPU - start.appCPU) / (dt * 1e6)) : ""
+         let mib = (reservedBytes - start.reservedBytes) >> 20
+@@ -171,7 +185,32 @@
+             "\(rate(ticks, start.ticks)) Hz link · \(rate(presentations, start.presentations)) shown/s\n" +
+             "Encode \(ms) · GPU \(gpuMs) ms/s · \(waiting)% wait\n" +
+             "JIT flushes \(generation - start.generation) · +\(mib) MiB reserved · \(start.heat) → \(heat)" + cpu + spacing +
+-            motion(since: start, seconds: dt)
++            macSpacing + motion(since: start, seconds: dt) + engineSummary(since: start, seconds: dt)
++    }
++}
++
++/// Process totals only. Count active intervals and drop suspensions and counter resets.
++struct StartupHistory {
++    struct Point {
++        let cores: Double
++        let code: Double
++    }
++    var points: [Point] = []
++    var peak = 0.0
++    private var previous: (time: Double, cpu: UInt64, bytes: UInt64)?
++    mutating func take(time: Double, cpu: UInt64, bytes: UInt64) {
++        defer { previous = (time, cpu, bytes) }
++        guard let last = previous else { return }
++        let dt = time - last.time
++        guard dt >= 8, dt < 14, cpu >= last.cpu, last.cpu > 0, bytes >= last.bytes else {
++            points.removeAll(keepingCapacity: true)
++            return
++        }
++        let value = Double(cpu - last.cpu) / (dt * 1e6)
++        peak = max(peak, value)
++        let mb = Double(bytes - last.bytes) / (dt * 1048576)
++        if points.count >= 30 { points.removeFirst() }
++        points.append(Point(cores: value, code: mb))
+     }
+ }
+ 
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -37,10 +37,13 @@
+         // Set the complete profile on each boot so a return to Standard clears all switches.
+         // Explicit values from the user's henge-env.txt still take precedence.
+         let mode = d.integer(forKey: accessModeKey)
+-        let branches = mode == 4 || mode == 5
++        let branches = mode == 4 || mode == 5 || mode == 6
+         env["HV_JUMP_MODE"] = branches ? "2" : "0"
+         env["HV_SHARE_MISS"] = (branches || mode == 1 || mode == 3) ? "1" : "0"
+         env["HV_GROUPS"] = mode == 5 ? "3" : ((mode == 2 || mode == 3) ? "2" : "0")
++        if mode == 6 {
++            env["HV_GROUPS"] = "6"
++        }
+         let savedRefresh = d.integer(forKey: refreshKey)
+         let requestedHz = [30,60,120].contains(savedRefresh) ? savedRefresh : Device.maxDisplayRefreshHz
+         if [30, 120].contains(requestedHz) {
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -178,8 +178,9 @@
+                         Text("Shared and grouped").tag(3)
+                         Text("Fast branches").tag(4)
+                         Text("Fast branches + memory").tag(5)
+-                    }
+-                    Text("Experimental. Fast branches shares more code to save cache space. The memory option also groups nearby loads and stores. Changes apply after a full Mac shutdown and start. Choose Standard to undo.")
++                        Text("Parallel memory").tag(6)
++                    }
++                    Text("Experimental. Parallel memory reuses checked memory addresses. Switch back to Fast branches + memory for the previous behavior. Shut down the Mac fully before changing modes.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
+                         Text("512 MB").tag(512)
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -7,6 +7,7 @@
+ #include <sys/mman.h>
+ #include <sys/resource.h>
+ #include <mach/mach.h>
++#include <mach/mach_time.h>
+ #include "henge-vm.h"
+ 
+ #include <os/proc.h>
+@@ -410,13 +411,41 @@
+     pthread_rwlock_unlock(&api_lock);
+     return result;
+ }
+-/* Two reads per manual test. Total CPU across this process, including
++/* Process CPU time during a manual test or a session interval, including
+    host-side rendering and device work, distinct from macOS guest CPU. */
+ uint64_t henge_vm_app_cpu_us(void) {
+     struct rusage ru;
+     if (getrusage(RUSAGE_SELF, &ru)) return 0;
+     return ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000ull
+            + (uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec;
++}
++
++/* No synchronous stops or guest addresses. The monotonic counters are
++   reset by machine initialization only. Counts are summed wall times
++   across workers, including any preemption, not thread CPU times. */
++int henge_vm_engine_times(uint64_t *out, int capacity, int enable) {
++    if (!lock_running()) return 0;
++    HvMachine *m = hv_vm_machine();
++    int ok = out && capacity >= 5;
++    __atomic_store_n(&m->timing_active, ok && enable, __ATOMIC_RELAXED);
++    if (ok) {
++        for (int i = 0; i < 5; ++i) out[i] = 0;
++        for (int i = 0; i < m->ncpus && i < HV_MAX_CPUS; ++i) {
++            HvPerCpu *p = &m->percpu[i];
++            out[0] += __atomic_load_n(&p->build_ticks, __ATOMIC_RELAXED);
++            out[1] += __atomic_load_n(&p->publish_ticks, __ATOMIC_RELAXED);
++            out[2] += __atomic_load_n(&p->invalidation_ticks, __ATOMIC_RELAXED);
++            out[3] += __atomic_load_n(&p->compiled, __ATOMIC_RELAXED);
++            out[4] += __atomic_load_n(&p->contested, __ATOMIC_RELAXED);
++        }
++        mach_timebase_info_data_t tb;
++        if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.denom) ok = 0;
++        else for (int j = 0; j < 3; ++j)
++            out[j] = (uint64_t)((__uint128_t)out[j] * tb.numer / tb.denom / 1000);
++        if (!ok) __atomic_store_n(&m->timing_active, 0, __ATOMIC_RELAXED);
++    }
++    pthread_rwlock_unlock(&api_lock);
++    return ok ? 5 : 0;
+ }
+ 
+ /* Sample just twice during a measurement. Borrow only the existing CPU
+@@ -448,6 +477,7 @@
+     int mode = -1;
+     if (branch == 0 && (groups == 0 || groups == 2)) mode = groups + !!shared;
+     if (branch == 2 && shared && (groups == 0 || groups == 3)) mode = groups ? 5 : 4;
++    if (branch == 2 && shared && groups == 6 && hv_knob[HV_K_SYNCWAIT] == 2) mode = 6;
+     pthread_rwlock_unlock(&api_lock);
+     return mode;
+ }
+diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -125,6 +125,8 @@
+ uint64_t henge_vm_elapsed_timers(void);
+ int henge_vm_active_translation(void);
+ int henge_vm_vcpu_times(uint64_t *times, int capacity);
++int henge_vm_engine_times(uint64_t *out, int capacity, int enable);
++uint64_t henge_vm_swap_stamp(uint64_t number);
+ /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
+    finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch
+    sample's own clock in ms, so the guest computes finger speed from real sample timing. */
