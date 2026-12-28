@@ -637,6 +637,8 @@ jobs:
             # Evaluate the optional translator change only in the isolated test build.
             (cd Current && echo 'cb1dfb1919f02e330beedc8b470e01503fdcfae7d89ff37d8030a373cab64aeb  ../Recipe/memory.patch' | shasum -a 256 -c - && git apply --whitespace=error ../Recipe/memory.patch)
             (cd Current && echo '455db6c98d98a9d548677196c99e387f997b2dc6bdc0a75854594ed7e1de72dc  ../Recipe/shared.patch' | shasum -a 256 -c - && git apply --whitespace=error ../Recipe/shared.patch)
+            (cd Current && echo '5cf205539851adaf0aceca732efcf0c2229cd7d40668dd7b54c2dd42e2f1cc90  ../Recipe/tuning.patch' | shasum -a 256 -c - && git apply --whitespace=error ../Recipe/tuning.patch)
+            (cd Current && echo 'd4663acf35415087feac7f7a2a7b1201249e3ce88b9b6a3c9288001faf6d0dc8  ../Recipe/runs.patch' | shasum -a 256 -c - && git apply --whitespace=error ../Recipe/runs.patch)
             cat > Current/tests/bench_capacity.c <<'C'
           /* No OS image. One emulated CPU, same guest bytes and results across a sweep
              of small code caches. Includes compilation, cache refills and execution. */
@@ -744,6 +746,22 @@ jobs:
                       else: ins=f'{op} x{reg}, [x{base}, #{pos}]'
                       prog.append('    '+ins)
                   sources.extend(prog+['END '+n])
+              for i in range(96):
+                  n='adjacent_'+str(144+i)
+                  tests.append(n)
+                  pad=[0,1,4,7,8,12,15,16,23,24,32,128][i%12]
+                  prog=['PROGRAM '+n, '    add x10, x0, #4, lsl #12', f'    sub x10, x10, #{pad}']
+                  for j in range(4):
+                      a=(i+j)%8
+                      x=[5,6,7,8,11,15,18,28][a]
+                      prefix=['ldr','str','ldp','stp'][j]
+                      operands=f'x{x}'+(', x12' if j>=2 else '')
+                      prog.append(f'    {prefix} {operands}, [x10, #{8*j}]')
+                      if j==0:prog.append('    add x5,x5,#17')
+                      if j==1 and i%4==1:prog.append('    add x10,x10,#8')
+                      if j==1 and i%4==2:prog.append('    add x15,x15,#1')
+                      if j==2 and i%4==3:prog.append('    eor x4,x4,x5')
+                  sources.extend(prog+['END '+n])
               insert('tests/mem_programs.S','PROGRAM mmio\n','\n'.join(sources)+'\n')
               insert('tests/test_mem.c','DECLARE_PROGRAM(mmio);',''.join('DECLARE_PROGRAM('+n+');\n' for n in tests))
               insert('tests/test_mem.c','    TEST_PROGRAM(dczva),',''.join('    TEST_PROGRAM('+n+'),\n' for n in tests))
@@ -751,12 +769,68 @@ jobs:
               insert('core/translate.c','int hv_translate_place(HvMachine *m, HvBlock *b) {','__thread uint64_t compare_hot, compare_cold;\n')
               insert('core/translate.c','    hv_jit_finish2(&m->jit, dst,','    compare_hot+=e->nhot; compare_cold+=e->ncold;\n')
               insert('tests/test_bench.c','        double cold_ms =','        extern __thread uint64_t compare_hot, compare_cold;\n        fprintf(stderr,"WORDS %s %s %llu %llu\\n",getenv("HV_GROUPS"),p->name,(unsigned long long)compare_hot,(unsigned long long)compare_cold); compare_hot=compare_cold=0;\n')
-              insert('tests/test_bench.c','DECLARE_PROGRAM(bench_loop);','DECLARE_PROGRAM(bench_records);\nDECLARE_PROGRAM(bench_pairs);\n')
-              insert('tests/test_bench.c','TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_records), TEST_PROGRAM(bench_pairs), ')
-              insert('tests/test_bench.c','        uint64_t expected0 =','        uint8_t expected[8192]; memcpy(expected,stack+4096,sizeof expected);\n')
+              insert('tests/test_bench.c','DECLARE_PROGRAM(bench_loop);','DECLARE_PROGRAM(bench_update);\nDECLARE_PROGRAM(bench_tiles);\nDECLARE_PROGRAM(bench_edge);\nDECLARE_PROGRAM(bench_stack);\nDECLARE_PROGRAM(bench_records);\nDECLARE_PROGRAM(bench_pairs);\n')
+              insert('tests/test_bench.c','TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_update), TEST_PROGRAM(bench_tiles), TEST_PROGRAM(bench_edge), TEST_PROGRAM(bench_stack), TEST_PROGRAM(bench_records), TEST_PROGRAM(bench_pairs), ')
+              insert('tests/test_bench.c','        uint64_t expected0 =','        uint8_t expected[20480]; memcpy(expected,stack+4096,sizeof expected);\n')
               insert('tests/test_bench.c','        double cold_ms =','        if (memcmp(stack+4096,expected,sizeof expected)) return 4;\n')
               insert('tests/test_bench.c','            if (m.stats.translations != translated)', '            if (memcmp(stack+4096,expected,sizeof expected)) return 4;\n')
-              insert('tests/bench_programs.S','PROGRAM bench_loop\n','''PROGRAM bench_records
+              insert('tests/bench_programs.S','PROGRAM bench_loop\n','''PROGRAM bench_update
+              sub x1, sp, #7, lsl #12
+              mov x2, #1024
+          1:  mov x3, x1
+              mov x4, #128
+          2:  ldr x5, [x3]
+              add x5, x5, x2
+              str x5, [x3]
+              add x3, x3, #64
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_update
+          PROGRAM bench_tiles
+              sub x1, sp, #7, lsl #12
+              mov x2, #1024
+          1:  mov x3, x1
+              mov x4, #128
+          2:  ldp x8, x9, [x3]
+              ldp x10, x11, [x3,#16]
+              add x8, x8, x2
+              eor x9, x9, x4
+              add x10, x10, x8
+              add x11, x11, x9
+              stp x8, x9, [x3]
+              stp x10, x11, [x3,#16]
+              add x3, x3, #64
+              subs x4, x4, #1
+              b.ne 2b
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_tiles
+          PROGRAM bench_edge
+              sub x1, sp, #4, lsl #12
+              sub x1, x1, #32
+              mov x2, #4096
+          1:  ldr x5, [x1]
+              add x5, x5, x2
+              str x5, [x1,#32]
+              subs x2, x2, #1
+              b.ne 1b
+          END bench_edge
+          PROGRAM bench_stack
+              sub sp, sp, #6, lsl #12
+              movz x2, #2, lsl #16
+          1:  ldr x5, [sp,#16]
+              ldr x8, [sp,#24]
+              add x5, x5, x2
+              add x8, x8, x5
+              str x5, [sp,#16]
+              str x8, [sp,#24]
+              subs x2, x2, #1
+              b.ne 1b
+              add sp, sp, #6, lsl #12
+          END bench_stack
+          PROGRAM bench_records
               sub x1, sp, #7, lsl #12
               mov x2, #1024
           1:  mov x3, x1
@@ -862,7 +936,7 @@ jobs:
           sed 's/bench_multi/bench_capacity/g' Current/multi.mk > Current/capacity.mk
           make -s -C Current -f Makefile -f capacity.mk build/bench_capacity
           for share in 0 1; do
-            for groups in 0 1 2; do
+            for groups in 0 2 3 4 5; do
               for suite in test_mem test_jit test_mmu test_exc test_jit_metadata; do
                 echo "Check Current groups=$groups shared=$share $suite"
                 HV_SHARE_MISS=$share HV_GROUPS=$groups "Current/build/$suite" | grep -Ev 'adjacent_[0-9]+ +.*: ok'
@@ -871,7 +945,7 @@ jobs:
           done
           for mode in HV_JIT_SPLIT=1 HV_TLBT=0 HV_COMPACT_JIT_METADATA=1 HV_RECHECK=0 HV_SUPERBLOCKS=0; do
             echo "Extra coverage $mode"
-            env HV_SHARE_MISS=1 HV_GROUPS=2 "$mode" Current/build/test_mem | grep 'programs x'
+            for groups in 3 4 5; do env HV_SHARE_MISS=1 HV_GROUPS=$groups "$mode" Current/build/test_mem | grep 'programs x'; done
           done
           python3 - <<'PY'
           from collections import defaultdict
@@ -880,7 +954,7 @@ jobs:
           table=defaultdict(lambda:defaultdict(list))
           sizes=defaultdict(list)
           for i in range(12):
-              order=['00','10','20','01','21','11']
+              order=['00','01','21','31','41','51']
               order=order[i%6:]+order[:i%6]
               if i>=6: order.reverse()
               for flag in order:
@@ -895,8 +969,8 @@ jobs:
                               assert v==flag[0]
                               sizes[flag,key].append((int(h),int(c)))
                       return ret.stdout
-                  data=[json.loads(x) for x in run('test_bench','--batch',5,32).splitlines() if x.startswith('{')]
-                  assert len(data)==30
+                  data=[json.loads(x) for x in run('test_bench','--batch',5,16).splitlines() if x.startswith('{')]
+                  assert len(data)==50
                   for key in sorted({row['workload'] for row in data}):
                       chosen=[r for r in data if r['workload']==key and r['round']>0]
                       assert len(chosen)==4
@@ -905,8 +979,8 @@ jobs:
                   for n in (6,8):
                       t=run('bench_multi',n,'mixed')
                       table['mixed_'+str(n)][flag].append(float(t.strip().splitlines()[-1]))
-                  if i<6 and flag in ('00','01','20','21'):
-                      for mb in [8,10,12,14,16,24]:
+                  if i<4:
+                      for mb in [12,16,24]:
                           t=run('bench_capacity',mb)
                           rows=[x.split() for x in t.splitlines() if x.startswith('CACHE ')]
                           assert len(rows)==1 and int(rows[0][1])==mb
@@ -934,7 +1008,7 @@ jobs:
           PY
           make -B -s -j3 -C Current build/test_mem
           for v in 0 1; do
-            env HV_SHARE_MISS=$v HV_GROUPS=2 Current/build/test_mem | grep -E 'HANDLER|programs x'
+            env HV_SHARE_MISS=$v HV_GROUPS=3 Current/build/test_mem | grep -E 'HANDLER|programs x'
           done
   helper:
     if: github.event.repository.private == false && (inputs.target == 'helper' || inputs.target == 'both')

@@ -1,0 +1,130 @@
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-28. Checked short runs of memory operations. */
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+@@ -79,7 +80,7 @@
+ #define GROUP_INSNS 48    /* and instructions */
+ typedef struct {
+     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
+-    uint8_t store, base, slot, live;
++    uint8_t store, base, slot, live, local;
+     uint16_t first, last, end, accesses;
+     uint32_t copy_at;
+ } Group;
+@@ -602,6 +603,7 @@
+     uint32_t fields = hv_gpr_fields(insn);
+     if (!fields) {
+         put(e, insn);
++        if (e->a_group && e->grp[e->a_group - 1].local) e->u_live = e->u_prev;
+         return;
+     }
+     int stolen[4] = {-1, -1, -1, -1}; /* per field: the guest register to rename, or -1 */
+@@ -618,6 +620,7 @@
+     }
+     if (!any) {
+         put(e, insn);
++        if (e->a_group && e->grp[e->a_group - 1].local) e->u_live = e->u_prev;
+         return;
+     }
+     /* One scratch per distinct stolen register; x6, x7 and x15 use their own host register. */
+@@ -1041,7 +1044,7 @@
+         put(e, CBNZ_X(U));
+         put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+         put(e, LDR_X(U, T, gtlb + 24));
+-        put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
++        if (!grp->local) put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
+         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
+     } else if (role == 2) {
+         int held = e->u_prev == grp->slot + 1 && U == 15;
+@@ -1052,6 +1055,9 @@
+         if (held && A == 6 && op.mode == HV_ADDR_OFFSET && e->a_group == (int)(grp - e->grp) + 1) {
+             bias = e->a_bias;
+         } else {
++            /* A local run never saved a spill slot. Reject this translation and
++               retry the entire block plain if the emitter ever loses x6. */
++            if (grp->local) e->overflow = 1;
+             if (!held) put(e, LDR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
+             put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0));
+         }
+@@ -1071,7 +1077,9 @@
+     } else if (literal) {
+         put_lit(e, A, pc + op.imm);
+     } else {
+-        if (base_stolen) {
++        int sp_imm = hv_knob[HV_K_GROUPS] >= 3 && sp_base && op.imm != 0 &&
++                     (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE);
++        if (base_stolen && !sp_imm) {
+             put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
+             base = A;
+         }
+@@ -1231,7 +1239,7 @@
+     /* Stand-ins for x18/x28 and writeback may have used U. */
+     if (role && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET) {
+         e->u_live = grp->slot + 1;
+-        e->a_group = hv_knob[HV_K_GROUPS] == 2 && A == 6 && T == 7 && !hv_knob[HV_K_TEST3] ? (int)(grp - e->grp) + 1 : 0;
++        e->a_group = hv_knob[HV_K_GROUPS] >= 2 && A == 6 && T == 7 && !hv_knob[HV_K_TEST3] ? (int)(grp - e->grp) + 1 : 0;
+         e->a_bias = bias;
+     }
+ }
+@@ -1895,6 +1903,30 @@
+            (op->rn == 31 || !is_stolen(op->rn)) && op->bytes <= 64;
+ }
+ 
++/* Keep a small, checked, single-base run in registers only. No writeback,
++   other memory, helpers, stolen-register arithmetic or changes of base.
++   plan_groups has already tracked the base through the last instruction.
++   If the range crosses a page, the existing group guard rejects it. */
++static int register_run(Emit *e, uint32_t k, const uint32_t *code) {
++    const Group *g = &e->grp[k];
++    if (hv_knob[HV_K_TEST3] || g->hi - g->lo > 256 || g->last - g->first + 1 > 2 * g->accesses) return 0;
++    for (uint32_t i = g->first; i <= g->last; ++i) {
++        uint32_t word = code[i];
++        if (e->gid[i] == (int)k) {
++            HvMemOp op;
++            if (hv_mem_decode(word, &op) || op.mode != HV_ADDR_OFFSET || !group_op(&op) || op.rn != g->base)
++                return 0;
++            if (i != g->last && !op.vec && op.kind == HV_MEM_PAIR && is_stolen(op.rt2)) return 0;
++        } else {
++            if (hv_classify(word) != HV_INSN_COPY) return 0;
++            uint32_t fields = hv_gpr_fields(word);
++            for (int f = 0; f < 4; ++f)
++                if ((fields & (1u << f)) && is_stolen(hv_field_reg(word, f))) return 0;
++        }
++    }
++    return 1;
++}
++
+ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
+     e->ngrp = 0;
+     memset(e->gid, -1, sizeof e->gid);
+@@ -1966,8 +1998,10 @@
+         if (g->last == g->first) continue;
+         /* Plain fallback copies cost space. Require at least three operations
+            and avoid copying long arithmetic runs between sparse accesses. */
+-        if (hv_knob[HV_K_GROUPS] == 2 &&
+-            (g->accesses < 3 || g->last - g->first + 1 > 4 * g->accesses)) continue;
++        int mode = hv_knob[HV_K_GROUPS];
++        g->local = mode >= 3 && register_run(e, k, code);
++        if (mode >= 2 && !g->local &&
++            (mode == 5 || g->accesses < 3 || g->last - g->first + 1 > 4 * g->accesses)) continue;
+         for (int s = 0; s < GROUP_SLOTS; s++)
+             if (slot_free[s] <= g->first) {
+                 g->slot = (uint8_t)s, g->live = 1;
+@@ -2006,7 +2040,12 @@
+             e->cur_pc = va + 4ull * i;
+             e->cur_i = i;
+             e->u_prev = e->u_live = 0;
+-            if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
++            /* A/B variant: put only the existing ordinary memory helpers in
++               the rare failure leg of a small local group. A fault still
++               uses that operation's PC and the original instruction word. */
++            if (hv_knob[HV_K_GROUPS] == 4 && g->local && e->gid[i] == (int)k)
++                put_helper(e, e->cur_pc, code[i], HV_OP_MEM);
++            else if (translate_one(e, code[i], va + 4ull * i)) return -1;
+         }
+         put(e, B_OP);
+         patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
