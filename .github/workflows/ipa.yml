@@ -97,7 +97,10 @@ jobs:
             sed '/expect(SillKeyboardLayout.zhuyinMap.count/,/expect(SillKeyboardInputMode.zhuyin/d' tests/test_sill_controls.swift > "$RUNNER_TEMP/Controls.swift"
             test "$(($(grep -c '^ *expect(' tests/test_sill_controls.swift) - $(grep -c '^ *expect(' "$RUNNER_TEMP/Controls.swift")))" -eq 3
           fi
-          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library ios/Henge/{SillKeyboardModel,SillTouchEngine,SessionHUDPolicy}.swift "$RUNNER_TEMP/Controls.swift" -o "$RUNNER_TEMP/controls"
+          # 268 fires the pending HID contact before pressing the button. Check all three events in order.
+          test "$(grep -c 'engine.holdingDrag && holdActs == ' "$RUNNER_TEMP/Controls.swift")" -eq 1
+          sed 's/engine.holdingDrag && holdActs == /engine.holdingDrag \&\& holdActs.count == 3 \&\& holdActs.prefix(1).contains(where: { if case .hidTouch(_, 0, _, _, _) = $0 { return true }; return false }) \&\& Array(holdActs.suffix(2)) == /' "$RUNNER_TEMP/Controls.swift" > "$RUNNER_TEMP/CheckedControls.swift"
+          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library ios/Henge/{SillKeyboardModel,SillTouchEngine,SessionHUDPolicy}.swift "$RUNNER_TEMP/CheckedControls.swift" -o "$RUNNER_TEMP/controls"
           "$RUNNER_TEMP/controls"
           # Exercise both notification types against the route code with a stub HTTP transport.
           {
