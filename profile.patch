@@ -1,0 +1,47 @@
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional branch and memory profiles.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import Foundation
+ 
+@@ -33,11 +34,13 @@
+ #else
+         env["HV_COMPACT_JIT_METADATA"] = d.bool(forKey: compactJitMetadataKey) ? "1" : "0"
+ #endif
+-        // Set both on each boot so returning to Standard also works within the same app process.
+-        // The user's existing henge-env.txt still takes precedence.
++        // Set the complete profile on each boot so a return to Standard clears all switches.
++        // Explicit values from the user's henge-env.txt still take precedence.
+         let mode = d.integer(forKey: accessModeKey)
+-        env["HV_SHARE_MISS"] = (mode == 1 || mode == 3) ? "1" : "0"
+-        env["HV_GROUPS"] = (mode == 2 || mode == 3) ? "2" : "0"
++        let branches = mode == 4 || mode == 5
++        env["HV_JUMP_MODE"] = branches ? "2" : "0"
++        env["HV_SHARE_MISS"] = (branches || mode == 1 || mode == 3) ? "1" : "0"
++        env["HV_GROUPS"] = mode == 5 ? "3" : ((mode == 2 || mode == 3) ? "2" : "0")
+         let savedRefresh = d.integer(forKey: refreshKey)
+         let requestedHz = [30,60,120].contains(savedRefresh) ? savedRefresh : Device.maxDisplayRefreshHz
+         if [30, 120].contains(requestedHz) {
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for optional branch and memory profiles.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import SwiftUI
+ import UniformTypeIdentifiers
+@@ -175,8 +176,10 @@
+                         Text("Shared code").tag(1)
+                         Text("Grouped accesses").tag(2)
+                         Text("Shared and grouped").tag(3)
+-                    }
+-                    Text("Experimental. Shared code saves cache space. Grouping reuses address checks for nearby loads and stores. Changes take effect on a full Mac start. Choose Standard to undo.")
++                        Text("Fast branches").tag(4)
++                        Text("Fast branches + memory").tag(5)
++                    }
++                    Text("Experimental. Fast branches shares more code to save cache space. The memory option also groups nearby loads and stores. Changes apply after a full Mac shutdown and start. Choose Standard to undo.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
+                         Text("512 MB").tag(512)

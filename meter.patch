@@ -1,0 +1,190 @@
+diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-28 for the on-device motion test. */
+ /* Runs the guest's GPU commands on the host's Metal, on any Apple platform.
+    The guest driver serializes Metal calls: an exec names command buffers in a
+    task's memory, each a segment holding {tag, size} records, one per call, in
+@@ -29,12 +30,28 @@
+ uint64_t henge_vm_gpu_us(void) {
+     return atomic_load_explicit(&hv_gpu_us, memory_order_relaxed);
+ }
+-static void count_shown_swap(uint64_t serial) {
++/* Only presentation times, in memory. Display callbacks need no locks or
++   allocation. Publish the time before its ordinal. Ignore stale or unfinished
++   slots and let the caller skip the percentile rather than invent an interval. */
++enum { FRAME_STAMPS = 2048 };
++static struct { _Atomic uint64_t number, us; } frame_stamps[FRAME_STAMPS];
++uint64_t henge_vm_frame_stamp(uint64_t number) {
++    const unsigned i = (unsigned)(number % FRAME_STAMPS);
++    if (!number || atomic_load_explicit(&frame_stamps[i].number, memory_order_acquire) != number) return 0;
++    uint64_t us = atomic_load_explicit(&frame_stamps[i].us, memory_order_relaxed);
++    uint64_t current = atomic_load_explicit(&hv_content_frames, memory_order_relaxed);
++    return current >= number && current - number < FRAME_STAMPS ? us : 0;
++}
++static void count_shown_swap(uint64_t serial, double time) {
+     uint64_t prev = atomic_load_explicit(&hv_last_shown_swap, memory_order_relaxed);
+     while (serial > prev) {
+         if (atomic_compare_exchange_weak_explicit(&hv_last_shown_swap, &prev, serial,
+                                                   memory_order_relaxed, memory_order_relaxed)) {
+-            atomic_fetch_add_explicit(&hv_content_frames, 1, memory_order_relaxed);
++            uint64_t n = atomic_fetch_add_explicit(&hv_content_frames, 1, memory_order_relaxed) + 1;
++            const unsigned i = (unsigned)(n % FRAME_STAMPS);
++            uint64_t us = time > 0 && time < 1e12 ? (uint64_t)(time * 1e6 + 0.5) : 0;
++            atomic_store_explicit(&frame_stamps[i].us, us, memory_order_relaxed);
++            atomic_store_explicit(&frame_stamps[i].number, n, memory_order_release);
+             break;
+         }
+     }
+@@ -2798,9 +2815,10 @@
+         os_unfair_lock_lock(&screen_lock);
+         if (layer_generation == generation && layer == target) {
+             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+-                if (shown.presentedTime > 0) {
++                double time = shown.presentedTime;
++                if (time > 0) {
+                     atomic_fetch_add_explicit(&hv_shown,1,memory_order_relaxed);
+-                    count_shown_swap(swap_serial);
++                    count_shown_swap(swap_serial, time);
+                 }
+             }];
+             [cb presentDrawable:drawable];
+diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-28 for the on-device motion test. */
+ // Modified 2026-12-28 to leave display timing to macOS.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ /* The engine (HengeVM, ../host/vm.h) as the Swift side sees it. */
+@@ -126,6 +127,8 @@
+ uint64_t henge_vm_jit_reserved_bytes(void);
+ uint32_t henge_vm_jit_generation(void);
+ uint64_t henge_vm_content_frames(void);
++uint64_t henge_vm_frame_stamp(uint64_t number);
++uint64_t henge_vm_app_cpu_us(void);
+ uint64_t henge_vm_encode_us(void);
+ uint64_t henge_vm_gpu_us(void);
+ uint64_t henge_vm_guest_swaps(void);
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -1,9 +1,11 @@
++/* Modified 2026-12-28 for the on-device motion test. */
+ // Modified 2026-12-28 to leave display timing to macOS.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ #include "pvg_lite.h"
+ #include "share.h"
+ #include "net_slirp.h"
+ #include <sys/mman.h>
++#include <sys/resource.h>
+ #include "henge-vm.h"
+ 
+ #include <os/proc.h>
+@@ -407,6 +409,15 @@
+     pthread_rwlock_unlock(&api_lock);
+     return result;
+ }
++/* Two reads per manual test. Total CPU across this process, including
++   host-side rendering and device work, distinct from macOS guest CPU. */
++uint64_t henge_vm_app_cpu_us(void) {
++    struct rusage ru;
++    if (getrusage(RUSAGE_SELF, &ru)) return 0;
++    return ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000ull
++           + (uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec;
++}
++
+ uint32_t henge_vm_jit_generation(void) {
+     pthread_rwlock_rdlock(&api_lock);
+     uint32_t result = state == 1 ? __atomic_load_n(&hv_vm_machine()->jit_gen, __ATOMIC_RELAXED) : 0;
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for the on-device motion test.
+ // Modified 2026-12-28 to leave display timing to macOS.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import SwiftUI
+@@ -92,14 +93,41 @@
+ 
+     var reservedBytes: UInt64 = 0
+ 
+-    func summary(since start: FrameSample) -> String {
++    var appCPU: UInt64 = 0
++
++    // Nearest-rank percentiles from distinct Mac swaps that actually reached
++    // the screen. The first gap starts inside this sample, never before it.
++    static func spacing(after first: UInt64, through last: UInt64, read: (UInt64) -> UInt64) -> String {
++        guard last > first, last - first >= 21, last - first <= 2048 else { return "" }
++        var previous = read(first + 1)
++        guard previous != 0 else { return "" }
++        var gaps = [UInt64]()
++        gaps.reserveCapacity(Int(last - first - 1))
++        for index in (first + 2)...last {
++            let next = read(index)
++            guard next > previous, next - previous <= 12_000_000 else { return "" }
++            gaps.append(next - previous)
++            previous = next
++        }
++        gaps.sort()
++        let p50 = Double(gaps[(gaps.count + 1) / 2 - 1]) / 1000
++        let p95 = Double(gaps[(95 * gaps.count + 99) / 100 - 1]) / 1000
++        return String(format: "\nFrame gaps %.1f ms median · %.1f ms P95", p50, p95)
++    }
++
++    func summary(since start: FrameSample, readStamp: ((UInt64) -> UInt64)? = nil) -> String {
+         let dt = time - start.time
+-        guard dt >= 10, dt < 12, generation >= start.generation, reservedBytes >= start.reservedBytes else {
++        guard dt >= 10, dt < 12, generation >= start.generation, reservedBytes >= start.reservedBytes,
++              frames >= start.frames, swaps >= start.swaps, presentations >= start.presentations,
++              ticks >= start.ticks, wait >= start.wait, encode >= start.encode, gpu >= start.gpu else {
+             return "Measurement interrupted. Run again while the Mac is active."
+         }
+         func rate(_ n: UInt64, _ old: UInt64, _ scale: Double = 1) -> Int {
+             Int((Double(n &- old) / (dt * scale)).rounded())
+         }
++        let spacing = readStamp.map { Self.spacing(after: start.frames, through: frames, read: $0) } ?? ""
++        let cpu = appCPU > start.appCPU && start.appCPU > 0 ?
++            String(format: "\nApp CPU %.1f cores on average", Double(appCPU - start.appCPU) / (dt * 1e6)) : ""
+         let mib = (reservedBytes - start.reservedBytes) >> 20
+         let fresh = rate(frames, start.frames)
+         let source = rate(swaps, start.swaps)
+@@ -109,7 +137,7 @@
+         return "\(fresh) fresh FPS · \(source) Mac swaps/s\n" +
+             "\(rate(ticks, start.ticks)) Hz link · \(rate(presentations, start.presentations)) shown/s\n" +
+             "Encode \(ms) · GPU \(gpuMs) ms/s · \(waiting)% wait\n" +
+-            "JIT flushes \(generation - start.generation) · +\(mib) MiB reserved · \(start.heat) → \(heat)"
++            "JIT flushes \(generation - start.generation) · +\(mib) MiB reserved · \(start.heat) → \(heat)" + cpu + spacing
+     }
+ }
+ 
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -1,3 +1,4 @@
++// Modified 2026-12-28 for the on-device motion test.
+ // Modified 2026-12-28 to leave display timing to macOS.
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+ import SwiftUI
+@@ -816,7 +817,7 @@
+                     if !sampleReport.isEmpty {
+                         Text(sampleReport).monospacedDigit().font(.footnote)
+                     }
+-                    Text("After a 3-second lead-in, drag a Finder window continuously for 10 seconds. Reopen Details for the result. Only counters are sampled.")
++                    Text("After a 3-second lead-in, drag a Finder window continuously for 10 seconds. Reopen Details for the result. Only counters and frame times are sampled. App CPU includes all host work. P95 is the gap that 95% of measured intervals fit within.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     LabeledContent("Display link", value: "\(hostHz) Hz")
+                     LabeledContent("Mac display timing", value: "macOS")
+@@ -1255,9 +1256,9 @@
+                     let snap = FrameSample(time: sampled, ticks: ticks, swaps: swaps,
+                         frames: content, presentations: total, wait: waitUs, encode: encoded, gpu: gpu,
+                         generation: henge_vm_jit_generation(), heat: Self.thermalLabel(thermalState),
+-                        reservedBytes: henge_vm_jit_reserved_bytes())
++                        reservedBytes: henge_vm_jit_reserved_bytes(), appCPU: henge_vm_app_cpu_us())
+                     if let first = sampleStart {
+-                        sampleReport = snap.summary(since: first)
++                        sampleReport = snap.summary(since: first, readStamp: { henge_vm_frame_stamp($0) })
+                         sampleAfter = nil
+                         sampleStart = nil
+                     } else {

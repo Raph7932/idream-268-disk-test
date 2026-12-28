@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-277-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-278-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -87,6 +87,14 @@ jobs:
           git apply --whitespace=error ../Recipe/tuning.patch
           echo '03c81c4cd5932ac652caedd54194b3c0c585a40b758310e3bdd4aa916b93e1c8  ../Recipe/display.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/display.patch
+          echo 'd4663acf35415087feac7f7a2a7b1201249e3ce88b9b6a3c9288001faf6d0dc8  ../Recipe/runs.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/runs.patch
+          echo '603957882de2ea04b6d15839322e30ff6c29620ae59d64d204af5e02f351fbae  ../Recipe/jump.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/jump.patch
+          echo 'f9284849f35e47df00250550a287d02cc20862f9905071c82eb8b85b327f3a94  ../Recipe/meter.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/meter.patch
+          echo 'f4f30e46fac8d14279a93190aa48aaf607429975eab2a0682a10e9ae497c12fa  ../Recipe/profile.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/profile.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -302,6 +310,23 @@ jobs:
               precondition(result.contains(fragment))
           }
           precondition(first.summary(since: first).contains("interrupted"))
+          var beginCPU = first
+          var endCPU = last
+          beginCPU.appCPU = 10000
+          endCPU.appCPU = 45010000
+          let stats = endCPU.summary(since: beginCPU, readStamp: { $0 * 10000 })
+          precondition(stats.contains("4.5 cores") && stats.contains("10.0 ms P95"), stats)
+          let uneven = FrameSample.spacing(after: 0, through: 21, read: { i -> UInt64 in
+              if i <= 19 { return i * 10000 }
+              return 190000 + (i - 19) * 50000
+          })
+          precondition(uneven.contains("10.0 ms median") && uneven.contains("50.0 ms P95"), uneven)
+          precondition(FrameSample.spacing(after: 0, through: 20, read: { $0 }).isEmpty)
+          precondition(FrameSample.spacing(after: 0, through: 2049, read: { $0 }).isEmpty)
+          precondition(FrameSample.spacing(after: 1, through: 200, read: { $0 == 95 ? 0 : $0 }).isEmpty)
+          precondition(FrameSample.spacing(after: 1, through: 200, read: { _ in 11 }).isEmpty)
+          precondition(FrameSample.spacing(after: 1999, through: 3099, read: { $0 * 8400 }).contains("8.4 ms"))
+          print("PASS CPU, P95 and incomplete frame samples")
           print("PASS active refresh and frame sample checks")
           var startup = TouchStartup.waiting
           precondition(startup.receive(1, enabled: false) == .none)
@@ -329,8 +354,9 @@ jobs:
           let temp = FileManager.default.temporaryDirectory.appendingPathComponent(key)
           try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
           preferences.set(120, forKey: EngineTuning.refreshKey)
-          func check(_ groups: String, _ share: String) {
+          func check(_ groups: String, _ share: String, _ jumps: String = "0") {
               EngineTuning.apply(defaults: preferences, documents: temp)
+              precondition(String(cString: getenv("HV_JUMP_MODE")!) == jumps)
               precondition(String(cString: getenv("HV_GROUPS")!) == groups)
               precondition(String(cString: getenv("HV_SHARE_MISS")!) == share)
               precondition(String(cString: getenv("HV_HZ")!) == "120")
@@ -341,8 +367,13 @@ jobs:
               preferences.set(v, forKey: EngineTuning.accessModeKey)
               check(g,m)
           }
-          preferences.set(3, forKey: EngineTuning.accessModeKey)
-          try "HV_GROUPS=1\nHV_SHARE_MISS=0 # test\n".write(to: temp.appendingPathComponent("henge-env.txt"), atomically: true, encoding: .utf8)
+          for (v,g,m,j) in [(4,"0","1","2"), (5,"3","1","2"), (0,"0","0","0"), (4,"0","1","2"), (7,"0","0","0")] {
+              preferences.set(v, forKey: EngineTuning.accessModeKey)
+              check(g,m,j)
+          }
+          print("PASS opt-in branch profiles and same-process rollback")
+          preferences.set(5, forKey: EngineTuning.accessModeKey)
+          try "HV_GROUPS=1\nHV_JUMP_MODE=0\nHV_SHARE_MISS=0 # test\n".write(to: temp.appendingPathComponent("henge-env.txt"), atomically: true, encoding: .utf8)
           check("1","0")
           preferences.removePersistentDomain(forName: key)
           print("PASS memory defaults, four modes, rollback, unknown value and override")
@@ -351,7 +382,7 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 277' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 278' "$plist"
           done
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -374,6 +405,14 @@ jobs:
           git apply --whitespace=error ../Recipe/tuning.patch
           echo '03c81c4cd5932ac652caedd54194b3c0c585a40b758310e3bdd4aa916b93e1c8  ../Recipe/display.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/display.patch
+          echo 'd4663acf35415087feac7f7a2a7b1201249e3ce88b9b6a3c9288001faf6d0dc8  ../Recipe/runs.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/runs.patch
+          echo '603957882de2ea04b6d15839322e30ff6c29620ae59d64d204af5e02f351fbae  ../Recipe/jump.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/jump.patch
+          echo 'f9284849f35e47df00250550a287d02cc20862f9905071c82eb8b85b327f3a94  ../Recipe/meter.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/meter.patch
+          echo 'f4f30e46fac8d14279a93190aa48aaf607429975eab2a0682a10e9ae497c12fa  ../Recipe/profile.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/profile.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -411,6 +450,17 @@ jobs:
             env HV_JIT_SPLIT=1 HV_GROUPS=2 HV_SHARE_MISS=1 HV_SUPERBLOCKS=1 "build/$test"
           done
           echo "PASS four memory modes and split JIT"
+          for group in 0 3; do
+            for test in test_jit test_mem test_mmu test_exc test_jit_metadata; do
+              echo "Mode ${group}12 $test"
+              env HV_GROUPS="$group" HV_SHARE_MISS=1 HV_JUMP_MODE=2 HV_SUPERBLOCKS=1 "build/$test"
+            done
+            for test in test_mem test_mmu test_exc; do
+              echo "Split ${group}12 $test"
+              env HV_JIT_SPLIT=1 HV_GROUPS="$group" HV_SHARE_MISS=1 HV_JUMP_MODE=2 HV_SUPERBLOCKS=1 "build/$test"
+            done
+          done
+          echo "PASS fast branches with and without grouping including split JIT"
       - name: Compare warm loops and translation churn
         run: |
           set -euo pipefail
@@ -500,7 +550,7 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 277
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 278
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           xcrun lipo "$APP/Henge" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
