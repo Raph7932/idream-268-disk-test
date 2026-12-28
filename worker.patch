@@ -1,0 +1,119 @@
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -443,6 +443,34 @@
+     return v;
+ }
+ 
++/* Reservation is thread-local, validity is machine-local. The global
++   counter is a high water mark. Only slots explicitly written by
++   put_branch_exit can become reachable from executable code. A flush
++   stops all active CPUs, advances jit_gen and resets nslots together. */
++typedef struct {
++    uint64_t instance;
++    uint32_t gen, next, end;
++} SlotBatch;
++
++static inline uint32_t take_slot(HvMachine *m, SlotBatch *s, uint32_t size) {
++    uint32_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE);
++    if (s->instance == m->instance_id && s->gen == gen && s->next < s->end)
++        return s->next++;
++    uint32_t first = __atomic_load_n(&m->nslots, __ATOMIC_RELAXED);
++    uint32_t end;
++    do {
++        if (first >= m->max_slots) return ~0u;
++        uint32_t available = m->max_slots - first;
++        end = first + (size < available ? size : available);
++    } while (!__atomic_compare_exchange_n(&m->nslots, &first, end, 0,
++                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED));
++    s->instance = m->instance_id;
++    s->gen = gen;
++    s->next = first + 1;
++    s->end = end;
++    return first;
++}
++
+ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
+     int check = !(plain && (target > e->cur_pc || plain == 2) && !check_exits_always());
+     int p0 = e->in_cold;
+@@ -451,7 +479,12 @@
+     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
+     uint64_t xa = same_page ? 0 : cross_addend(e, target);
+     if (same_page || xa) {
+-        slot_index = __atomic_fetch_add(&e->m->nslots, 1, __ATOMIC_RELAXED); /* translations run in parallel */
++        if (hv_knob[HV_K_GROUPS] == 7) {
++            static __thread SlotBatch range;
++            slot_index = take_slot(e->m, &range, 32);
++        } else {
++            slot_index = __atomic_fetch_add(&e->m->nslots, 1, __ATOMIC_RELAXED); /* translations run in parallel */
++        }
+         if (slot_index >= e->m->max_slots) slot_index = ~0u; /* out of slots until the next flush: no chaining */
+     }
+     if (slot_index == ~0u) {
+@@ -2086,7 +2119,7 @@
+         /* Short interleaved runs only pay off for dense transfers.
+            Keep the existing plain path for sparse arithmetic and helpers.
+            Single-base local runs already prove their arithmetic safe. */
+-        if (short_pair && mode == 6 && !g->local) {
++        if (short_pair && (mode == 6 || mode == 7) && !g->local) {
+             for (uint32_t i = g->first + 1; i < g->last; ++i)
+                 if (e->gid[i] < 0) { short_pair = 0; break; }
+         }
+diff --git a/ios/Henge/EngineTuning.swift b/ios/Henge/EngineTuning.swift
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -37,12 +37,12 @@
+         // Set the complete profile on each boot so a return to Standard clears all switches.
+         // Explicit values from the user's henge-env.txt still take precedence.
+         let mode = d.integer(forKey: accessModeKey)
+-        let branches = mode == 4 || mode == 5 || mode == 6
++        let branches = mode == 4 || mode == 5 || mode == 6 || mode == 7
+         env["HV_JUMP_MODE"] = branches ? "2" : "0"
+         env["HV_SHARE_MISS"] = (branches || mode == 1 || mode == 3) ? "1" : "0"
+         env["HV_GROUPS"] = mode == 5 ? "3" : ((mode == 2 || mode == 3) ? "2" : "0")
+-        if mode == 6 {
+-            env["HV_GROUPS"] = "6"
++        if mode == 6 || mode == 7 {
++            env["HV_GROUPS"] = String(mode)
+         }
+         let savedRefresh = d.integer(forKey: refreshKey)
+         let requestedHz = [30,60,120].contains(savedRefresh) ? savedRefresh : Device.maxDisplayRefreshHz
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -114,7 +114,7 @@
+ 
+     private func motion(since start: FrameSample, seconds dt: Double) -> String {
+         let names = ["Standard", "Shared code", "Grouped accesses", "Shared and grouped",
+-                     "Fast branches", "Fast branches + memory", "Parallel memory"]
++                     "Fast branches", "Fast branches + memory", "Parallel memory", "Parallel + startup"]
+         let mode = names.indices.contains(translation) ? names[translation] : "Custom or unavailable"
+         let shown = presentations - start.presentations
+         let mac = frames - start.frames
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -179,8 +179,9 @@
+                         Text("Fast branches").tag(4)
+                         Text("Fast branches + memory").tag(5)
+                         Text("Parallel memory").tag(6)
+-                    }
+-                    Text("Experimental. Parallel memory reuses checked memory addresses. Switch back to Fast branches + memory for the previous behavior. Shut down the Mac fully before changing modes.")
++                        Text("Parallel + startup").tag(7)
++                    }
++                    Text("Parallel + startup tests smaller batches of work per CPU and skips duplicate code. Parallel memory keeps the previous approach. Fully shut down the Mac before changing modes.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
+                         Text("512 MB").tag(512)
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -477,7 +477,7 @@
+     int mode = -1;
+     if (branch == 0 && (groups == 0 || groups == 2)) mode = groups + !!shared;
+     if (branch == 2 && shared && (groups == 0 || groups == 3)) mode = groups ? 5 : 4;
+-    if (branch == 2 && shared && groups == 6 && hv_knob[HV_K_SYNCWAIT] == 2) mode = 6;
++    if (branch == 2 && shared && (groups == 6 || groups == 7) && hv_knob[HV_K_SYNCWAIT] == 2) mode = groups;
+     pthread_rwlock_unlock(&api_lock);
+     return mode;
+ }

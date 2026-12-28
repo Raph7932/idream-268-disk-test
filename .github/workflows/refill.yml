@@ -1,5 +1,5 @@
 # GPL-3.0. Generated workloads only, no guest image or personal data.
-name: Audit chainable direct branches and CPU cost against build 280
+name: Compare the selected opt-in startup path with unchanged 280
 on:
   workflow_dispatch:
 permissions:
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-15]
+        os: [ubuntu-24.04-arm, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -69,8 +69,16 @@ jobs:
           echo '6a52ef95737b878a02e1761e46e61612843554c16bc1b79d5a84508d8dbb604b  Current/core/machine.c' | shasum -a 256 -c -
           echo 'cf9e2282a2eecd8b9e6eb5e951c9ae2788f9cdb60bd06105eb5f9c48118cd199  Current/host/enter.S' | shasum -a 256 -c -
           cp -R Current/. Earlier/
-          echo 'ba0e867b770195b3cec2429ae85a71369e50f142e4e09494bb985d7638fb34e9  Recipe/refill.patch' | shasum -a 256 -c -
-          (cd Current && git apply --whitespace=error ../Recipe/refill.patch)
+          echo '820ee8bf7e13b9a685355ac9d9976a3f2e5ed130fbe675f35b5771ab0fbfd55b  Recipe/worker.patch' | shasum -a 256 -c -
+          (cd Current && git apply --whitespace=error ../Recipe/worker.patch)
+          echo 'ef37fbd1df0fbbbb862ff9639ee65e7cd9d92bd5edf5a331d26dc4eba51878c7  Current/core/translate.c' | shasum -a 256 -c -
+          echo 'cd09c1258ed3076a4759db01e28b7d88abc10d94ab3aef333e4be4ad9abe457b  Current/core/dispatch.c' | shasum -a 256 -c -
+          echo '6a52ef95737b878a02e1761e46e61612843554c16bc1b79d5a84508d8dbb604b  Current/core/machine.c' | shasum -a 256 -c -
+          echo '00eca5bebb5fd7d3a6fe06ed05981199874350246ee3237e4d65807d91c7b671  Current/core/machine.h' | shasum -a 256 -c -
+          echo 'c953ff2918964d2785cca6eb32741c6e78de40960748603ac143f64692454c61  Current/ios/Henge/EngineTuning.swift' | shasum -a 256 -c -
+          echo 'bece47f0c998709cedf97f8e01eb384dbb59641777bff7dd69494bf769a72436  Current/ios/Henge/SettingsView.swift' | shasum -a 256 -c -
+          echo '2f1ad15755cbe256f3be4bc3cf7508fa7f947d9af89ba83c76a1e52ec73f3b7f  Current/ios/Henge/BootDisplay.swift' | shasum -a 256 -c -
+          echo '53675ec3f7e41251c8341d687505f44c82d19af155ffaa6777c79d46f00d5783  Current/ios/Henge/Native/henge-vm.c' | shasum -a 256 -c -
       - name: Create a mixed workload and a cold translation workload
         run: |
           set -euo pipefail
@@ -119,6 +127,7 @@ jobs:
           int main(int argc, char **argv) {
               int n = argc >= 2 ? atoi(argv[1]) : 0;
               mixed = argc == 3 && !strcmp(argv[2], "mixed");
+              int direct = getenv("USE_DIRECT") != NULL;
               if (n < 1 || n > HV_MAX_CPUS || hv_machine_init(&m, 16 << 20)) return 2;
               size_t bytes = blocks * 32;
               uint32_t *p = aligned_alloc(16384, bytes);
@@ -134,6 +143,18 @@ jobs:
                      visit all 4096 code blocks in a nonadjacent permutation. */
                   for (int i = 0; i < blocks; i++) {
                       uint32_t *b = p + i * 8;
+                      if (!direct) {
+                          int next = (i * 109 + 123) & (blocks - 1);
+                          uint32_t words = (uint32_t)((next - i) * 8 - 3);
+                          b[0]=0xf9400085;
+                          b[1]=0x8b0000a5;
+                          b[2]=0xf9000085;
+                          b[3]=0x10000001 | ((words & 0x7ffff) << 5);
+                          b[4]=0xf1000400;
+                          b[5]=0x9a821023;
+                          b[6]=0xd61f0060;
+                          continue;
+                      }
                       int j = (i * 109 + 123) & 511;
                       int next = j ? (i & ~511) | j : ((i + 512) & ~511) & (blocks - 1);
                       uint32_t words = (uint32_t)((next - i) * 8 - 4);
@@ -185,7 +206,7 @@ jobs:
               for (unsigned k=0;k<m.nslots && k<m.max_slots;k++)
                   linked += m.slots[k] != 0;
               printf("cost %.4f %u %u\n",cpu_ms,m.nslots,linked);
-              if (m.nslots < blocks*9/10 || m.nslots > m.max_slots || linked < blocks*8/10) return 34;
+              if (direct && (m.nslots < blocks*9/10 || m.nslots > m.max_slots || linked < blocks*8/10)) return 34;
               printf("%.4f\n", elapsed);
               if (getenv("AUDIT_BLOCKS")) {
                   unsigned char *used = calloc((size_t)m.nblocks,1);
@@ -253,6 +274,7 @@ jobs:
           int main(int argc, char **argv) {
               int n = argc >= 2 ? atoi(argv[1]) : 0;
               mixed = argc == 3 && !strcmp(argv[2], "mixed");
+              int direct = getenv("USE_DIRECT") != NULL;
               if (n < 1 || n > HV_MAX_CPUS || hv_machine_init(&m, 128 << 20)) return 2;
               size_t bytes = blocks * 32;
               uint32_t *p = aligned_alloc(16384, bytes);
@@ -268,6 +290,18 @@ jobs:
                      visit all 32768 code blocks in a nonadjacent permutation. */
                   for (int i = 0; i < blocks; i++) {
                       uint32_t *b = p + i * 8;
+                      if (!direct) {
+                          int next = (i * 109 + 123) & (blocks - 1);
+                          uint32_t words = (uint32_t)((next - i) * 8 - 3);
+                          b[0]=0xf9400085;
+                          b[1]=0x8b0000a5;
+                          b[2]=0xf9000085;
+                          b[3]=0x10000001 | ((words & 0x7ffff) << 5);
+                          b[4]=0xf1000400;
+                          b[5]=0x9a821023;
+                          b[6]=0xd61f0060;
+                          continue;
+                      }
                       int j = (i * 109 + 123) & 511;
                       int next = j ? (i & ~511) | j : ((i + 512) & ~511) & (blocks - 1);
                       uint32_t words = (uint32_t)((next - i) * 8 - 4);
@@ -319,7 +353,7 @@ jobs:
               for (unsigned k=0;k<m.nslots && k<m.max_slots;k++)
                   linked += m.slots[k] != 0;
               printf("cost %.4f %u %u\n",cpu_ms,m.nslots,linked);
-              if (m.nslots < blocks*9/10 || m.nslots > m.max_slots || linked < blocks*8/10) return 34;
+              if (direct && (m.nslots < blocks*9/10 || m.nslots > m.max_slots || linked < blocks*8/10)) return 34;
               printf("count %d %zu\n", (int)m.nblocks, m.jit.used * 4); printf("%.4f\n", elapsed);
               if (getenv("AUDIT_BLOCKS")) {
                   unsigned char *used = calloc((size_t)m.nblocks,1);
@@ -698,9 +732,8 @@ jobs:
           set -euo pipefail
           ulimit -s 65520
           export HV_SUPERBLOCKS=1 HV_JUMP_MODE=2 HV_SHARE_MISS=1
-          export HV_GROUPS=6
-          for mode in 1 4 5; do
-            export COMPARE_PUBLISH="$mode"
+          for mode in 6 7; do
+            export HV_GROUPS="$mode"
             build=Current
             for setting in HV_JIT_SPLIT=1 HV_JIT_CAP=0 HV_TLBT=0 HV_COMPACT_JIT_METADATA=1 HV_RECHECK=0 HV_SUPERBLOCKS=0; do
               for suite in test_mem test_mmu test_exc; do
@@ -841,37 +874,125 @@ jobs:
           set -euo pipefail
           ulimit -s 65520
           export HV_SUPERBLOCKS=1 HV_GROUPS=6 HV_JIT_SPLIT=1 HV_SHARE_MISS=1 HV_JUMP_MODE=2 AUDIT_BLOCKS=1
+          for mode in 6 7; do
+            for option in HV_JIT_SPLIT=1 HV_SUPERBLOCKS=1 HV_SUPERBLOCKS=0 HV_COMPACT_JIT_METADATA=1; do
+              echo "Reference memory $mode $option"
+              env HV_GROUPS=$mode "$option" Current/build/test_mem | tail -1
+            done
+          done
           python3 - <<'PY'
           from collections import defaultdict
           import os,subprocess,json
           vals=defaultdict(lambda:defaultdict(list))
-          for i in range(28):
-              order=['release','0','1','2','3','4','5']
-              order=order[i%7:]+order[:i%7]
-              if i%14>=7: order.reverse()
+          from itertools import permutations
+          configs={'release':('Earlier',6),'fallback':('Current',6),'branches':('Current',3),'candidate':('Current',7)}
+          for i,order in enumerate(permutations(configs)):
               for mode in order:
-                  root='Earlier' if mode=='release' else 'Current'
-                  for kind in ['cold','parallel','mixed']:
-                      env=dict(os.environ)
-                      if mode!='release':env['COMPARE_PUBLISH']=mode
-                      if kind=='parallel':env['SAME_START']='1'
-                      if kind=='mixed':env['COMPARE_WARM']='1'
-                      tool='bench_multi' if kind=='mixed' else 'bench_boot'
-                      ret=subprocess.run([root+'/build/'+tool,'8','mixed'],env=env,timeout=20,capture_output=True,text=True)
-                      if ret.returncode: print(mode,kind,ret.returncode,ret.stdout[-500:],ret.stderr[-700:],flush=True)
-                      ret.check_returncode()
-                      rows=ret.stdout.strip().splitlines()
-                      cost=next(x for x in rows if x.startswith('cost ')).split()
-                      for key,value in zip(('cpu','slots','linked'),cost[1:]):
-                          vals[kind+'_'+key][mode].append(float(value))
-                      if kind=='mixed':
-                          vals['warm'][mode].append(float(rows[-1]))
-                          vals[kind][mode].append(float(next(x for x in rows if x.startswith('first ')).split()[1]))
-                      else:
-                          data=next(x for x in rows if x.startswith('count ')).split()
-                          assert 32768<=int(data[1])<=32776,data
-                          vals[kind][mode].append(float(rows[-1]))
-                          vals[kind+'_bytes'][mode].append(int(data[2]))
+                  root,g=configs[mode]
+                  for direct in (i%2,1-i%2):
+                      for kind in ['cold','parallel','mixed']:
+                          env=dict(os.environ, HV_GROUPS=str(g))
+                          if direct:env['USE_DIRECT']='1'
+                          if kind=='parallel':env['SAME_START']='1'
+                          if kind=='mixed':env['COMPARE_WARM']='1'
+                          tool='bench_multi' if kind=='mixed' else 'bench_boot'
+                          ret=subprocess.run([root+'/build/'+tool,'8','mixed'],env=env,timeout=20,capture_output=True,text=True)
+                          if ret.returncode: print(mode,kind,direct,ret.returncode,ret.stdout[-500:],ret.stderr[-700:],flush=True)
+                          ret.check_returncode()
+                          rows=ret.stdout.strip().splitlines()
+                          cost=next(x for x in rows if x.startswith('cost ')).split()
+                          prefix='direct_' if direct else 'indirect_'
+                          for key,value in zip(('cpu','slots','linked'),cost[1:]):
+                              vals[prefix+kind+'_'+key][mode].append(float(value))
+                          if kind=='mixed':
+                              vals[prefix+'warm'][mode].append(float(rows[-1]))
+                              vals[prefix+kind][mode].append(float(next(x for x in rows if x.startswith('first ')).split()[1]))
+                          else:
+                              data=next(x for x in rows if x.startswith('count ')).split()
+                              assert 32768<=int(data[1])<=32776,data
+                              vals[prefix+kind][mode].append(float(rows[-1]))
+                              vals[prefix+kind+'_bytes'][mode].append(int(data[2]))
               print('Checked round',i+1,flush=True)
-          for kind,data in vals.items():print('DIRECT',kind,json.dumps(data,separators=(',',':')))
+          for kind,data in vals.items():print('SELECTED',kind,json.dumps(data,separators=(',',':')))
           PY
+      - name: Check optional guest display reader on the runner
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          cat > clock-sample.sh <<'GUEST'
+          #!/bin/sh
+          # Read-only timing check inside macOS. No files, input devices or captured images.
+          PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          export PATH LC_ALL=C
+          if [ "$(uname -s)" != Darwin ]; then echo "Run on the Mac inside iDream."; exit 2; fi
+          echo "Mac display timing only. Leave Terminal visible for six seconds."
+          osascript -l JavaScript 2>/dev/null <<'SCRIPT' | awk '
+          $1=="CLOCK" && NF==2 && $2~/^[0-9]+$/ && $2<1001 {
+              if($2>0)printf "Mac maximum  %d Hz\n",$2
+              else print "Mac maximum  unknown"
+              maximum=1
+          }
+          $1=="TICK" && NF==5 && ($2=="0"||$2=="120") && $3~/^[0-9]+$/ && $3<1001 && $3>0 &&
+              $4~/^[0-9.]+$/ && $4>0 && $4<=1000 && $5~/^[0-9.]+$/ && $5>0 && $5<=10000 {
+              printf "%-13s%d calls/s   %.1f ms median   %.1f ms P95\n",($2=="0"?"Default":"120 request"),$3,$4,$5
+              count++
+          }
+          END {
+              if (!maximum) print "Mac maximum  unavailable"
+              if (!count) print "No usable clock samples. Keep current settings."
+              else if (count<2) print "One sample unavailable."
+              print "Calls are Mac drawing opportunities. Use iDream for fresh FPS."
+          }'
+          ObjC.import('AppKit')
+          ObjC.import('QuartzCore')
+          var lines = [], stamps = []
+          function summarise(request, input) {
+              if (input.length < 12) return null
+              var v = input.slice(6), gaps = []
+              for (var i=1;i<v.length;i++) {
+                  var d = (v[i]-v[i-1])*1000
+                  if (!(d>0 && isFinite(d))) return null
+                  gaps.push(d)
+              }
+              if (v[v.length-1]-v[0] < 1.0) return null
+              gaps.sort(function(a,b){return a-b})
+              return ['TICK',request,Math.round((v.length-1)/(v[v.length-1]-v[0])),
+                  gaps[Math.ceil(gaps.length*0.5)-1].toFixed(1),
+                  gaps[Math.ceil(gaps.length*0.95)-1].toFixed(1)].join(' ')
+          }
+          function phase(panel, sink, request) {
+              stamps=[]
+              var link
+              try {
+                  link=panel.displayLinkWithTargetSelector(sink,'tick:')
+                  if (request) link.preferredFramesPerSecond=request
+                  var loop=$.NSRunLoop.currentRunLoop
+                  link.addToRunLoopForMode(loop,$.NSDefaultRunLoopMode)
+                  loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(2.7))
+              } finally {
+                  if (link) link.invalidate
+              }
+              var line=summarise(request,stamps)
+              if (line) lines.push(line)
+          }
+          try {
+              var panel=$.NSScreen.screens.objectAtIndex(0)
+              var maximum=0
+              try {maximum=Number(panel.maximumFramesPerSecond)||0} catch (ignored){}
+              lines.push('CLOCK '+maximum)
+              ObjC.registerSubclass({
+                  name:'DreamGuestClockProbe',
+                  methods:{'tick:':{types:['void',['id']],implementation:function(link) {
+                      var t=Number(link.timestamp)
+                      if (t>0 && stamps.length<3000) stamps.push(t)
+                  }}}
+              })
+              var sink=$.DreamGuestClockProbe.alloc.init
+              try {phase(panel,sink,0)} catch (ignored){}
+              try {phase(panel,sink,120)} catch (ignored){}
+          } catch (ignored){}
+          lines.join('\n')
+          SCRIPT
+          GUEST
+          /bin/sh -n clock-sample.sh
+          /bin/sh clock-sample.sh
