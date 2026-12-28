@@ -572,11 +572,13 @@ jobs:
           }
           C
           if [ "${{ inputs.target }}" = memory-15 ]; then
+            # Evaluate the optional translator change only in the isolated test build.
+            (cd Current && echo 'cb1dfb1919f02e330beedc8b470e01503fdcfae7d89ff37d8030a373cab64aeb  ../Recipe/memory.patch' | shasum -a 256 -c - && git apply --whitespace=error ../Recipe/memory.patch)
             # The app reads HV_GROUPS through hv_machine_init_jit. Mac tests
             # use hv_machine_init instead. Mirror only this setting in the test copy.
             python3 - <<'PY'
           from pathlib import Path
-          for name in ('Stock','Current'):
+          for name in ('Current',):
               root = Path(name)
               def insert(p, mark, before):
                   f = root/p
@@ -584,6 +586,41 @@ jobs:
                   assert s.count(mark)==1, mark
                   f.write_text(s.replace(mark,before+mark))
               insert('core/machine.c','    if (getenv("HV_SUPERBLOCKS"))', '    if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));\n')
+              # Compare mixed, immediate, vector, pair, writeback and page-tail forms
+              # to the native CPU. The harness checks registers and all 64 KiB.
+              import random
+              rng=random.Random(203)
+              sources=[]; tests=[]
+              for i in range(144):
+                  n='adjacent_'+str(i)
+                  tests.append(n)
+                  shift=[0,8,32,48,120,264,512,1024][i%8]
+                  prog=['PROGRAM '+n,'    mov x15, x0','    ldr x17, [x15]','    add x10, x0, #4, lsl #12',
+                        f'    sub x10, x10, #{shift}','    add x11, x10, #512','    ldr x17, [x10]']
+                  for k in range(20):
+                      base=11 if i%4==2 and (k//3)%2 else 10
+                      reg=rng.choice([1,2,3,5,6,7,9,12,13,14,15,16])
+                      reg2=rng.choice([4,8,19,20,21])
+                      pos=rng.choice([0,8,16,24,64,128,248,320])
+                      if i%4==0:pos+=32
+                      op=rng.choice(['ldr','str'])
+                      if k==6 and i%5==0: ins=f'{op} x{reg}, [x{base}], #16'
+                      elif k==8 and i%5==1: ins=f'{op} x{reg}, [x{base}, #-16]!'
+                      elif k==10 and i%3==0: ins='add x10, x10, #8'
+                      elif k%7==0: ins=f'{op} q{reg}, [x{base}, #{pos//16*16}]'
+                      elif k%3==0: ins=f'{op[:2]}p x{reg}, x{reg2}, [x{base}, #{pos}]'
+                      elif k%5==0: ins=f'{op}b w{reg}, [x{base}, #{pos+3}]'
+                      elif k%4==0: ins=f'{op[:2]}ur x{reg}, [x{base}, #-24]'
+                      else: ins=f'{op} x{reg}, [x{base}, #{pos}]'
+                      prog.append('    '+ins)
+                  sources.extend(prog+['END '+n])
+              insert('tests/mem_programs.S','PROGRAM mmio\n','\n'.join(sources)+'\n')
+              insert('tests/test_mem.c','DECLARE_PROGRAM(mmio);',''.join('DECLARE_PROGRAM('+n+');\n' for n in tests))
+              insert('tests/test_mem.c','    TEST_PROGRAM(dczva),',''.join('    TEST_PROGRAM('+n+'),\n' for n in tests))
+              # Count the real hot and cold words, excluding chunk reservation slack.
+              insert('core/translate.c','int hv_translate_place(HvMachine *m, HvBlock *b) {','__thread uint64_t compare_hot, compare_cold;\n')
+              insert('core/translate.c','    hv_jit_finish2(&m->jit, dst,','    compare_hot+=e->nhot; compare_cold+=e->ncold;\n')
+              insert('tests/test_bench.c','        double cold_ms =','        extern __thread uint64_t compare_hot, compare_cold;\n        fprintf(stderr,"WORDS %s %s %llu %llu\\n",getenv("HV_GROUPS"),p->name,(unsigned long long)compare_hot,(unsigned long long)compare_cold); compare_hot=compare_cold=0;\n')
               insert('tests/test_bench.c','DECLARE_PROGRAM(bench_loop);','DECLARE_PROGRAM(bench_records);\nDECLARE_PROGRAM(bench_pairs);\n')
               insert('tests/test_bench.c','TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_records), TEST_PROGRAM(bench_pairs), ')
               insert('tests/test_bench.c','        uint64_t expected0 =','        uint8_t expected[8192]; memcpy(expected,stack+4096,sizeof expected);\n')
@@ -635,7 +672,7 @@ jobs:
           PY
           fi
           for build in Stock Translate Current Optimized; do
-            if [ "${{ inputs.target }}" = memory-15 ] && [ "$build" != Stock ] && [ "$build" != Current ]; then continue; fi
+            if [ "${{ inputs.target }}" = memory-15 ] && [ "$build" != Current ]; then continue; fi
             cp multi.c "$build/tests/bench_multi.c"
             awk 'index($0,"$(B)/bench_sync_pressure:")==1 {print; getline; print}' "$build/Makefile" | sed 's/bench_sync_pressure/bench_multi/g' > "$build/multi.mk"
             opt=-O2
@@ -691,12 +728,12 @@ jobs:
           set -euo pipefail
           ulimit -s 65520
           export HV_SUPERBLOCKS=1
-          for build in Stock Current; do
+          for build in Current; do
             make -s -j3 -C "$build" build/test_mem build/test_jit build/test_mmu build/test_exc build/test_jit_metadata
-            for groups in 0 1; do
+            for groups in 0 1 2; do
               for suite in test_mem test_jit test_mmu test_exc test_jit_metadata; do
                 echo "Check $build groups=$groups $suite"
-                HV_GROUPS=$groups "$build/build/$suite"
+                HV_GROUPS=$groups "$build/build/$suite" | grep -Ev 'adjacent_[0-9]+ +.*: ok'
               done
             done
           done
@@ -705,10 +742,10 @@ jobs:
           from statistics import median
           import os,subprocess,json
           table=defaultdict(lambda:defaultdict(list))
-          for i in range(8):
-              sequence=[('Stock',0),('Stock',1),('Current',1),('Current',0)]
-              sequence=sequence[i%4:]+sequence[:i%4]
-              if i>=4:sequence.reverse()
+          for i in range(12):
+              sequence=[('Current',0),('Current',1),('Current',2)]
+              sequence=sequence[i%3:]+sequence[:i%3]
+              if i%6>=3:sequence.reverse()
               for name,g in sequence:
                   env=dict(os.environ,HV_GROUPS=str(g))
                   def run(tool,*args):
@@ -724,8 +761,7 @@ jobs:
                       t=run('bench_multi',n,'mixed')
                       table[name,'mixed_'+str(n)][g].append(float(t.strip().splitlines()[-1]))
           for (name,key),data in table.items():
-              ratios=[v/u-1 for u,v in zip(data[0],data[1])]
-              print('GROUP',name,key,'ms',round(median(data[0]),3),round(median(data[1]),3),'paired%',round(100*median(ratios),2),'wins',sum(v<0 for v in ratios),'of',len(ratios),'samples',json.dumps(data,separators=(',',':')))
+              print('SELECTIVE',key,json.dumps(data,separators=(',',':')))
           PY
   helper:
     if: github.event.repository.private == false && (inputs.target == 'helper' || inputs.target == 'both')

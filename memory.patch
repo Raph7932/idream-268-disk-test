@@ -1,0 +1,126 @@
+diff --git a/core/translate.c b/core/translate.c
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,4 +1,5 @@
+-/* Modified 2026-12-28. Includes Henge PR 250, GPL-2.0-or-later.
++/* Modified 2026-12-28. Includes optional selective grouping.
++    Includes Henge PR 250, GPL-2.0-or-later.
+    https://github.com/Leviidev/Henge/pull/250 at ba06f2ad8f04aed6381b5cb82a3f953b80501cb4. */
+ #include "translate.h"
+ 
+@@ -75,7 +76,7 @@
+ typedef struct {
+     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
+     uint8_t store, base, slot, live;
+-    uint16_t first, last, end;
++    uint16_t first, last, end, accesses;
+     uint32_t copy_at;
+ } Group;
+ 
+@@ -114,6 +115,8 @@
+     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
+     uint32_t cur_i;
+     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
++    int a_group;                       /* group owning the checked host base in x6, gated by u_prev */
++    int64_t a_bias;                    /* host x6 minus the mapped base for that guest register */
+     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
+     int overflow;
+ } Emit;
+@@ -1004,6 +1007,7 @@
+     /* Grouped (see Group): plan_groups only puts plain single and pair accesses
+        with an immediate offset on SP or an ordinary register here. */
+     int role = 0;
++    int64_t bias = 0;
+     Group *grp = NULL;
+     if (!e->nogroup && e->cur_i < HV_MAX_BLOCK_INSNS && e->gid[e->cur_i] >= 0 && e->grp[e->gid[e->cur_i]].live) {
+         role = e->grole[e->cur_i];
+@@ -1013,6 +1017,7 @@
+     if (role == 1) {
+         /* The whole range: A = base + lo, then the usual check for hi - lo bytes. */
+         int64_t lo = grp->lo, len = grp->hi - grp->lo;
++        bias = lo;
+         int ch = A; /* the register the check reads: base + lo */
+         if (op.rn == 31) {
+             if (lo) put_add_imm(e, A, 31, lo); /* ADD/SUB (immediate) read SP as register 31 */
+@@ -1033,11 +1038,20 @@
+         put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
+         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
+     } else if (role == 2) {
+-        if (!(e->u_prev == grp->slot + 1 && U == 15)) put(e, LDR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
+-        put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0)); /* host address of the base */
++        int held = e->u_prev == grp->slot + 1 && U == 15;
++        /* HV_GROUPS=2. Adjacent offset operations in this same checked group
++           can address through x6 directly. The preceding operation must
++           have kept both scratch registers. Writeback, a new group, a
++           helper or any other instruction makes the next access rebuild. */
++        if (held && A == 6 && op.mode == HV_ADDR_OFFSET && e->a_group == (int)(grp - e->grp) + 1) {
++            bias = e->a_bias;
++        } else {
++            if (!held) put(e, LDR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
++            put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0));
++        }
+     }
+     /* Grouped: A + gimm is the host address (the access encodes gimm when it can). */
+-    int64_t gimm = role ? (op.mode == HV_ADDR_POST ? 0 : op.imm) - (role == 1 ? grp->lo : 0) : 0;
++    int64_t gimm = role ? (op.mode == HV_ADDR_POST ? 0 : op.imm) - bias : 0;
+ 
+     /* Effective address into A, or used where it is: a guest base register with nothing added. */
+     int sp_base = !literal && op.rn == 31; /* the guest SP, which is the host SP while blocks run */
+@@ -1116,6 +1130,7 @@
+                         : (gimm >= 0 && gimm % scale == 0 && gimm / scale < 4096) || (gimm >= -256 && gimm < 256);
+         if (!fits) {
+             put_add_imm(e, A, A, gimm);
++            bias += gimm;
+             gimm = 0;
+         }
+     }
+@@ -1207,7 +1222,11 @@
+     unspill(e, s, 3);
+     if (slow != ~0u) e->ool[slow].join = e->n;
+     /* Stand-ins for x18/x28 and writeback may have used U. */
+-    if (role && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET) e->u_live = grp->slot + 1;
++    if (role && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET) {
++        e->u_live = grp->slot + 1;
++        e->a_group = hv_knob[HV_K_GROUPS] == 2 && A == 6 && T == 7 && !hv_knob[HV_K_TEST3] ? (int)(grp - e->grp) + 1 : 0;
++        e->a_bias = bias;
++    }
+ }
+ 
+ /* DC ZVA: zero the 64-byte block holding Xt, on the host's own copy when the
+@@ -1878,6 +1897,7 @@
+                 if (hi - lo > GROUP_SPAN || i - g->first > GROUP_INSNS) g = NULL;
+                 else {
+                     g->lo = (int32_t)lo, g->hi = (int32_t)hi, g->last = (uint16_t)i, g->store |= op.store;
++                    g->accesses++;
+                     e->gid[i] = (int8_t)cur[b], e->grole[i] = 2, e->goff[i] = (int32_t)off;
+                 }
+             }
+@@ -1886,7 +1906,7 @@
+                 delta[b] = 0;
+                 off = op.mode == HV_ADDR_POST ? 0 : op.imm;
+                 e->grp[e->ngrp++] = (Group){.lo = (int32_t)off, .hi = (int32_t)(off + op.bytes), .store = op.store,
+-                                            .base = (uint8_t)b, .first = (uint16_t)i, .last = (uint16_t)i};
++                                            .base = (uint8_t)b, .first = (uint16_t)i, .last = (uint16_t)i, .accesses = 1};
+                 e->gid[i] = (int8_t)cur[b], e->grole[i] = 1, e->goff[i] = (int32_t)off;
+             } else if (!g) {
+                 cur[b] = -1;
+@@ -1911,6 +1931,10 @@
+         Group *g = &e->grp[k];
+         g->live = 0;
+         if (g->last == g->first) continue;
++        /* Plain fallback copies cost space. Require at least three operations
++           and avoid copying long arithmetic runs between sparse accesses. */
++        if (hv_knob[HV_K_GROUPS] == 2 &&
++            (g->accesses < 3 || g->last - g->first + 1 > 4 * g->accesses)) continue;
+         for (int s = 0; s < GROUP_SLOTS; s++)
+             if (slot_free[s] <= g->first) {
+                 g->slot = (uint8_t)s, g->live = 1;
+@@ -1979,6 +2003,8 @@
+     e->no_ijc = !m->chain;
+     e->m = m;
+     e->nogroup = nogroup;
++    e->a_group = 0;
++    e->a_bias = 0;
+     e->u_live = e->u_prev = 0;
+ 
+     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
