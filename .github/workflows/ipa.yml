@@ -364,6 +364,10 @@ jobs:
           SWIFT
           } > "$RUNNER_TEMP/Geometry.swift"
           xcrun swift "$RUNNER_TEMP/Geometry.swift"
+      - name: Check cursor, deadline and CPU controls
+        working-directory: Henge
+        run: |
+          set -euo pipefail
           # Compile the actual cursor mailbox, display-link consumer, glyph loader
           # and movement handler. Fake a desktop, a cursor page and the Metal kick.
           {
