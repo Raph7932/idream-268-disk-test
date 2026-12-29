@@ -1,0 +1,424 @@
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -2003,8 +2003,13 @@
+    go through one word at the end of the hot part. */
+ static uint32_t link_site(Emit *e, uint32_t at) {
+     if (!e->flat && (e->hot[at] & 0x7e000000) == 0x36000000) {
+-        uint32_t v = e->other_n++;
+-        if (v < MAX_WORDS) e->hot[v] = B_OP;
++        uint32_t v = e->other_n;
++        if (v >= MAX_WORDS || v < at || v - at >= 8192) {
++            e->overflow = 1;
++            return at;
++        }
++        e->other_n++;
++        e->hot[v] = B_OP;
+         patch_branch(&e->hot[at], (int64_t)v - at);
+         at = v;
+     }
+@@ -2049,7 +2054,9 @@
+ }
+
+ /* The miss handler resumes in the same section as the operation it checks. */
++static __thread int id_reach = -1;
+ static void emit_ool(Emit *e) {
++    if (id_reach < 0) id_reach = getenv("ID_DIRECT_LINK") && *getenv("ID_DIRECT_LINK") == '1';
+     for (uint32_t i = 0; i < e->nool; i++) {
+         /* Handler branches may be patched immediately. Leave room for
+            an entire handler before emitting it, including its literals. */
+@@ -2104,6 +2111,24 @@
+             if (e->site_direct && !o->nrestore && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
+                 e->site[e->nsite - 1].has_cond = 1;
+                 e->site[e->nsite - 1].cond_at = site_at;
++                /* A split TBZ/TBNZ has two unconditional branches before
++                   its chain stub. Chain the first B in the hot section
++                   and let the original bit test jump directly when in
++                   range. The cold path stays valid before either patch.
++                   Only same-page exits with no check or restore get here. */
++                if (site_at != o->at && !e->flat && !e->nogroup &&
++                    hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP &&
++                    !hv_knob[HV_K_TEST3] && id_reach) {
++                    uint32_t k = e->nsite - 1;
++                    if (e->site[k].cold && e->site[k].stub_cold &&
++                        (e->hot[o->at] & 0x7e000000u) == 0x36000000u &&
++                        (e->hot[site_at] & 0xfc000000u) == B_OP) {
++                        e->site[k].stub = e->site[k].at;
++                        e->site[k].at = site_at;
++                        e->site[k].cold = 0;
++                        e->site[k].cond_at = o->at;
++                    }
++                }
+             }
+         } else {
+             put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -860,7 +860,11 @@
+    same 16 KB page, so when that page's code is invalidated the stale blocks are
+    only reachable from each other, and the exit_req check before every chained
+    jump gets a block that just wrote its own page back to the dispatcher. */
++__thread unsigned long long id_saved, id_linked;
++static __thread int id_sequential = -1;
+ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
++    if (id_sequential < 0)
++        id_sequential = getenv("ID_SEQUENTIAL") && *getenv("ID_SEQUENTIAL") == '1';
+     uint32_t idx = (uint32_t)(slot - m->slots);
+     uint32_t *site = hv_jit_metadata_get(m, &m->slot_site, idx);
+     if (m->gen_checks && (b->jit_gen != m->jit_gen || (site && (uint64_t)(site - m->jit.base) >= m->jit.used)))
+@@ -898,8 +902,19 @@
+     int64_t off = site ? b->code - site : 0;
+     if (site && off >= -(1 << 25) && off < (1 << 25)) {
+         uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
++        /* Only same-page chains reach this point. They stay linked until
++           the entire page is invalidated. Never skip a live instruction. */
++        id_linked++;
++        int adjacent = id_sequential && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP &&
++            !hv_knob[HV_K_TEST2] && !hv_knob[HV_K_TEST3] &&
++            (off == 1 || (off == 2 && site[1] == 0xd503201fu));
++        if (adjacent) {
++            id_saved++;
++            insn = 0xd503201fu;
++        }
+         hv_jit_write(&m->jit, site, &insn, 4);
+-        hv_jit_finish_branch(&m->jit, site); /* B to B; the stub follows the slot meanwhile */
++        if (adjacent) hv_jit_finish(&m->jit, site, 1);
++        else hv_jit_finish_branch(&m->jit, site);
+     }
+     uint32_t *cond = hv_jit_metadata_get(m, &m->slot_cond, idx);
+     if (cond) { /* the conditional branch to that stub, too */
+--- a/tests/layout/layout.c
++++ b/tests/layout/layout.c
+@@ -10,6 +10,7 @@
+ #include <time.h>
+ #define CHECK(v) do {if (!(v)) {fprintf(stderr,"FAIL layout line %d\n",__LINE__); abort();}} while(0)
+ enum { PAGE=16384, CODE=32*PAGE };
++extern __thread unsigned long long id_saved, id_linked;
+ static HvMachine m;
+ static HvCpu cpu;
+ static _Alignas(16384) uint32_t text[CODE/4];
+@@ -17,13 +18,23 @@
+ extern const uint32_t scalar[],pair[],scratch[],negative[],end_shapes[];
+ extern __thread unsigned long long hot_words,cold_words,copies,relocated,descriptors,forced;
+ static const uint32_t *const templates[]={scalar,pair,scratch,negative,end_shapes};
+-static const char *names[]={"scalar","pair","scratch","negative"};
++static const char *names[]={"scalar","pair","scratch","negative","mixed","scattered"};
+ static void new_code(unsigned shape,unsigned blocks) {
+-    size_t bytes=(uintptr_t)templates[shape+1]-(uintptr_t)templates[shape];
+-    CHECK(bytes>16 && !(bytes&3) && bytes*blocks+16<CODE);
+     size_t n=0;
+     for (unsigned i=0;i<blocks;i++) {
+-        memcpy(text+n,templates[shape],bytes);
++        unsigned kind=shape;
++        if (shape>=4) {
++            unsigned h=0x9e3779b9u*(i+41);
++            h^=h>>15;
++            kind=(h>>9)%3;
++            /* Vary adjacent block lengths and the number of registers
++               needing repair. x2 counts only the extra arithmetic here. */
++            if (shape==5) for (unsigned j=0;j<((h>>16)&7);j++)
++                text[n++]=0x91000442u;
++        }
++        size_t bytes=(uintptr_t)templates[kind+1]-(uintptr_t)templates[kind];
++        CHECK(bytes>16 && !(bytes&3) && n*4+bytes+16<CODE);
++        memcpy(text+n,templates[kind],bytes);
+         n+=bytes/4;
+     }
+     text[n++]=0xf1000421; /* subs x1,x1,#1 */
+@@ -41,6 +52,14 @@
+     CHECK(hv_knob[HV_K_TEST3]==(getenv("HV_K3")?atoi(getenv("HV_K3")):0));
+     CHECK(hv_knob[HV_K_SYNCWAIT]==2 && m.jump_mode==2);
+     copies=relocated=hot_words=cold_words=descriptors=forced=0;
++    unsigned last_pair=0,extra=0;
++    if(shape>=4)for(unsigned i=0;i<blocks;i++) {
++        unsigned h=0x9e3779b9u*(i+41);
++        h^=h>>15;
++        if ((h>>9)%3==1) last_pair=i+1;
++        if (shape==5)extra+=(h>>16)&7;
++    }
++    id_saved=id_linked=0;
+     new_code(shape,blocks);
+     CHECK(!hv_machine_add_ram(&m,(uintptr_t)text,sizeof text,text,1));
+     CHECK(!hv_machine_add_ram(&m,(uintptr_t)data,sizeof data,data,0));
+@@ -58,7 +77,7 @@
+         cpu.pc=(uintptr_t)text;
+         cpu.x[0]=(uintptr_t)a;
+         cpu.x[1]=phase?iterations:1;
+-        cpu.x[4]=cpu.x[5]=0;
++        cpu.x[2]=cpu.x[4]=cpu.x[5]=0;
+         cpu.x[13]=cpu.x[9]=a[0];cpu.x[10]=a[1];
+         cpu.x[14]=cpu.x[11]=a[2];cpu.x[12]=a[3];
+         uint64_t total=cpu.x[1]*blocks;
+@@ -69,7 +88,9 @@
+         CHECK(cpu.x[4]==total && cpu.x[5]==sum*total && cpu.x[1]==0 && cpu.x[0]==(uintptr_t)a);
+         CHECK(!memcmp(pre,a,sizeof pre));
+         CHECK(a[-1]==0xf011feed && a[6]==0xf011feed);
+-        CHECK(a[4]==(shape==3?0:sum*total) && a[5]==(shape==1?total:0));
++        uint64_t expected5=shape==1?total:(last_pair?total-blocks+last_pair:0);
++        CHECK(a[4]==(shape==3?0:sum*total) && a[5]==expected5);
++        CHECK(cpu.x[2]==extra*(total/blocks));
+         CHECK(!m.stats.block_flushes && m.nblocks>=(int)blocks);
+         if (!phase) cold=(end-start)/24.;
+         if (phase==2) {
+@@ -81,8 +102,8 @@
+     CHECK(relocated==(mode && !hv_knob[HV_K_TEST2]?copies:0));
+     CHECK(forced==(mode && getenv("ID_FORCE_LAYOUT") && shape!=3 ? 1 : 0));
+     CHECK(!descriptors || (mode && m.share_miss_code));
+-    printf("LAYOUT mode=%u kind=%s blocks=%u tail=%u steps=%u warm=%.4f cpu=%.4f first=%.2f hot=%llu cold=%llu copies=%llu moved=%llu desc=%llu\n",
+-        mode,names[shape],blocks,tail,blocks*iterations,warm,cpu_ns,cold,hot_words,cold_words,copies,relocated,descriptors);
++    printf("LAYOUT mode=%u kind=%s blocks=%u tail=%u steps=%u warm=%.4f cpu=%.4f first=%.2f hot=%llu cold=%llu copies=%llu moved=%llu desc=%llu saved=%llu links=%llu\n",
++        mode,names[shape],blocks,tail,blocks*iterations,warm,cpu_ns,cold,hot_words,cold_words,copies,relocated,descriptors,id_saved,id_linked);
+     fflush(stdout);
+     hv_machine_free(&m);
+ }
+@@ -95,9 +116,13 @@
+     if (quick) {
+         for (int shape=0;shape<4;shape++) for (int tail=0;tail<8;tail++) test(shape,64,tail,16,mode);
+     } else {
+-        for (int shape=0;shape<4;shape++) {
+-            for (unsigned blocks=64;blocks<=4096;blocks*=2) test(shape,blocks,0,(1u<<22)/blocks,mode);
+-            if (shape!=3) test(shape,512,3,4096,mode);
++        for (int shape=0;shape<6;shape++) {
++            unsigned counts[]={64,256,448,512,576,768,1024,2048,4096};
++            for(unsigned i=0;i<sizeof(counts)/sizeof(*counts);i++) {
++                unsigned count=counts[i];
++                test(shape,count,0,(1u<<22)/count,mode);
++            }
++            if (shape!=3) test(shape,512,3,2048,mode);
+         }
+     }
+     return 0;
+--- /dev/null
++++ b/tests/mix/reach.c
+@@ -0,0 +1,102 @@
++/* Test both legs of translated bit-test exits. No guest image or trace. */
++#include "machine.h"
++#include "dispatch.h"
++#include <mach/mach_time.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#define CHECK(v) do { if (!(v)) {fprintf(stderr,"FAIL chain line %d shape=%d blocks=%d\n",__LINE__,shape,blocks);abort();} } while(0)
++enum { PAGE=16384, BASE=0x40000000 };
++static HvMachine m;
++static HvCpu cpu;
++static _Alignas(16384) uint32_t text[PAGE*2];
++static const char *tags[]={"taken","toggle","sparse","never","control","mixed"};
++static unsigned modes, near_total, far_total;
++static int32_t imm(uint32_t word,int width) {
++    return (int32_t)(word<<(32-width))>>(32-width);
++}
++static void test(int shape,int blocks,int loops) {
++    int active=atoi(getenv("ID_DIRECT_LINK"));
++    CHECK(!hv_machine_init(&m,32u<<20));
++    CHECK(m.chain && hv_knob[HV_K_GROUPS]==9 && m.jump_mode==2 && !m.bit_loops);
++    int split=!hv_knob[HV_K_TEST2] && !hv_knob[HV_K_TEST3];
++    int n=0,falls=0;
++    for(int k=0;k<blocks;k++) {
++        text[n++]=0x91000529; /* add x9,x9,#1 */
++        unsigned bit=(37*k+23)&63, nonzero=k&1;
++        int take=shape==0 || (shape==2 && k%8==0) || (shape==5 && (k*31+11)%13<8);
++        int rt=take==nonzero?4:3;
++        if(shape==1){rt=9;bit=0;nonzero=1;take=!(k&1);}
++        text[n++]=shape==4?0xb5000064u: /* cbnz x4, next */
++            0x36000000u | (bit>>5)<<31 | (bit&31)<<19 | nonzero<<24 | 3u<<5 | (unsigned)rt;
++        text[n++]=0x9100054a; /* add x10,x10,#1 */
++        text[n++]=0x14000001; /* b next */
++        falls+=shape!=4 && !take;
++    }
++    text[n++]=0xf1000421; /* subs x1,x1,#1 */
++    text[n]=0x54000001u|((uint32_t)(0u-n)&0x7ffffu)<<5;
++    text[++n]=0xd503201fu;
++    CHECK(n<(int)(sizeof text/4));
++    m.stop_pc=BASE+n*4;
++    CHECK(!hv_machine_add_ram(&m,BASE,sizeof text,text,1));
++    hv_cpu_reset(&cpu,&m);
++    cpu.el=0; cpu.spsel=0;
++    uint64_t cold=0,warm=0,cpu_ns=0;
++    for (int phase=0;phase<3;phase++) {
++        cpu.pc=BASE;
++        cpu.x[1]=phase?loops:1;
++        cpu.x[3]=cpu.x[9]=cpu.x[10]=0;
++        cpu.x[4]=UINT64_MAX;
++        uint64_t count=cpu.x[1];
++        uint64_t before=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),start=clock_gettime_nsec_np(CLOCK_MONOTONIC);
++        int result=hv_run(&cpu);
++        uint64_t end=clock_gettime_nsec_np(CLOCK_MONOTONIC),after=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++        CHECK(result==HV_EXIT_HALT && cpu.pc==m.stop_pc);
++        CHECK(cpu.x[9]==count*blocks && cpu.x[10]==count*falls && !cpu.x[1]);
++        CHECK(!cpu.x[3] && cpu.x[4]==UINT64_MAX && !m.stats.block_flushes);
++        if(!phase)cold=end-start;
++        if(phase==2){warm=end-start;cpu_ns=after-before;}
++    }
++    unsigned sites=0,near=0,far=0,unlinked=0;
++    CHECK(m.nslots<=m.max_slots);
++    for(unsigned k=0;k<m.nslots;k++) {
++        uint32_t *cond=hv_jit_metadata_get(&m,&m.slot_cond,k);
++        if(!cond || (*cond&0x7e000000u)!=0x36000000u || hv_knob[HV_K_TEST2])continue;
++        CHECK(!m.slot_xa[k] && active && split && shape!=4);
++        uint32_t *site=hv_jit_metadata_get(&m,&m.slot_site,k);
++        uint32_t *stub=hv_jit_metadata_get(&m,&m.slot_stub,k);
++        CHECK(site && stub && site>cond && site-cond<8192);
++        CHECK((*site & 0xfc000000u)==0x14000000u);
++        CHECK((*stub & 0xfc000000u)==0x14000000u);
++        sites++;
++        uint32_t *first=cond+imm(*cond>>5,14);
++        uint32_t *second=site+imm(*site,26);
++        if(!m.slots[k]){CHECK(first==site && second==stub);unlinked++;continue;}
++        uint32_t *target=(uint32_t *)(uintptr_t)m.slots[k];
++        CHECK(second==target);
++        if(target-cond>=-8192 && target-cond<8192){CHECK(first==target);near++;}
++        else {CHECK(first==site);far++;}
++    }
++    if(active && split && shape!=4) {
++        CHECK(sites>0);
++        if(!shape || shape==5) {
++            if(getenv("ID_WIDE")) {CHECK(far>0 && !near);}
++            else CHECK(near>0);
++        }
++        if(shape==3)CHECK(unlinked>0);
++    } else CHECK(!sites);
++    modes+=sites;
++    near_total+=near;
++    far_total+=far;
++    printf("CASE kind=%s blocks=%d mode=%d cold=%.3f warm=%.5f cpu=%.5f sites=%u near=%u far=%u misses=%u\n",
++        tags[shape],blocks,active,cold/1000.,warm/(double)loops/blocks,cpu_ns/(double)loops/blocks,sites,near,far,unlinked);
++    hv_machine_free(&m);
++}
++int main(void) {
++    int check=getenv("ID_QUICK")!=NULL;
++    for(int s=0;s<6;s++)for(int b=8;b<=(getenv("ID_WIDE")?64:4096);b*=8)
++        test(s,b,check?2:(1<<22)/b);
++    printf("AUDIT sites=%u near=%u far=%u\n",modes,near_total,far_total);
++    return 0;
++}
+--- /dev/null
++++ b/tests/mix/check.py
+@@ -0,0 +1,65 @@
++"""Pair modes within each quartet. A positive time change is a slowdown."""
++from statistics import median
++from math import isfinite
++import os,subprocess
++def sample(mode,**extras):
++    env=dict(os.environ)
++    env.update(HV_GROUPS='9',HV_K2='0',HV_K3='0',HV_SUPERBLOCKS='1',HV_BIT_LOOPS='0',
++        HV_SHARE_MISS='1',HV_SYNC_WAIT='2',HV_JUMP_MODE='2',ID_COLD_COPIES='0',ID_DIRECT_LINK=str(mode))
++    env.update(extras)
++    output=subprocess.check_output(['build/test_reach'],env=env,timeout=90,text=True)
++    cases={}
++    for line in output.splitlines():
++        if not line.startswith('CASE '):continue
++        row=dict(x.split('=') for x in line.split()[1:])
++        key=row.pop('kind'),int(row.pop('blocks'))
++        assert key not in cases
++        d={k:float(v) for k,v in row.items()}
++        assert d['mode']==mode and d['warm']>0 and d['cpu']>=0 and all(isfinite(x) and x>=0 for x in d.values())
++        assert d['near']+d['far']+d['misses']==d['sites']
++        cases[key]=d
++    assert len(cases)==(12 if "ID_WIDE" in extras else 24)
++    assert any(x.startswith('AUDIT ') for x in output.splitlines())
++    return cases
++forced=0
++for compact in [0,1]:
++    for mode in [0,1]:
++        far=sample(mode,HV_K1='8192',ID_QUICK='1',ID_WIDE='1',HV_COMPACT_JIT_METADATA=str(compact))
++        forced+=sum(int(row['far']) for row in far.values())
++assert forced>200
++print('PASS 48 forced-range tests, verified',forced,'distant targets',flush=True)
++suites=0
++for opts in [{},dict(HV_K2='1'),dict(HV_K3='1'),dict(HV_SHARE_MISS='0'),dict(HV_COMPACT_JIT_METADATA='1'),
++             dict(HV_HOIST_CHECK='0'),dict(HV_COMPACT_JIT_METADATA='1',ID_COLD_COPIES='1')]:
++    for toggle in (0,1):
++        print('TEST',opts,'switch',toggle,flush=True)
++        cases=sample(toggle,ID_QUICK='1',**opts)
++        env=dict(os.environ)
++        env.update(HV_GROUPS='9',HV_K2='0',HV_K3='0',HV_SUPERBLOCKS='1',
++             HV_SHARE_MISS='1',HV_SYNC_WAIT='2',HV_JUMP_MODE='2',ID_DIRECT_LINK=str(toggle))
++        env.update(opts)
++        for name in ('test_jit','test_mem','test_mmu','test_jit_metadata','test_exc'):
++            out=subprocess.run(['build/'+name],text=True,env=env,timeout=45,stdout=subprocess.PIPE)
++            if out.returncode: print(out.stdout[:1500])
++            out.check_returncode()
++            suites+=1
++print('PASS',suites,'engine suites and 336 branch destination checks',flush=True)
++for compact in (0,1):
++    rows=[]
++    for n in range(12):
++        group=[sample(mode^((n+compact)&1),HV_COMPACT_JIT_METADATA=str(compact)) for mode in [0,1,1,0]]
++        rows.append(group)
++    for name,size in sorted(rows[0][0]):
++        pairs=[]
++        for group in rows:
++            def avg(tag,mode):
++                values=[r[name,size][tag] for r in group if r[name,size]['mode']==mode]
++                assert len(values)==2
++                return sum(values)/2
++            def change(tag):return 100*(avg(tag,1)/avg(tag,0)-1)
++            a,b=avg('warm',0),avg('warm',1)
++            pairs.append((a,b,change('warm'),change('cpu'),change('cold'),avg('near',1),avg('far',1),avg('misses',1)))
++        a,b,d,coldcpu,first,h,f,u=map(median,zip(*pairs))
++        wins=sum(p[2]<0 for p in pairs)
++        print(f'LINK compact={compact} kind={name} blocks={size} a={a:.4f} b={b:.4f} change={d:+.2f} cpu={coldcpu:+.2f} first={first:+.2f} wins={wins} near={h:.0f} far={f:.0f} misses={u:.0f}',flush=True)
++print('PASS 24 paired quartets and 2304 timed branch cases')
+--- /dev/null
++++ b/tests/mix/time.py
+@@ -0,0 +1,59 @@
++"""Interleaved, order-balanced comparison. Check both memory layouts and the sequential branch control."""
++from statistics import median
++from collections import defaultdict
++from pathlib import Path
++import os,subprocess
++def execute(c,s,env=None,quick=0):
++    settings=dict(os.environ,HV_GROUPS='9',HV_JUMP_MODE='2',HV_SUPERBLOCKS='1',HV_SYNC_WAIT='2',
++        HV_SHARE_MISS='1',HV_RECHECK='1',HV_K2='0',ID_COLD_COPIES=str(c),ID_SEQUENTIAL=str(s),
++        ID_DIRECT_LINK='0',HV_COMPACT_JIT_METADATA='1')
++    if env:settings.update(env)
++    if quick:
++        for name in ('test_mem','test_mmu','test_jit','test_exc','test_jit_metadata'):
++            result=subprocess.run(['build/'+name],env=settings,timeout=50,text=True,capture_output=True)
++            if result.returncode:print('FAIL',name,env,result.stdout[-800:],result.stderr[-600:],flush=True)
++            result.check_returncode()
++    data=subprocess.check_output(['build/test_layout',str(c),str(quick)],text=True,env=settings,timeout=120)
++    rows={}
++    for line in data.splitlines():
++        if not line.startswith('LAYOUT '):continue
++        d=dict(field.split('=') for field in line.split()[1:])
++        tag=d.pop('kind'),int(d.pop('blocks')),int(d.pop('tail'))
++        row={k:float(v) for k,v in d.items()}
++        assert tag not in rows and row['warm']>0 and row['mode']==c and row['links']>=row['saved']>=0
++        rows[tag]=row
++    assert len(rows)==(32 if quick else 59)
++    saved=sum(x['saved'] for x in rows.values())
++    if not s:assert not saved
++    if s and not env:assert saved
++    return rows
++for c in (0,1):
++    for variant in ({},{'HV_K2':'1'},{'HV_K3':'1'},{'HV_COMPACT_JIT_METADATA':'0'},
++                    {'HV_SHARE_MISS':'0'},{'HV_HOIST_CHECK':'0'},{'HV_BIT_LOOPS':'1'},
++                    {'ID_DIRECT_LINK':'1'}):
++        execute(c,1,variant,quick=1)
++print('PASS sequential fallthrough and control, 80 suites and 512 page boundaries',flush=True)
++order=[0,1,3,2]
++results=defaultdict(list)
++for rep in range(12):
++    seq=order[rep%4:]+order[:rep%4]
++    if rep%2:seq=seq[::-1]
++    series=[(i,execute(i&1,i>>1)) for i in seq+seq[::-1]]
++    for tag in series[0][1]:
++        group=[[d[tag] for n,d in series if i==n] for i in range(4)]
++        assert all(len(arm)==2 for arm in group)
++        avg=lambda i,k:sum(row[k] for row in group[i])/2
++        for k in ('hot','cold','copies','desc','moved','saved','links'):
++            assert all(arm[0][k]==arm[1][k] for arm in group)
++        assert avg(0,'hot')==avg(2,'hot') and avg(1,'hot')==avg(3,'hot')
++        for arm in range(4):
++            change=lambda k:100*(avg(arm,k)/avg(0,k)-1)
++            results[tag,arm].append([avg(arm,'warm'),change('warm'),change('cpu'),change('first'),
++                avg(arm,'saved'),avg(arm,'links'),avg(arm,'hot')])
++    print('Matched round',rep+1,flush=True)
++for ((name,n,tail),arm),pairs in results.items():
++    vals=median
++    ns,t,c,f,skip,all_links,hot=map(median,zip(*pairs))
++    wins=sum(r[1]<0 for r in pairs)
++    print(f'MIX kind={name} n={n} tail={tail} arm={arm} ns={ns:.3f} time={t:+.2f} cpu={c:+.2f} first={f:+.2f} saved={skip:.0f} links={all_links:.0f} hot={hot:.0f} wins={wins}')
++print('PASS 5664 timed memory cases, 12 balanced rounds of four modes')

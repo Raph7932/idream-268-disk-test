@@ -24,7 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
-          - locality
+          - mixed
         default: both
 
 permissions:
@@ -1856,8 +1856,8 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  locality:
-    if: github.event.repository.private == false && inputs.target == 'locality'
+  mixed:
+    if: github.event.repository.private == false && inputs.target == 'mixed'
     runs-on: macos-15
     timeout-minutes: 42
     steps:
@@ -1873,7 +1873,7 @@ jobs:
           ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
           persist-credentials: false
           path: Henge
-      - name: Compile the 289 translator with a selectable recovery layout
+      - name: Compile the branch and mixed instruction tests
         working-directory: Henge
         run: |
           set -euo pipefail
@@ -1939,10 +1939,25 @@ jobs:
           echo '38896d8e4e3f3a6c613ba76388c0dc43bd2fec6abe14c419432f3b2b056db86f  core/translate.c' | shasum -a 256 -c -
           echo 'd802d58ec20d6ae759a8308c395e03dcb11d152313a4ea81229507ce0f6e2f6f  tests/layout/layout.c' | shasum -a 256 -c -
           echo '8c447186f30b2aef09079b9562dc7a1263874554d7dcf4c3454bada4e5c92300  tests/layout/compare.py' | shasum -a 256 -c -
-          make -s -j3 build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_layout
-      - name: Check page tails and matched working sets from 64 to 4096 blocks
+          echo 'e0b4d3b6fba4238d6512508ea9ce1eeea02e46ebb731de7b6b6fe52a368e7c53  ../Recipe/mixture.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/mixture.patch
+          echo '80a6da2f74353a6c1de57dc92621e6cefe2e157e04470618faff50ff65994d3c  core/translate.c' | shasum -a 256 -c -
+          echo 'b27a4f0f453666306a159f139533eeec5cab88db069169a738902160b55df987  core/dispatch.c' | shasum -a 256 -c -
+          echo 'e2a23f1eb43a5df34229e3b690725588e802668f9ab7eec1a81550e64ba925c8  tests/layout/layout.c' | shasum -a 256 -c -
+          echo '998c99c3d309da12301819d36d9c8d104702144e67292a5fd6d5cb2af51cce67  tests/mix/reach.c' | shasum -a 256 -c -
+          echo 'e8084b034d06eff2267365d752f9a16eac51d78b10776fe10dd7bfb48a2af750  tests/mix/check.py' | shasum -a 256 -c -
+          echo 'abeb8183805a6c4f92d0e53b512e379e357bffbdd5191e9c0184077ebc93c409  tests/mix/time.py' | shasum -a 256 -c -
+          printf '\n$(B)/test_reach: tests/mix/reach.c $(ENGINE) | $(B)\n\t$(CC) $(CFLAGS) $^ -o $@\n' >> Makefile
+          make -s -j3 build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_layout build/test_reach
+      - name: Verify short and long bit-branch destinations on Apple hardware
         working-directory: Henge
         run: |
           set -euo pipefail
           ulimit -s 65520
-          python3 tests/layout/compare.py
+          env HV_JIT_SPLIT=1 python3 tests/mix/check.py
+      - name: Compare sequential branches and memory recovery across mixed blocks
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          env HV_JIT_SPLIT=1 python3 tests/mix/time.py
