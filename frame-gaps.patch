@@ -1,0 +1,233 @@
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -39,7 +39,11 @@
+ uint64_t henge_vm_frame_stamp(uint64_t number) {
+     const unsigned i = (unsigned)(number % FRAME_STAMPS);
+     if (!number || atomic_load_explicit(&frame_stamps[i].number, memory_order_acquire) != number) return 0;
+-    uint64_t us = atomic_load_explicit(&frame_stamps[i].us, memory_order_relaxed);
++    /* A slot can wrap between these two ordinal reads. If we see
++       replacement data, the release of its invalid ordinal precedes
++       the acquire below and we must reject the previous frame. */
++    uint64_t us = atomic_load_explicit(&frame_stamps[i].us, memory_order_acquire);
++    if (atomic_load_explicit(&frame_stamps[i].number, memory_order_acquire) != number) return 0;
+     uint64_t current = atomic_load_explicit(&hv_content_frames, memory_order_relaxed);
+     return current >= number && current - number < FRAME_STAMPS ? us : 0;
+ }
+@@ -51,7 +55,8 @@
+             uint64_t n = atomic_fetch_add_explicit(&hv_content_frames, 1, memory_order_relaxed) + 1;
+             const unsigned i = (unsigned)(n % FRAME_STAMPS);
+             uint64_t us = time > 0 && time < 1e12 ? (uint64_t)(time * 1e6 + 0.5) : 0;
+-            atomic_store_explicit(&frame_stamps[i].us, us, memory_order_relaxed);
++            atomic_store_explicit(&frame_stamps[i].number, 0, memory_order_release);
++            atomic_store_explicit(&frame_stamps[i].us, us, memory_order_release);
+             atomic_store_explicit(&frame_stamps[i].number, n, memory_order_release);
+             break;
+         }
+--- a/ios/Henge/MotionPair.swift
++++ b/ios/Henge/MotionPair.swift
+@@ -92,6 +92,7 @@
+         let ticks, fresh, swaps, shown, cpu: UInt64
+         let timers, lateTicks, sleeps: UInt64
+         let gaps: [UInt64]
++        let displayed: [UInt64]?
+         let screen: SwapReceipt
+         let returns: [UInt64]
+         var fps: Double { Double(fresh) / seconds }
+@@ -102,8 +103,40 @@
+     static let order = [false, true, true, false]
+     private(set) var windows: [Window] = []
+
++    // Use presentation timestamps only for distinct guest swaps. Each
++    // interval stays within its own window. A callback can still be
++    // publishing the final stamp when sampled. Never substitute a display
++    // link tick or a guest time for a missing display measurement.
++    static func presentationGaps(_ first: UInt64, _ last: UInt64,
++                                 read: (UInt64) -> UInt64) -> [UInt64]? {
++        guard last > first, (21...2048).contains(last - first) else { return nil }
++        var prev = read(first + 1)
++        guard prev > 0 else { return nil }
++        var gaps = [UInt64]()
++        gaps.reserveCapacity(Int(last - first - 1))
++        for ordinal in (first + 2)...last {
++            let current = read(ordinal)
++            guard current > prev, current - prev <= 500_000 else { return nil }
++            gaps.append(current - prev)
++            prev = current
++        }
++        return gaps
++    }
++
++    static func presentationLine(_ pairs: [[UInt64]?]) -> String {
++        guard pairs.count == 2, let a = pairs[0], let b = pairs[1],
++              (20...2047).contains(a.count), (20...2047).contains(b.count) else {
++            return "\nFresh gaps unavailable"
++        }
++        let gaps = (a + b).sorted()
++        guard gaps[0] > 0, gaps[gaps.count - 1] <= 500_000 else { return "\nFresh gaps unavailable" }
++        let p95 = Double(gaps[(95 * gaps.count + 99) / 100 - 1]) / 1000
++        let slow = gaps.filter { $0 >= 12_500 }.count
++        return String(format: "\nFresh P95 %.1f ms", p95) + " · \(slow)/\(gaps.count) gaps ≥12.5 ms"
++    }
++
+     mutating func append(_ a: Point, _ b: Point, precise: Bool,
+-                         stamp: (UInt64) -> UInt64) -> Bool {
++                         stamp: (UInt64) -> UInt64, presented: (UInt64) -> UInt64) -> Bool {
+         let dt = b.time - a.time
+         guard windows.count < Self.order.count, precise == Self.order[windows.count],
+               dt >= 3.19, dt <= 3.55, a.generation == b.generation, a.epoch == b.epoch,
+@@ -130,9 +163,10 @@
+             gaps.append(next - last)
+             last = next
+         }
++        let displayed = Self.presentationGaps(a.fresh, b.fresh, read: presented)
+         windows.append(Window(precise: precise, seconds: dt, ticks: ticks, fresh: fresh,
+                               swaps: swaps, shown: shown, cpu: cpu, timers: timers,
+-                              lateTicks: late, sleeps: sleeps, gaps: gaps, screen: a.screen, returns: returns))
++                              lateTicks: late, sleeps: sleeps, gaps: gaps, displayed: displayed, screen: a.screen, returns: returns))
+         return true
+     }
+
+@@ -174,6 +208,7 @@
+             "\(rate(\.shown)) shown/s · \(rate(\.ticks)) Hz · \(cpu) CPU cores\n" +
+             Self.cadence(gaps) + "\n" +
+             String(format: "Mac P95 %.1f ms", p95) + " · Timers \(lateness)" +
++            Self.presentationLine(set.map { $0.displayed }) +
+             SwapReceipt.report(set.map { $0.returns }, detail: false)
+     }
+
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -1179,7 +1179,8 @@
+                 }
+                 try await Task.sleep(nanoseconds: UInt64(MotionPair.duration * 1e9))
+                 guard let b = motionPoint(id, precise, false),
+-                      trial.append(a, b, precise: precise, stamp: { henge_vm_swap_stamp($0) }) else { return }
++                      trial.append(a, b, precise: precise, stamp: { henge_vm_swap_stamp($0) },
++                                   presented: { henge_vm_frame_stamp($0) }) else { return }
+             } catch { return }
+         }
+         if let summary = trial.summary { result = summary + "\nTimer setting restored." }
+--- a/tests/replay_stamps.py
++++ b/tests/replay_stamps.py
+@@ -6,11 +6,22 @@
+ end=src.index("static _Atomic uint64_t hv_shown;",start)
+ excerpt=src[start:end]
+ assert "count_shown_swap" in excerpt and "count_submitted_swap" in excerpt
++# A test-only substitution forces reuse between the first ordinal read
++# and payload read without depending on a race actually occurring.
++mark='    uint64_t us = atomic_load_explicit(&frame_stamps[i].us, memory_order_acquire);'
++assert excerpt.count(mark)==1
++excerpt=excerpt.replace(mark,'''    if (reuse_slot) {
++        atomic_store_explicit(&frame_stamps[i].number,0,memory_order_release);
++        atomic_store_explicit(&frame_stamps[i].us,12345,memory_order_release);
++        if (reuse_slot==2) atomic_store_explicit(&frame_stamps[i].number,number+FRAME_STAMPS,memory_order_release);
++    }
++'''+mark)
+ pre=r'''
+ #include <assert.h>
+ #include <stdio.h>
+ #include <stdint.h>
+ #include <stdatomic.h>
++static int reuse_slot;
+ '''
+ post=r'''
+ static void sample(unsigned hz,unsigned skip) {
+@@ -50,6 +61,14 @@
+     }
+     assert(henge_vm_guest_swaps()==360000 && henge_vm_content_frames()==300000);
+     puts("PASS 289 360000 submitted swaps, 300000 fresh, repeats and stale serials ignored");
++    assert(henge_vm_frame_stamp(300000)>0);
++    reuse_slot=1;
++    assert(!henge_vm_frame_stamp(300000));
++    reuse_slot=2;
++    assert(!henge_vm_frame_stamp(299999));
++    reuse_slot=0;
++    assert(henge_vm_frame_stamp(299998)>0);
++    puts("PASS 293 interrupted and recycled presentation slots");
+     return 0;
+ }
+ '''
+--- a/tests/test_matched_motion.py
++++ b/tests/test_matched_motion.py
+@@ -43,6 +43,7 @@
+     var hz=120
+     var lowMotion=false
+     var badStamp=false
++    var missingFrame=false
+     var badCount=false
+     var offered:UInt64=120
+     var missingPage=false
+@@ -118,6 +119,10 @@
+     func guest_swaps()->UInt64 {swaps}
+     func presented_frames()->UInt64 {content}
+     func app_cpu_us()->UInt64 {sampleCPU}
++    func frame_stamp(_ i:UInt64)->UInt64 {
++        guard !missingFrame && i>old && i<=content else {return 0}
++        return (i-old)*(precise ? 8_333 : 16_667)
++    }
+     func swap_stamp(_ i:UInt64)->UInt64 {
+         guard !badStamp, i>old, i<=swaps else {return 0}
+         return (i-old)*(precise ? 10_000 : 16_667)
+@@ -140,6 +145,13 @@
+         if world.failure.isEmpty {
+             precondition(world.calls == [false,true,true,false,deadlineAssist])
+             precondition(abs(world.clock-19.2)<0.00001)
++            if world.missingFrame {
++                precondition(sampleReport.contains("Fresh gaps unavailable"))
++                precondition(!sampleReport.contains("Fresh P95"))
++            } else {
++                precondition(sampleReport.contains("Fresh P95 8.3 ms · 0/638 gaps ≥12.5 ms"))
++                precondition(sampleReport.contains("Fresh P95 16.7 ms · 382/382 gaps ≥12.5 ms"))
++            }
+             for expected in ["Regular · 60 fresh FPS","Precise · 100 fresh FPS",
+                 "Off / On / On / Off · 60 / 100 / 100 / 60","120 Hz","Mac P95 10.0 ms",
+                 "Mac P95 16.7 ms","Timers 0.10 ms","Timers 0.50 ms","Timer setting restored.",
+@@ -203,6 +215,48 @@
+             == "Mac median 16.7 ms · Near 8 ms 33% · Near 17 ms 33%")
+         precondition(MotionPair.cadence([33_332,33_334]).contains("Near 8 ms 0% · Near 17 ms 0%"))
+         print("PASS 291 swap cadence boundaries, 30, 60 and 120 Hz")
++        let fast = [UInt64](repeating:8_333,count:20)
++        let slow = [UInt64](repeating:16_667,count:20)
++        let line = MotionPair.presentationLine([fast,slow])
++        precondition(line == "\nFresh P95 16.7 ms · 20/40 gaps ≥12.5 ms",line)
++        precondition(MotionPair.presentationLine([fast,fast]).contains("8.3 ms · 0/40"))
++        var at = fast
++        at[0] = 12_499
++        at[1] = 12_500
++        precondition(MotionPair.presentationLine([fast,at]).contains("8.3 ms · 1/40"))
++        at[2] = 500_000
++        precondition(MotionPair.presentationLine([fast,at]).contains("12.5 ms · 2/40"))
++        at[2] += 1
++        for missing in [[nil,fast],[fast,nil],[fast],[fast,at],[fast,[]]] as [[[UInt64]?]] {
++            precondition(MotionPair.presentationLine(missing).contains("unavailable"))
++        }
++        var visits = 0
++        let short = MotionPair.presentationGaps(100,121) { i in
++            visits += 1
++            return (i - 100) * 8_333
++        }
++        precondition(visits == 21 && short == fast)
++        let end = UInt64.max
++        let nearMax = MotionPair.presentationGaps(end-21,end) { ($0 - (end-21)) * 16_667 }
++        precondition(nearMax == slow)
++        let full = MotionPair.presentationGaps(0,2048) { $0 * 8_333 }
++        precondition(full?.count == 2047)
++        for (a,b) in [(0,0),(0,20),(90,89),(0,2049),(0,end),(end,end)] as [(UInt64,UInt64)] {
++            let bad = MotionPair.presentationGaps(a,b) { _ in preconditionFailure() }
++            precondition(bad == nil)
++        }
++        for i in 1...21 {
++            let bad = MotionPair.presentationGaps(0,21) { $0 == UInt64(i) ? 0 : $0*8_333 }
++            precondition(bad == nil)
++        }
++        for t in [UInt64(19),20,500_021] {
++            let bad = MotionPair.presentationGaps(0,21) { $0 == 21 ? t : $0 }
++            precondition(bad == nil)
++        }
++        let absent = TestView()
++        absent.world.missingFrame = true
++        await absent.exercise()
++        print("PASS 293 fresh presentation windows, P95 rank, missing callbacks, bounds and rollback")
+         var trials=0
+         for original in [false,true] {
+             let full=TestView()
