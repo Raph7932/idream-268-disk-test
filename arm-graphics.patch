@@ -1,0 +1,319 @@
+--- /dev/null
++++ b/tests/native/adapt.py
+@@ -0,0 +1,76 @@
++"""Test-only Linux host layer. No change to the iOS or macOS engine."""
++from pathlib import Path
++import re
++here=Path(__file__).resolve().parent
++def sub(s,a,b):
++    assert s.count(a)==1,a
++    return s.replace(a,b)
++def f(path,fn):
++    path=Path(path)
++    path.write_text(fn(path.read_text()))
++def label(s):
++    # External symbols are not prefixed on ELF. Keep assembler and C macros.
++    s=re.sub(r'(?<![\w)])_(?=[a-zA-Z]|\\name)','',s)
++    s=re.sub(r'\b(\w+)@PAGEOFF',r':lo12:\1',s)
++    s=re.sub(r'\b(\w+)@PAGE',r'\1',s)
++    return s
++def jit(s):
++    s=(here/'region.inc').read_text()+'\n'+s[s.index('int hv_jit_region_attach('):]
++    return s[:s.index('void hv_jit_finish(')]+'''void hv_jit_finish(HvJitRegion *r,uint32_t *p,size_t words) {
++    if(!p || !words)return;
++    clear((uint8_t *)p+r->rw_diff,words*4);
++    clear((uint8_t *)p,words*4);
++}
++void hv_jit_finish2(HvJitRegion *r,uint32_t *a,size_t na,uint32_t *b,size_t nb) {
++    hv_jit_finish(r,a,na);
++    hv_jit_finish(r,b,nb);
++}
++void hv_jit_finish_branch(HvJitRegion *r,uint32_t *p) {
++    hv_jit_finish(r,p,1);
++}
++
++'''+s[s.index('/* Any thread: an even number'):]
++def commpage(s):
++    s=sub(s,'#define COMMPAGE_TIMEBASE_OFFSET 0xfffffc088ull', '''static const uint64_t clock_offset=0;
++#define COMMPAGE_TIMEBASE_OFFSET ((uintptr_t)&clock_offset)''')
++    return sub(s,'if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;', 'if (type < 0) type = 1;')
++def scene(s):
++    s=sub(s,'PERIOD=200000, N=8,','N=8,')
++    s=sub(s,'static HvMachine m;', 'static unsigned PERIOD;\nstatic HvMachine m;')
++    s=sub(s,'CHECK(mach_timebase_info(&tb)==KERN_SUCCESS && 24*tb.numer==1000*tb.denom && ID_CAN_PARK);','''CHECK(mach_timebase_info(&tb)==KERN_SUCCESS && !ID_CAN_PARK && tb.denom>=1000000);
++    PERIOD=tb.denom/120;''')
++    s=sub(s,'v->x[7]=i*21000ull;', 'v->x[7]=i*(uint64_t)PERIOD*21/200;')
++    s=sub(s,'CHECK(!!waits==(mode<2) && !!observed_sites()==(mode&1));','CHECK(!waits && !extra && !!observed_sites()==(mode&1));')
++    s=sub(s,'CHECK(stamp[done]>=24*latency[scene]);','CHECK(stamp[done]>=ticks_per_second()*latency[scene]/1000000);')
++    s=sub(s,'trial(round,scene,mode,round<0?60:720);','''trial(round,scene,mode,round<0?60:240);''')
++    # Guest event counts and readbacks only. No host-dependent timing data.
++    a=s.index('#define U(v)')
++    b=s.index('    fflush(stdout);',a)
++    s=s[:a]+'''    CHECK(events==frames*(8+send) && fast.max>=fast.min && half.max>=half.min);
++    printf("RING round=%d pattern=%s mode=%d frames=%u produced=%u events=%u acknowledged=%llu interrupts=%llu reads=%llu sites=%llu hz=%llu\\n",
++        round,names[scene],mode,frames,produced,events,(unsigned long long)cpus[0].x[29],
++        (unsigned long long)cpus[0].x[30],(unsigned long long)reads,
++        observed_sites(),(unsigned long long)ticks_per_second());
++'''+s[b:]
++    return s
++def device(s):
++    s=sub(s,'delay_us*24ull','delay_us*ticks_per_second()/1000000')
++    s=sub(s,'    delay_us=delay;', '''    const char *override=getenv("ID_GRAPHICS_DELAY");
++    delay_us=override?(unsigned)atoi(override):delay;
++    CHECK(delay_us>=delay && delay_us<=16000);''')
++    return s
++def build():
++    root=Path('tests/native')
++    for name in ('mach/mach_time.h','mach/mach.h','pthread/qos.h','CoreFoundation/CoreFoundation.h','os/lock.h','dispatch/dispatch.h'):
++        p=root/name
++        p.parent.mkdir(parents=True,exist_ok=True)
++        p.write_text('#include "../'+('queue.h' if 'dispatch' in name else 'platform.h')+'"\n')
++    f('host/jit_region.c',jit)
++    f('core/translate.c',commpage)
++    f('host/enter.S',label)
++    f('tests/cadence/cadence.S',label)
++    f('tests/cadence/scene.c',scene)
++    f('tests/cadence/device.inc',device)
++    f('core/dispatch.c',lambda s:sub(s,'(long)(ticks * 1000 / 24)','(long)(ticks * 1000000000ull / ticks_per_second())'))
++    f('core/idream_deadline.h',lambda s:'#include <mach/mach_time.h>\n'+sub(sub(s,'UINT64_C(24000)','(ticks_per_second()/1000)'),'UINT64_C(2400)','(ticks_per_second()/10000)'))
++if __name__=='__main__':build()
+--- /dev/null
++++ b/tests/native/platform.h
+@@ -0,0 +1,80 @@
++/* Functional ARM64 guest checks. No host latency comparison. */
++#ifndef ID_NATIVE_HOST_TEST
++#define ID_NATIVE_HOST_TEST
++#include <stdint.h>
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <linux/futex.h>
++#define KERN_SUCCESS 0
++#define QOS_CLASS_USER_INITIATED 0
++#define THREAD_BASIC_INFO_COUNT 0
++#define THREAD_BASIC_INFO 0
++#define TH_STATE_RUNNING 1
++typedef int mach_port_t;
++typedef int mach_msg_type_number_t;
++typedef void *thread_info_t;
++typedef struct {int seconds,microseconds;} TestTime;
++typedef struct {int run_state;TestTime user_time,system_time;} thread_basic_info_data_t;
++typedef struct {unsigned numer,denom;} mach_timebase_info_data_t;
++static inline int thread_info(int a,int b,void *p,int *n) {
++    (void)a;(void)b;(void)p;(void)n;return -1;
++}
++static inline int pthread_set_qos_class_self_np(int a,int b) {(void)a;(void)b;return -1;}
++static inline uint64_t clock_gettime_nsec_np(clockid_t clk) {
++    struct timespec t;
++    if(clock_gettime(clk,&t)) __builtin_trap();
++    return t.tv_sec*UINT64_C(1000000000)+t.tv_nsec;
++}
++static inline uint64_t mach_absolute_time(void) {
++    uint64_t v;
++    __asm__ volatile("isb; mrs %0, cntvct_el0":"=r"(v));
++    return v;
++}
++static inline int mach_timebase_info(mach_timebase_info_data_t *t) {
++    uint64_t v;
++    __asm__ volatile("mrs %0, cntfrq_el0":"=r"(v));
++    if(!v || v>UINT32_MAX)return -1;
++    t->denom=(unsigned)v;t->numer=1000000000u;
++    return 0;
++}
++static inline int mach_thread_self(void) {return 0;}
++static inline int mach_task_self(void) {return 0;}
++static inline int mach_port_deallocate(int x,int y) {(void)x;(void)y;return 0;}
++static inline int pthread_cond_timedwait_relative_np(pthread_cond_t *cv,pthread_mutex_t *mu,const struct timespec *span) {
++    struct timespec t;
++    clock_gettime(CLOCK_REALTIME,&t);
++    t.tv_sec+=span->tv_sec;
++    t.tv_nsec+=span->tv_nsec;
++    if(t.tv_nsec>=1000000000L){t.tv_sec++;t.tv_nsec-=1000000000L;}
++    return pthread_cond_timedwait(cv,mu,&t);
++}
++#endif
++/* Additional test-only definitions for the synthetic graphics workload. */
++#ifndef RING_HOST_INCLUDED
++#define RING_HOST_INCLUDED
++#include <errno.h>
++#include <stdlib.h>
++static inline uint64_t ticks_per_second(void) {
++    uint64_t hz;
++    __asm__ volatile("mrs %0, cntfrq_el0":"=r"(hz));
++    return hz;
++}
++static inline void mach_wait_until(uint64_t deadline) {
++    for (;;) {
++        uint64_t at=mach_absolute_time();
++        if(at>=deadline)return;
++        uint64_t ns=(deadline-at)*1000000000ull/ticks_per_second();
++        struct timespec span={(time_t)(ns/1000000000),ns%1000000000};
++        if(nanosleep(&span,NULL)!=0 && errno!=EINTR)abort();
++    }
++}
++typedef const void *CFTypeRef;
++static inline CFTypeRef CFRetain(const void *p) {abort();}
++static inline void CFRelease(CFTypeRef p) {abort();}
++typedef pthread_mutex_t os_unfair_lock;
++#define OS_UNFAIR_LOCK_INIT ((pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER)
++#define os_unfair_lock_lock pthread_mutex_lock
++#define os_unfair_lock_unlock pthread_mutex_unlock
++#endif
+--- /dev/null
++++ b/tests/native/region.inc
+@@ -0,0 +1,43 @@
++/* The same split cache interface as the Mac test. The file is anonymous,
++   its descriptor closes here and no individual mapping has both W and X. */
++#include "jit_region.h"
++#include <sys/mman.h>
++#include <unistd.h>
++#include <stdint.h>
++#include <string.h>
++#include <stdlib.h>
++#include <linux/memfd.h>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <limits.h>
++#define TARGET_OS_OSX 0
++int __ulock_wait(uint32_t op,void *word,uint64_t value,uint32_t us) {
++    (void)op;
++    struct timespec span={us/1000000u,(us%1000000u)*1000L};
++    return syscall(SYS_futex,word,FUTEX_WAIT_PRIVATE,(uint32_t)value,&span,NULL,0);
++}
++int __ulock_wake(uint32_t op,void *word,uint64_t value) {
++    (void)op;(void)value;
++    return syscall(SYS_futex,word,FUTEX_WAKE_PRIVATE,INT_MAX,NULL,NULL,0);
++}
++static void clear(uint8_t *at,size_t n) {
++    __builtin___clear_cache((char *)at,(char *)at+n);
++}
++int hv_jit_region_open(HvJitRegion *r,size_t bytes) {
++    size_t n=bytes<4096?4096:bytes;
++    int fd=memfd_create("test-jit",MFD_CLOEXEC);
++    if(fd<0)return -1;
++    if(ftruncate(fd,n)!=0){close(fd);return -1;}
++    void *code=mmap(NULL,n,PROT_READ|PROT_EXEC,MAP_SHARED,fd,0);
++    void *write=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
++    close(fd);
++    if(code==MAP_FAILED || write==MAP_FAILED || hv_jit_region_attach(r,code,write,n)) {
++        if(code!=MAP_FAILED)munmap(code,n);
++        if(write!=MAP_FAILED)munmap(write,n);
++        return -1;
++    }
++    r->owned=1;
++    r->capacity=bytes/4;
++    return 0;
++}
+--- /dev/null
++++ b/tests/native/queue.h
+@@ -0,0 +1,67 @@
++/* Linux functional test only. A dedicated FIFO, with a final join that
++   guarantees every packet and interrupt completed before reading results. */
++#include "platform.h"
++#include <errno.h>
++#include <stdlib.h>
++typedef struct TestActions {
++    pthread_mutex_t mu;
++    pthread_cond_t cv;
++    pthread_t worker;
++    unsigned first,last;
++    int stopping,joined;
++    struct { void (*f)(void *); void *p; } item[64];
++} *dispatch_queue_t;
++#define DISPATCH_QUEUE_SERIAL 0
++static void *service(void *ctx) {
++    dispatch_queue_t q=ctx;
++    CHECK(!pthread_mutex_lock(&q->mu));
++    for(;;) {
++        while(q->first==q->last && !q->stopping)CHECK(!pthread_cond_wait(&q->cv,&q->mu));
++        if(q->first==q->last)break;
++        unsigned i=q->first++%64;
++        void *p=q->item[i].p;
++        void (*f)(void *)=q->item[i].f;
++        CHECK(!pthread_mutex_unlock(&q->mu));
++        f(p);
++        CHECK(!pthread_mutex_lock(&q->mu));
++    }
++    CHECK(!pthread_mutex_unlock(&q->mu));
++    return NULL;
++}
++static int dispatch_queue_attr_make_with_qos_class(int a,int b,int c){return 0;}
++static dispatch_queue_t dispatch_queue_create(const char *name,int flags){
++    dispatch_queue_t q=calloc(1,sizeof *q);
++    CHECK(q && !pthread_mutex_init(&q->mu,NULL) && !pthread_cond_init(&q->cv,NULL));
++    CHECK(!pthread_create(&q->worker,NULL,service,q));
++    return q;
++}
++static void dispatch_async_f(dispatch_queue_t q,void *p,void (*f)(void *)) {
++    CHECK(!pthread_mutex_lock(&q->mu));
++    CHECK(!q->stopping && q->last-q->first<64);
++    unsigned i=q->last++%64;
++    q->item[i].p=p;
++    q->item[i].f=f;
++    pthread_cond_signal(&q->cv);
++    CHECK(!pthread_mutex_unlock(&q->mu));
++}
++static void dispatch_sync_f(dispatch_queue_t q,void *p,void (*f)(void *)) {
++    CHECK(!pthread_mutex_lock(&q->mu));
++    CHECK(!q->stopping);
++    q->stopping=1;
++    pthread_cond_signal(&q->cv);
++    CHECK(!pthread_mutex_unlock(&q->mu));
++    CHECK(!pthread_join(q->worker,NULL));
++    CHECK(q->first==q->last);
++    q->joined=1;
++    f(p);
++}
++static void dispatch_release(dispatch_queue_t q) {
++    CHECK(q->joined && !pthread_cond_destroy(&q->cv) && !pthread_mutex_destroy(&q->mu));
++    free(q);
++}
++#define OS_SYNC_WAIT_ON_ADDRESS_NONE 0
++#define OS_CLOCK_MACH_ABSOLUTE_TIME 0
++static int os_sync_wait_on_address_with_timeout(int *word,int expected,int bytes,int flags,int epoch,uint64_t ns) {
++    struct timespec span={0,(long)ns};
++    return nanosleep(&span,NULL);
++}
+--- /dev/null
++++ b/tests/native/validate.py
+@@ -0,0 +1,38 @@
++"""Run the same translated guest, including severe graphics delays, as a functional check only."""
++from subprocess import run
++from os import environ
++from collections import Counter
++def execute(r,s,m):
++    e=dict(environ)
++    if r>=0:
++        e['ID_GRAPHICS_DELAY']=['4050','10900','15400'][r]
++        e['HV_COMPACT_JIT_METADATA']=str((s+r)&1)
++        e['HV_BIT_LOOPS']=str((s+r+1)&1)
++        e['HV_GROUPS']='9'
++    trial=run(['build/test_ring',str(r),str(s),str(m)],text=True,capture_output=True,env=e,timeout=35)
++    if trial.returncode:
++        print('FAIL',r,s,m,trial.stdout[-200:],trial.stderr[-500:],flush=True)
++        trial.check_returncode()
++    lines=[line for line in trial.stdout.splitlines() if line.startswith('RING ')]
++    assert len(lines)==1
++    print(lines[0],flush=True)
++    q={k:int(v) for k,v in (term.split('=') for term in lines[0].split()[1:]) if k!='pattern'}
++    assert q['round']==r and q['mode']==m and q['events']==q['frames']*(8+(s==6))
++    assert q['frames']>=q['produced']==q['acknowledged']>1 and q['interrupts']>=q['produced']
++    assert bool(q['sites'])==bool(m&1)
++    assert bool(q['reads'])==(s not in (0,5))
++    missed=q['frames']-q['produced']
++    if r>=1:assert missed>q['frames']//8
++    return Counter(events=q['events'],acknowledged=q['acknowledged'],buffers=8,commands=12*q['acknowledged'],skipped=missed)
++total=Counter()
++for shape in range(7):
++    for mode in range(4):
++        total+=execute(-1,shape,mode)
++assert total['events']==13680
++print("PASS 28 ARM64 graphics smoke cases",dict(total),flush=True)
++for r in range(3):
++    for shape in range(7):
++        for mode in range(2):
++            total+=execute(r,shape,mode)
++assert total['events']==13680+3*2*240*57 and total['buffers']==560
++print("PASS 70 ARM64 graphics cases including deliberately skipped updates",dict(total),flush=True)

@@ -1,0 +1,171 @@
+--- a/core/cpu.h
++++ b/core/cpu.h
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+@@ -109,6 +110,9 @@
+     uint64_t jump_return;     /* 0x540: return not predicted */
+     uint64_t jump_second;     /* 0x548: try the second way */
+     uint64_t jump_flags, jump_addr; /* 0x550 and 0x558: per-CPU scratch */
++    /* Host-only, in the alignment gap before the TLB. Only this CPU's
++       timer update writes it. Never part of a saved guest register. */
++    uint64_t clock_due;      /* 0x560: low-half armed precise deadline or zero */
+     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+        so toggling PAN (the kernel does it around every user copy) flushes nothing.
+        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
+@@ -235,6 +239,7 @@
+ _Static_assert(offsetof(HvCpu, jump_miss) == HV_CPU_JUMP_MISS && offsetof(HvCpu, jump_return) == HV_CPU_JUMP_RETURN &&
+                offsetof(HvCpu, jump_second) == HV_CPU_JUMP_SECOND, "indirect helper locations");
+ _Static_assert(offsetof(HvCpu, jump_flags) == 0x550 && offsetof(HvCpu, jump_addr) == 0x558, "jump scratch");
++#define HV_CPU_CLOCK_DUE   0x560
+ #define HV_CPU_TLB         0x580
+ #define HV_CPU_RET_SALT    0x500
+ #define HV_CPU_GADDEND     0x4c0
+@@ -261,6 +266,7 @@
+ _Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
+ _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
+ _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
++_Static_assert(offsetof(HvCpu, clock_due) == HV_CPU_CLOCK_DUE, "HvCpu clock hint");
+ _Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
+ _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
+ _Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+@@ -299,6 +300,7 @@
+     HvJitMetadata slot_site; /* the B in each exit's stub that chaining rewrites to jump to the target */
+     HvJitMetadata slot_stub; /* what that B goes to while it isn't chained */
+     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */
++    int counter_poll;
+     int bit_loops;            /* fixed at engine startup */
+     int jump_mode;            /* shared fallback code for indirect jumps */
+     int share_miss_code;      /* reuse memory miss handlers, selected once on boot */
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+@@ -121,6 +122,8 @@
+        code), so the region filling, not this table, is what flushes; two
+        chainable exits each at most. Untouched entries cost nothing. */
+     const char *bits = getenv("HV_BIT_LOOPS");
++    const char *poll = getenv("ID_COUNTER_POLL");
++    m->counter_poll = poll && !strcmp(poll,"1");
+     m->bit_loops = bits && !strcmp(bits,"1") && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP;
+     const char *shared = getenv("HV_SHARE_MISS");
+     m->share_miss_code = shared && atoi(shared) == 1;
+--- a/devices/timer.c
++++ b/devices/timer.c
+@@ -1,7 +1,9 @@
++/* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-30. Avoid wrapped host deadlines for long guest timers. */
+ #include "timer.h"
+
+ #include "sysreg.h"
++#include "idream_park.h"
+ #include "machine.h"
+
+ static uint64_t one(HvGic *g, int c, int ppi, uint64_t ctl, uint64_t cval, uint64_t now, uint64_t offset) {
+@@ -32,7 +34,11 @@
+     }
+     uint64_t v = one(g, (int)cpu->index, HV_PPI_VTIMER, cpu->cntv_ctl, cpu->cntv_cval, now, cpu->cntvoff);
+     uint64_t p = one(g, (int)cpu->index, HV_PPI_PTIMER, cpu->cntp_ctl, cpu->cntp_cval, now, 0);
+-    if (!v) return p;
+-    if (!p) return v;
+-    return v < p ? v : p;
++    uint64_t due = !v || (p && p < v) ? p : v;
++    /* This hint may ask for one ordinary device tick. The tick still
++       rechecks the clocks, masks and enable bits before firing an IRQ.
++       A change of the live policy takes effect at the next timer update. */
++    cpu->clock_due = due < (1ull<<63) &&
++        __atomic_load_n(&hv_idream_address_waits,__ATOMIC_RELAXED) ? due : 0;
++    return due;
+ }
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-30. Preserve guest x15 and EL0 timer permissions. */
+ /* Modified 2026-12-29. Direct local bit-test loops inspired by Henge #269. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+@@ -1680,6 +1681,20 @@
+     return 0;
+ }
+
++/* Reuse the host counter before applying CNTVOFF. Both operands have
++   bit 63 clear, so the high bit of the difference tests ordering without
++   modifying NZCV. x6 is scratch. A stolen destination is in x15.
++   Do not deliver an interrupt here. Ask the next checked exit to poll. */
++static void put_counter_poll(Emit *e, int r) {
++    put(e, LDR_X(6,28,HV_CPU_CLOCK_DUE));
++    put(e, 0xb4000000u | 6<<5 | 6);                        /* cbz x6,done */
++    put(e, 0xb7f80000u | 5<<5 | (uint32_t)r);              /* tbnz clock,#63,done */
++    put(e, SUB_X(6,r,6));
++    put(e, 0xb7f80000u | 3<<5 | 6);                        /* tbnz x6,#63,done */
++    put(e, 0x52800026u);                                     /* mov w6,#1 */
++    put(e, 0xb9000000u | (HV_CPU_EXIT_REQ/4)<<10 | 28<<5 | 6);
++}
++
+ /* The guest's physical counter is the host's mach_absolute_time: the counter
+    register the commpage names plus the commpage's offset, read the way libsystem
+    does; its virtual counter is that less the CPU's CNTVOFF (the count when the
+@@ -1708,6 +1723,8 @@
+     put_lit(e, 6, COMMPAGE_TIMEBASE_OFFSET);
+     put(e, LDR_X(6, 6, 0));
+     put(e, ADD_LSL(r, r, 6, 0));
++    if (e->m->counter_poll && !e->no_ijc && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP &&
++        !hv_knob[HV_K_TEST3]) put_counter_poll(e,r);
+     if (!physical) {
+         put(e, LDR_X(6, 28, HV_CPU_CNTVOFF));
+         put(e, SUB_X(r, r, 6));
+--- a/tests/test_counter_logic.c
++++ b/tests/test_counter_logic.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-30. Exercise the actual virtual and physical timer
+    code with a controllable counter and an observable interrupt sink. */
+ #include <stdint.h>
+@@ -13,10 +14,11 @@
+ typedef struct {
+     HvMachine *m;
+     HvPerCpu *pc_state;
+-    uint64_t index,timer_due,cntvoff,cntv_cval,cntp_cval,cntv_ctl,cntp_ctl;
++    uint64_t clock_due,index,timer_due,cntvoff,cntv_cval,cntp_cval,cntv_ctl,cntp_ctl;
+ } HvCpu;
+ typedef struct {int pending[32];} HvGic;
+ static uint64_t host;
++static int hv_idream_address_waits;
+ static uint64_t hv_counter(void){return host;}
+ static void hv_gicv3_set_ppi(HvGic *g,int c,int ppi,int fired) {
+     CHECK(!c && (ppi==27 || ppi==30));
+@@ -33,6 +35,12 @@
+     host=1000;c.cntvoff=100;c.cntv_ctl=c.cntp_ctl=1;
+     c.cntv_cval=UINT64_MAX;c.cntp_cval=1001;
+     CHECK(hv_timer_update(&g,&c)==1001);
++    CHECK(!c.clock_due);
++    hv_idream_address_waits=1;
++    CHECK(hv_timer_update(&g,&c)==1001 && c.clock_due==1001);
++    hv_idream_address_waits=0;
++    CHECK(hv_timer_update(&g,&c)==1001 && !c.clock_due);
++    hv_idream_address_waits=1;
+     c.cntp_ctl=0;
+     CHECK(hv_timer_update(&g,&c)==UINT64_MAX);
+     c.cntv_cval=UINT64_MAX-99;
+@@ -60,7 +68,9 @@
+             if(guest>host)resumed++;
+         }
+         uint64_t want=(!phy || (v && v<phy))?v:phy;
++        hv_idream_address_waits=next()&1;
+         uint64_t actual=hv_timer_update(&g,&c);
++        CHECK(c.clock_due==(hv_idream_address_waits && want<(1ull<<63)?want:0));
+         CHECK(actual==want && (!actual || actual>host));
+         CHECK(g.pending[27]==vfired && g.pending[30]==pfired);
+         adjusted+=(v==UINT64_MAX && actual!=v);
