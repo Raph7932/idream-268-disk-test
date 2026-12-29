@@ -1,0 +1,427 @@
+--- /dev/null
++++ b/tests/cadence/cadence.S
+@@ -0,0 +1,100 @@
++// Eight translated EL1 CPUs, with virtual timer interrupts and optional IPIs.
++// x0 pixels, x1 64-byte blocks/update, x2 IRQ times, x3 finished times,
++// x4 period, x5 sample count, x8 strips, x13 active loop or WFI.
++    .text
++    .p2align 14
++    .globl _cadence_begin
++    .globl _cadence_exit
++    .globl _cadence_fault
++    .globl _cadence_vectors
++    .globl _cadence_end
++_cadence_begin:
++    mov x24, #0
++    mov x25, #0
++    mov x11, #0
++    mov x21, #0
++    mov x17, #0
++    mrs x20, cntvct_el0
++    add x20, x20, x4
++    add x20, x20, x7
++    mov x26, x20
++    msr cntv_cval_el0, x20
++    mov x19, #1
++    msr cntv_ctl_el0, x19
++    msr daifclr, #2
++1:  cmp x11, x21
++    b.ne 4f
++    cbz x13, 2f
++    // Active scene update between timer interrupts.
++    add x17, x17, #1
++    add v1.4s, v1.4s, v0.4s
++    eor v2.16b, v1.16b, v2.16b
++    b 1b
++2:  msr daifset, #2
++    cmp x11, x21
++    b.ne 3f
++    wfi
++3:  msr daifclr, #2
++    b 1b
++4:  mov x9, x21
++    mov x14, x6
++10:
++    sub x16, x9, #1
++    udiv x10, x16, x8
++    msub x10, x10, x8, x16
++    mul x10, x10, x1
++    add x10, x0, x10, lsl #6
++    dup v0.4s, w9
++    mov x12, x1
++5:  stp q0, q0, [x10]
++    stp q0, q0, [x10, #32]
++    add x10, x10, #64
++    subs x12, x12, #1
++    b.ne 5b
++    subs x14, x14, #1
++    b.ne 10b
++    mrs x10, cntvct_el0
++    str x10, [x3, x16, lsl #3]
++    mov x11, x9
++    cmp x11, x5
++    b.ne 1b
++    b _cadence_exit
++_cadence_fault:
++    mov x5, #0
++    b _cadence_exit
++_cadence_exit:
++    nop
++    .p2align 11
++_cadence_vectors:
++    b _cadence_fault
++    .space 0x1fc
++    b _cadence_fault
++    .space 0x7c
++    // IRQ taken at EL1 using SP_EL1. Preserve the progress of any current fill.
++    mrs x22, cntvct_el0
++    mrs x23, S3_0_C12_C12_0
++    cmp x23, #3
++    b.eq 9f
++    cmp x23, #27
++    b.ne _cadence_fault
++    cmp x21, x5
++    b.hs _cadence_fault
++    str x22, [x2, x21, lsl #3]
++    add x21, x21, #1
++    cmp x21, x5
++    b.hs 6f
++    add x20, x20, x4
++    msr cntv_cval_el0, x20
++    b 7f
++6:  msr cntv_ctl_el0, xzr
++7:  cbz x27, 8f
++    cmp x21, x28
++    b.hi 8f
++    msr S3_0_C12_C11_5, x27
++    add x25, x25, #1
++8:  msr S3_0_C12_C12_1, x23
++    eret
++9:  add x24, x24, #1
++    b 8b
++    .p2align 14
++_cadence_end:
+--- /dev/null
++++ b/tests/cadence/scene.c
+@@ -0,0 +1,245 @@
++/* A software ARM64 EL1 fixture with real translated timer writes, exception
++   entry, acknowledgement, WFI, guest stores and eret. No desktop or GPU. */
++#include "dispatch.h"
++#include "machine.h"
++#include "timer.h"
++#include "idream_clock_wait.h"
++#include <pthread/qos.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#define CHECK(v) do {if (!(v)) {fprintf(stderr,"FAIL scene line %d\n",__LINE__); abort();}} while(0)
++enum { WIDTH=2752, HEIGHT=2064, SZ=WIDTH*HEIGHT*4, PAGE=16384, MAX=2000,
++       PERIOD=200000, N=8, SURFACE=(SZ+PAGE-1)&~(PAGE-1), ARENA=SURFACE+(4*N-1)*PAGE };
++enum { DIST=0x10000000, RD=0x11000000 };
++static HvMachine m;
++static HvCpu cpus[N];
++static _Atomic int kicker_stopped;
++static uint64_t polls, extras, kickCPU;
++static inline uint64_t clock_cpu(void) {
++    return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++}
++#include "controller.inc"
++extern const unsigned char cadence_begin[],cadence_exit[],cadence_fault[],cadence_vectors[],cadence_end[];
++static const char *names[]={"strip","screen","triple","handoff","active"};
++struct ClockWindow win[N];
++int policy;
++__thread unsigned worker_number;
++static uint64_t worker_cpu[N];
++static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cv=PTHREAD_COND_INITIALIZER;
++static int ready, go;
++static void *worker(void *arg) {
++    HvCpu *cpu=arg;
++    worker_number=cpu->index;
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    pthread_mutex_lock(&mu);
++    ready++;
++    pthread_cond_broadcast(&cv);
++    while (!go) pthread_cond_wait(&cv,&mu);
++    pthread_mutex_unlock(&mu);
++    uint64_t initial=clock_cpu();
++    int result=hv_run(cpu);
++    worker_cpu[cpu->index]=clock_cpu()-initial;
++    if (result!=HV_EXIT_HALT || cpu->pc!=m.stop_pc || cpu->x[21]!=cpu->x[5] || cpu->x[11]!=cpu->x[5]) {
++        fprintf(stderr,"FAIL core %u exit=%d pc_delta=%lld esr=%llx intid=%llu irq=%llu done=%llu\n",
++                (unsigned)cpu->index,result,(long long)(cpu->pc-(uintptr_t)cadence_begin),
++                (unsigned long long)cpu->esr_el1,(unsigned long long)cpu->x[23],
++                (unsigned long long)cpu->x[21],(unsigned long long)cpu->x[11]);
++        abort();
++    }
++    return NULL;
++}
++static uint64_t timer(HvMachine *vm,HvCpu *v) {
++    return hv_timer_update(vm->gic,v);
++}
++static void write32(uint64_t addr,uint32_t value) {
++    CHECK(hv_phys_write(&m,addr,&value,sizeof value)==0);
++}
++static void configure(void) {
++    CHECK(!hv_machine_init(&m,8<<20));
++    hv_knob[HV_K_GROUPS]=HV_GROUPS_REUSE_STARTUP;
++    hv_knob[HV_K_SYNCWAIT]=2;
++    hv_knob[HV_K_SUPERBLOCKS]=1;
++    for (int i=0;i<N;i++) {
++        HvCpu *cpu=&cpus[i];
++        hv_cpu_reset_index(cpu,&m,i);
++        cpu->mpidr=i;
++        cpu->cpacr_el1=3u<<20;
++        cpu->vbar_el1=(uintptr_t)cadence_vectors;
++        cpu->pc=(uintptr_t)cadence_begin;
++    }
++    CHECK(m.ncpus==N && m.jump_mode==2 && m.share_miss_code && m.chain && !m.big_lock_on);
++    m.stop_pc=(uintptr_t)cadence_exit;
++    m.stop_pc2=(uintptr_t)cadence_fault;
++    HvGic *g=hv_gicv3_create(&m,DIST,RD);
++    CHECK(g);
++    write32(DIST,3);
++    for (int i=0;i<N;i++) {
++        unsigned r=RD+0x20000u*i;
++        write32(r+0x14,0);
++        write32(r+0x10080,(1u<<HV_PPI_VTIMER)|(1u<<3));
++        write32(r+0x10100,(1u<<HV_PPI_VTIMER)|(1u<<3));
++        write32(r+0x10418,0x80000000u);
++        write32(r+0x10400,0x80000000u);
++        m.icc_write(&m,&cpus[i],(3<<14)|(4<<7)|(6<<3),0xff);
++        m.icc_write(&m,&cpus[i],(3<<14)|(12<<7)|(12<<3)|7,1);
++        CHECK(g->cpu[i].enabled[27] && g->cpu[i].group[27] && g->cpu[i].igrpen1);
++        CHECK(g->cpu[i].enabled[3] && g->cpu[i].group[3]);
++    }
++    m.tick=timer;
++    m.timing_active=1;
++    hv_vm_set_precise_timers(1);
++}
++static int cmp(const void *a,const void *b) {
++    uint64_t x=*(const uint64_t *)a,y=*(const uint64_t *)b;
++    return (x>y)-(x<y);
++}
++static void trial(int round,int scene,int mode,unsigned frames) {
++    CHECK(frames>0 && 2*frames<=MAX);
++    polls=extras=kickCPU=0;
++    policy=mode;
++    memset(win,0,sizeof win);
++    configure();
++    unsigned char *data=aligned_alloc(PAGE,ARENA);
++    CHECK(data && (uintptr_t)cadence_vectors%2048==0);
++    memset(data,0,ARENA);
++    CHECK(hv_machine_add_ram(&m,(uintptr_t)cadence_begin,cadence_end-cadence_begin,(void *)cadence_begin,1)==0);
++    CHECK(hv_machine_add_ram(&m,(uintptr_t)data,ARENA,data,0)==0);
++    pthread_t threads[N],kicker;
++    pthread_attr_t attr;
++    CHECK(!pthread_attr_init(&attr));
++    CHECK(!pthread_attr_setstacksize(&attr,8u<<20));
++    go=ready=0;
++    atomic_store(&kicker_stopped,0);
++    const unsigned strips=(scene==1 || scene==2 || scene==3)?1:HEIGHT/16;
++    const unsigned send=(scene==3 || scene==4);
++    for (int i=0;i<N;i++) {
++        HvCpu *v=&cpus[i];
++        unsigned char *slot=data+SURFACE+3*i*PAGE;
++        int rate=(i==1 && scene==3)?2:1;
++        v->x[0]=(uintptr_t)(i?data+SURFACE+(3*N+i-1)*PAGE:data);
++        v->x[1]=i?PAGE/64:SZ/64/strips;
++        v->x[2]=(uintptr_t)slot;
++        v->x[3]=(uintptr_t)(slot+PAGE);
++        v->x[4]=PERIOD/rate;
++        v->x[5]=frames*rate;
++        v->x[8]=i?1:strips;
++        /* The heavy primary case redraws the same full surface in three
++           passes before reporting one completion. Spread peer timers out. */
++        v->x[6]=(!i && scene==2)?3:1;
++        v->x[7]=i*21000ull;
++        v->x[13]=(!i && scene==4) || (i==2 && scene==3);
++        v->x[27]=i==1 && send?(3u<<24)|1:0;
++        v->x[28]=frames*rate*4/5;
++        v->sp=(uintptr_t)slot+3*PAGE-256;
++        CHECK(!pthread_create(&threads[i],&attr,worker,v));
++    }
++    CHECK(!pthread_attr_destroy(&attr));
++    pthread_mutex_lock(&mu);
++    while (ready!=N) pthread_cond_wait(&cv,&mu);
++    CHECK(!pthread_create(&kicker,NULL,kicker_thread,NULL));
++    uint64_t start=mach_absolute_time();
++    go=1;
++    pthread_cond_broadcast(&cv);
++    pthread_mutex_unlock(&mu);
++    for (int i=0;i<N;i++) CHECK(!pthread_join(threads[i],NULL));
++    atomic_store(&kicker_stopped,1);
++    CHECK(!pthread_join(kicker,NULL));
++    double wall=(mach_absolute_time()-start)/24000000.0;
++    CHECK(polls && !m.stats.block_flushes);
++    uint64_t late[MAX]={0},sum=0,core=0,waits=0,extra=0,longs=0,moderated=0;
++    uint64_t gap[MAX],duration[MAX],prev=0;
++    unsigned gaps=0,slow=0,very=0,tight=0;
++    uint64_t earliest=UINT64_MAX,latest=0;
++    unsigned done=0,onTime=0,over=0,events=0,otherFit=0;
++    for (int i=0;i<N;i++) {
++        HvCpu *v=&cpus[i];
++        if (v->x[26]<earliest) earliest=v->x[26];
++        if (v->x[26]>latest) latest=v->x[26];
++        unsigned n=frames*(1+(i==1 && scene==3)),rows=i?1:strips,pixels=i?PAGE/4:SZ/4;
++        CHECK(!v->cntv_ctl && !m.percpu[i].irq_line && v->x[5]==n);
++        CHECK(v->x[21]==n && v->x[11]==n && (!v->x[13] || v->x[17]));
++        CHECK((uintptr_t)(data+SURFACE+3*i*PAGE)==v->x[2] && v->x[3]==v->x[2]+PAGE);
++        CHECK(v->x[0]==(uintptr_t)(i?data+SURFACE+(3*N+i-1)*PAGE:data));
++        uint64_t *irq=(void *)(uintptr_t)v->x[2],*shown=(void *)(uintptr_t)v->x[3];
++        uint32_t expected[HEIGHT/16]={0};
++        for (unsigned f=0;f<n;f++) {
++            uint64_t ideal=v->x[26]+v->x[4]*f;
++            CHECK(irq[f]>=ideal && (!f || irq[f]>=irq[f-1]));
++            if (!i) {
++                late[f]=irq[f]-ideal;
++                sum+=late[f];
++                over+=late[f]>=PERIOD;
++            }
++            if (shown[f]) {
++                CHECK(shown[f]>=irq[f]);
++                expected[f%rows]=f+1;
++                if (!i) {
++                    if (prev) {
++                        CHECK(shown[f]>=prev);
++                        gap[gaps++]=shown[f]-prev;
++                        slow+=shown[f]-prev>=240000; /* 10 ms */
++                        very+=shown[f]-prev>=300000; /* 12.5 ms */
++                    }
++                    prev=shown[f];
++                    duration[done++]=shown[f]-irq[f];
++                    tight+=shown[f]<ideal+144000; /* 6 ms */
++                    onTime+=shown[f]<ideal+PERIOD;
++                } else otherFit+=shown[f]<ideal+v->x[4];
++            }
++        }
++        CHECK(shown[n-1] && !shown[n] && !irq[n]);
++        uint32_t *output=(void *)(uintptr_t)v->x[0];
++        for (unsigned j=0;j<pixels;j++) CHECK(output[j]==expected[j/(pixels/rows)]);
++        CHECK(!i || v->x[24]==0);
++        CHECK(v->x[25]==(send && i==1?n*4/5:0));
++        core+=worker_cpu[i];
++        waits+=win[i].waits;
++        extra+=win[i].extra;
++        moderated+=win[i].moderated;
++        longs+=win[i].long_waits;
++        if (!mode) CHECK(!win[i].moderated && !win[i].extra);
++        if (mode>=2) CHECK(win[i].extra<=win[i].moderated);
++        CHECK(win[i].extra<=2*win[i].moderated && win[i].moderated<=win[i].long_waits);
++        events+=n;
++    }
++    CHECK(waits && gaps && done==gaps+1 && done<=frames && onTime<=done);
++    CHECK(cpus[0].x[24]<=cpus[1].x[25] && (!!cpus[0].x[24])==send);
++#define U(v) ((unsigned long long)(v))
++#define Q95(a,n) ((a)[(95*(n)+99)/100-1]/24.)
++    qsort(late,frames,sizeof *late,cmp);
++    qsort(gap,gaps,sizeof *gap,cmp);
++    qsort(duration,done,sizeof *duration,cmp);
++    printf("WINDOW round=%d pattern=%s mode=%d n=%u events=%u mean=%.2f p95=%.2f gap50=%.2f gap95=%.2f gap99=%.2f work95=%.2f over8=%u done=%u fit=%u tight=%u slow=%u very=%u other=%u wall=%.4f ctrl=%.3f guest=%.3f waits=%llu extra=%llu long=%llu moderated=%llu sent=%llu recv=%llu stagger=%.1f\n",
++        round,names[scene],mode,frames,events,(double)sum/frames/24,Q95(late,frames),
++        gap[(gaps-1)/2]/24.,Q95(gap,gaps),gap[(99*gaps+99)/100-1]/24.,Q95(duration,done),
++        over,done,onTime,tight,slow,very,otherFit,wall,kickCPU/wall/1e6,core/wall/1e6,
++        U(waits),U(extra),U(longs),U(moderated),U(cpus[1].x[25]),U(cpus[0].x[24]),(latest-earliest)/24.);
++#undef Q95
++#undef U
++    fflush(stdout);
++    HvGic *g=m.gic;
++    pthread_mutex_destroy(&g->mu);
++    free(g);
++    hv_machine_free(&m);
++    free(data);
++}
++int main(void) {
++    mach_timebase_info_data_t tb;
++    CHECK(mach_timebase_info(&tb)==KERN_SUCCESS && 24*tb.numer==1000*tb.denom);
++    CHECK(ID_CAN_PARK);
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    const int order[4][4]={{0,1,3,2},{1,2,0,3},{2,3,1,0},{3,0,2,1}};
++    for (int s=0;s<5;s++) trial(-1,s,3,60);
++    puts("PASS 2460 timer interrupts and eight-buffer smoke runs");
++    for (int r=0;r<16;r++) for (int stage=0;stage<5;stage++) {
++        int s=(stage+r)%5;
++        for (int slot=0;slot<4;slot++) trial(r,s,order[(s+r)%4][slot],960);
++    }
++    puts("PASS 2519040 timer interrupts, 320 trials, 2560 verified buffers");
++    return 0;
++}
+--- /dev/null
++++ b/tests/cadence/windows.h
+@@ -0,0 +1,43 @@
++/* Each worker keeps its own observations of completed waits. Only change
++   the duration of an armed timer. Every stage uses the original wake word. */
++struct ClockWindow {
++    _Alignas(128) uint64_t waits, extra, long_waits, moderated, until;
++};
++extern struct ClockWindow win[8];
++extern int policy;
++extern __thread unsigned worker_number;
++static inline void scene_sleep(int *word,uint64_t end) {
++    const unsigned i=worker_number;
++    struct ClockWindow *w=win+i;
++    uint64_t start=mach_absolute_time();
++    if (start>=end || __atomic_load_n(word,__ATOMIC_ACQUIRE)!=ID_WAKE_ADDRESS) return;
++    int eligible=(end-start>48000);
++    int staged=eligible && policy && w->until>start;
++    w->long_waits+=eligible;
++    w->moderated+=staged;
++    uint64_t now=start;
++    for (int turn=0;turn<3;turn++) {
++        if (now>=end || __atomic_load_n(word,__ATOMIC_ACQUIRE)!=ID_WAKE_ADDRESS) return;
++        uint64_t left=end-now,part=left;
++        if (staged && left>48000) {
++            if (!turn) {
++                if (policy==1) part=left/2;
++                else if (policy==2) part=left*5/8;
++                else part=left*3/4;
++            } else if (turn==1 && policy==1) part=left*3/5;
++        }
++        w->waits++;
++        if (turn) w->extra++;
++        (void)os_sync_wait_on_address_with_timeout(word,ID_WAKE_ADDRESS,sizeof(*word),
++            OS_SYNC_WAIT_ON_ADDRESS_NONE,OS_CLOCK_MACH_ABSOLUTE_TIME,part*1000/24);
++        uint64_t after=mach_absolute_time();
++        if (after<now+part) return; /* signal, interruption or spurious wake */
++        if (after>=end) {
++            if (eligible && !staged && after-end>18000 &&
++                __atomic_load_n(word,__ATOMIC_ACQUIRE)==ID_WAKE_ADDRESS)
++                w->until=after+1440000; /* one late wake, adapt for 60 ms */
++            return;
++        }
++        now=after;
++    }
++}
+--- /dev/null
++++ b/tests/cadence/controller.py
+@@ -0,0 +1,27 @@
++from pathlib import Path
++def emit(src):
++    a=src.index('static _Atomic int precise_timers;')
++    k=src.index('static void *kicker_thread(',a)
++    end=src.index('\n}',k)+2
++    data=src[a:end]
++    def change(old,new):
++        nonlocal data
++        assert data.count(old)==1,old
++        data=data.replace(old,new)
++    change('    uint32_t tick = 0;', '    uint64_t initial=clock_cpu();\n    uint32_t tick = 0;')
++    change('waits+=id_poll_sleep(target,near);','extras++; waits+=id_poll_sleep(target,near);')
++    change('waits+=id_poll_sleep(poll,near);','polls++; waits+=id_poll_sleep(poll,near);')
++    change('    return NULL;', '    kickCPU=clock_cpu()-initial;\n    return NULL;')
++    return data+'\n'
++def stage(src):
++    a=src.index('        uint64_t now=mach_absolute_time();',src.index('static inline int id_park_locked'))
++    b=src.index('        pthread_mutex_lock(mu);',a)
++    src=src[:a]+'        scene_sleep(word,end);\n'+src[b:]
++    return src.replace('static inline int id_park_locked', '#include "../tests/cadence/windows.h"\nstatic inline int id_park_locked')
++if __name__=='__main__':
++    Path('tests/cadence/controller.inc').write_text(emit(Path('host/vm.c').read_text()))
++    p=Path('core/idream_park.h')
++    p.write_text(stage(p.read_text()))
++    with Path('Makefile').open('a') as f:
++        f.write('\n$(B)/test_scene: tests/cadence/scene.c tests/cadence/cadence.S $(ENGINE) $(B)/gicv3.o $(B)/timer.o | $(B)\n')
++        f.write('\t$(CC) $(CFLAGS) -mmacosx-version-min=15.0 $^ -o $@\n')
