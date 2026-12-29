@@ -103,7 +103,7 @@
 +}
 --- /dev/null
 +++ b/tests/native/adapt.py
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,79 @@
 +"""Test-only Linux host layer. No change to the iOS or macOS engine."""
 +from pathlib import Path
 +import re
@@ -153,6 +153,20 @@
 +    s=sub(s,'end=mach_absolute_time()','end=clock_gettime_nsec_np(CLOCK_MONOTONIC)')
 +    s=sub(s,'(end-start)/24.', '(end-start)/1000.')
 +    return sub(s,'(end-start)*(1000./24.)/total','(double)(end-start)/total')
++def rate(s):
++    return sub(s, '    check("host", "mach_absolute_time is 24 MHz (timebase 125/3)", (uint64_t)tb.numer * 1000 + tb.denom, 125003);', '''    /* ARM Linux hosts expose a different timebase. Bracket each read
++       with CLOCK_MONOTONIC_RAW and validate the actual counter rate. */
++    uint64_t a=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    uint64_t t0=mach_absolute_time();
++    uint64_t b=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    struct timespec span={0,30000000};
++    while(nanosleep(&span,&span) && errno==EINTR) {}
++    uint64_t c0=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    uint64_t t1=mach_absolute_time();
++    uint64_t d=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    double ns=tb.denom ? (double)(t1-t0)*tb.numer/tb.denom : 0.;
++    check("host", "ARM timer matches elapsed nanoseconds", t1>t0 &&
++          ns+10000>=c0-b && ns<=d-a+10000 && ns>=29000000.,1);''')
 +def build():
 +    root=Path('tests/native')
 +    for header_name in ['mach/mach_time.h','mach/mach.h','pthread/qos.h']:
@@ -163,6 +177,7 @@
 +    f('host/jit_region.c',jit)
 +    f('core/translate.c',commpage)
 +    f('tests/test_jit_metadata.c',metadata)
++    f('tests/test_exc.c',rate)
 +    f('tests/layout/layout.c',layout)
 +    for name in ['host/enter.S','tests/layout/shapes.S','tests/harness.S']+['tests/'+n+'_programs.S' for n in ('jit','mem','bench','exc')]:
 +        f(name,label)

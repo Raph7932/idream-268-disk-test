@@ -1934,7 +1934,7 @@ jobs:
           echo '46539a431431d844dd95c970715b668dbca40b76c731a40771cec85091c559d3  core/translate.c' | shasum -a 256 -c -
           echo 'acd62820243b8d26c693bf5a5409b4ea1b37c92ec0d5e0b5016f499ae1453880  core/machine.c' | shasum -a 256 -c -
           echo 'fb955908d709c0d805f5f6541091ef94a8887f76eb17641d92590b5ba24d3aad  tests/test_jit.c' | shasum -a 256 -c -
-          echo '60ed683550b48eaf46f96c0f479219db7b0b720b901fa755feb951c0d3e579a4  ../Recipe/portable.patch' | sha256sum -c -
+          echo '7070a4dd10c92736ef066d7d5a271cddd75c80642aa8cc176bb1985ad85c824c  ../Recipe/portable.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/portable.patch
           python3 tests/native/adapt.py
           echo '003f3fd782ca89e3d7996ad11e6828720e1f33e410e3a22b9cd146503444a3be  core/translate.c' | sha256sum -c -
@@ -1962,6 +1962,16 @@ jobs:
           make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_layout
           build/test_exc
           echo "PASS ARM64 guest clock permissions and readback"
+          bad=0
+          for t in test_jit test_mem test_mmu test_jit_metadata; do
+            if ! env HV_JIT_SPLIT=1 HV_GROUPS=9 HV_SHARE_MISS=1 HV_SUPERBLOCKS=1 HV_JUMP_MODE=2 build/$t > build/$t.txt 2>&1; then
+              echo "FAIL $t"
+              head -n 20 build/$t.txt
+              bad=1
+            fi
+            tail -n 1 build/$t.txt
+          done
+          test "$bad" = 0
       - name: Check native ARM64 recovery and compare code layouts
         working-directory: Henge
         run: |
