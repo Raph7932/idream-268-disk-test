@@ -1,0 +1,286 @@
+--- /dev/null
++++ b/tests/forward/wave.c
+@@ -0,0 +1,191 @@
++/* Generated guest programs check both paths, register reuse, memory guards,
++   invalidation and eight CPUs executing common translated code. */
++#include "machine.h"
++#include "dispatch.h"
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#define CHECK(v) do {if(!(v)){fprintf(stderr,"FAIL edge line %d kind=%u length=%u epoch=%u\n",__LINE__,shape,count,epoch);abort();}} while(0)
++enum { BASE=0x40000000,DATA=0x31000000,PAGE=16384,N=8 };
++static HvMachine m;
++static HvCpu v[N];
++static _Alignas(PAGE) uint32_t text[16*PAGE/4];
++static _Alignas(PAGE) uint64_t data[2*PAGE/8];
++static unsigned shape,count,epoch,expected10,expected6,expected11,offset;
++static const char *tags[]={"bit","zero","flags","mixed","guard","copy","scatter","plain"};
++extern unsigned long long id_edges(void);
++static unsigned add(unsigned rt,unsigned rn,unsigned imm) {return 0x91000000u|(imm<<10)|(rn<<5)|rt;}
++static void emit(unsigned length,unsigned kind,unsigned cycle) {
++    shape=kind;
++    count=length;
++    epoch=cycle;
++    expected10=expected6=expected11=0;
++    unsigned n=0;
++    for(unsigned i=0;i<count;i++){
++        unsigned value=0x9e3779b9u*(i+57);
++        value^=value>>11;
++        unsigned type=kind<=2?kind:kind==3?(value>>20)%3:kind==6?(value>>17)%3:0;
++        unsigned test=(value>>9)&1, nonzero=(value>>7)&1,bit=(value>>3)&63;
++        unsigned rt=test?4:3, take=(test==nonzero);
++        unsigned amount=1+((i+cycle*3)%19);
++        text[n++]=add(9,9,1);
++        if(kind==7){text[n++]=add(10,10,amount);expected10+=amount;continue;}
++        if(kind==6)for(unsigned j=0;j<(value&3);j++)text[n++]=0xd503201f;
++        if(kind==4)text[n++]=0xd280000c; /* mov x12, #0 */
++        if(type==2)text[n++]=0xf100001fu|(rt<<5); /* cmp xN, #0 */
++        unsigned jump=n++;
++        if(kind==4)text[n++]=0xf940000c; /* ldr x12,[x0] */
++        else if(kind==5)text[n++]=add(6,6,amount);
++        else text[n++]=add(10,10,amount);
++        unsigned off=n-jump;
++        if(type==0)text[jump]=0x36000000u|(bit>>5)<<31|(bit&31)<<19|nonzero<<24|off<<5|rt;
++        if(type==1)text[jump]=0xb4000000u|nonzero<<24|off<<5|rt;
++        if(type==2)text[jump]=0x54000000u|off<<5|nonzero;
++        if(kind==4){
++            text[n++]=0xf940040d; /* ldr x13,[x0,#8] */
++            text[n++]=0xf940080e; /* ldr x14,[x0,#16] */
++            text[n++]=0x8b0c014a; /* add x10,x10,x12 */
++            text[n++]=0x8b0d016b;
++            text[n++]=0x8b0e016b;
++            if(!take)expected10+=5;
++            expected11+=11+17;
++        } else if(kind==5){
++            text[n++]=0x8b06014a; /* add x10,x10,x6 */
++            if(!take)expected6+=amount;
++            expected10+=expected6;
++        } else {
++            text[n++]=add(11,11,amount);
++            if(!take)expected10+=amount;
++            expected11+=amount;
++        }
++        CHECK(n+16<sizeof text/sizeof *text);
++    }
++    text[n++]=0xf1000421;
++    text[n]=0x54000001u|((0u-n)&0x7ffffu)<<5;
++    text[++n]=0xd503201f;
++    m.stop_pc=BASE+n*4;
++}
++static void init(unsigned kind,unsigned length,int threads,unsigned tail) {
++    CHECK(!hv_machine_init(&m,32u<<20));
++    int enabled=atoi(getenv("ID_FORWARD_LINKS"));
++    CHECK(hv_knob[HV_K_GROUPS]==atoi(getenv("HV_GROUPS")));
++    CHECK(m.forward_links==(hv_knob[HV_K_GROUPS]==9?enabled:0) && m.jump_mode==2 && m.chain && !m.big_lock_on);
++    CHECK(hv_knob[HV_K_SUPERBLOCKS]==atoi(getenv("HV_SUPERBLOCKS")));
++    CHECK(m.bit_loops==(hv_knob[HV_K_GROUPS]==9 && atoi(getenv("HV_BIT_LOOPS"))));
++    emit(length,kind,0);
++    offset=tail?PAGE-8:0;
++    data[offset/8]=5;data[offset/8+1]=11;data[offset/8+2]=17;
++    CHECK(!hv_machine_add_ram(&m,BASE,sizeof text,text,0));
++    CHECK(!hv_machine_add_ram(&m,DATA,sizeof data,data,0));
++    for(int i=0;i<threads;i++) {
++        hv_cpu_reset_index(v+i,&m,i);
++        v[i].el=0;v[i].spsel=0;
++        v[i].sp=DATA+sizeof data-(i+1)*128;
++    }
++}
++static void execute(HvCpu *c,uint64_t reps){
++    c->pc=BASE;
++    c->x[0]=DATA+offset;
++    c->x[1]=reps;
++    c->x[3]=c->x[9]=c->x[10]=c->x[11]=c->x[6]=0;
++    c->x[4]=UINT64_MAX;
++    int result=hv_run(c);
++    CHECK(result==HV_EXIT_HALT && c->pc==m.stop_pc && !c->x[1]);
++    CHECK(c->x[0]==DATA+offset && !c->x[3] && c->x[4]==UINT64_MAX);
++    CHECK(c->x[9]==reps*count && c->x[11]==reps*expected11);
++    uint64_t carried=(uint64_t)count*expected6*reps*(reps-1)/2;
++    CHECK(c->x[6]==reps*expected6 && c->x[10]==reps*expected10+carried);
++    if(shape==4)CHECK(c->x[13]==11 && c->x[14]==17);
++}
++static void trial(unsigned kind,unsigned length,unsigned tail,int quick) {
++    unsigned long long before=id_edges();
++    init(kind,length,1,tail);
++    uint64_t first=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    execute(v,1);
++    uint64_t cold=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-first;
++    unsigned loops=(quick?(1u<<15):(1u<<22))/length;
++    execute(v,quick?loops:loops/8);
++    uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    execute(v,loops);
++    uint64_t used=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-cpu;
++    uint64_t warm=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
++    unsigned long long edges=id_edges()-before;
++    int on=m.forward_links && !hv_knob[HV_K_TEST2] && !hv_knob[HV_K_TEST3] &&
++           hv_knob[HV_K_SUPERBLOCKS] && !getenv("HV_EXIT_CHECKS");
++    CHECK(!m.stats.block_flushes && warm && cold);
++    if(!on || kind==7 || (m.forward_links==1 && (kind==1||kind==2)))CHECK(!edges);
++    else if(kind<=3 || kind==6)CHECK(edges);
++    double total=(double)loops*length;
++    printf("EDGE kind=%s n=%u tail=%u mode=%d first=%.3f warm=%.4f cpu=%.4f links=%llu slots=%u blocks=%d words=%llu\n",
++        tags[kind],length,tail,m.forward_links,cold/1000.,warm/total,used/total,edges,
++        (unsigned)m.nslots,m.nblocks,(unsigned long long)m.jit.used);
++    hv_machine_free(&m);
++}
++static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cv=PTHREAD_COND_INITIALIZER;
++static int go,ready;
++static void *run(void *arg){
++    HvCpu *c=arg;
++    pthread_mutex_lock(&mu);
++    ++ready;
++    pthread_cond_broadcast(&cv);
++    while(!go)pthread_cond_wait(&cv,&mu);
++    pthread_mutex_unlock(&mu);
++    execute(c,2048+c->index);
++    return NULL;
++}
++static void sharing(void){
++    for(unsigned kind=0;kind<7;kind++) {
++        init(kind,128,N,kind==4);
++        for(unsigned round=0;round<12;round++) {
++            if(round){
++                emit(128,kind,round);
++                hv_invalidate_code(&m,BASE);
++            }
++            pthread_t t[N];
++            pthread_attr_t attr;
++            CHECK(!pthread_attr_init(&attr));
++            CHECK(!pthread_attr_setstacksize(&attr,8u<<20));
++            go=ready=0;
++            for(int i=0;i<N;i++)CHECK(!pthread_create(&t[i],&attr,run,&v[i]));
++            pthread_mutex_lock(&mu);
++            while(ready!=N)pthread_cond_wait(&cv,&mu);
++            go=1;
++            pthread_cond_broadcast(&cv);
++            pthread_mutex_unlock(&mu);
++            for(int j=0;j<8;j++) {
++                usleep(40);
++                hv_machine_kick_all(&m);
++            }
++            for(int i=0;i<N;i++) {
++                CHECK(!pthread_join(t[i],NULL));
++                if(m.percpu[i].thread)mach_port_deallocate(mach_task_self(),m.percpu[i].thread);
++                m.percpu[i].thread=0;
++            }
++            CHECK(!pthread_attr_destroy(&attr));
++        }
++        hv_machine_free(&m);
++    }
++    puts("PASS 672 shared translations and executions, 77 invalidations and 672 kick requests");
++}
++int main(int argc,char **argv) {
++    CHECK(argc==2);
++    int quick=atoi(argv[1]);
++    if(quick==2){sharing();return 0;}
++    for(unsigned kind=0;kind<8;kind++){
++        for(unsigned n=64;n<=2048;n*=2) {
++            if(quick && n!=64 && n!=1024)continue;
++            trial(kind,n,0,quick);
++        }
++        if(kind==4)trial(kind,512,1,quick);
++    }
++    fflush(stdout);
++    return 0;
++}
+--- /dev/null
++++ b/tests/forward/mark.py
+@@ -0,0 +1,17 @@
++"""Enable the package's knob reader for CLI tests, then count emission successes only."""
++from pathlib import Path
++def edit(name,before,after):
++    f=Path(name)
++    s=f.read_text()
++    assert s.count(before)==1,before
++    f.write_text(s.replace(before,after))
++edit('core/machine.c','int hv_machine_init(HvMachine *m, size_t jit_bytes) {','int hv_machine_init(HvMachine *m, size_t jit_bytes) {\n    knobs_init();')
++edit('core/translate.c','static int id_forward_edge(','''static unsigned long long edge_count;
++unsigned long long id_edges(void) { return __atomic_load_n(&edge_count,__ATOMIC_RELAXED); }
++static int id_forward_edge(''')
++edit('core/translate.c','if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) continue;','''if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) {
++            __atomic_add_fetch(&edge_count,1,__ATOMIC_RELAXED);
++            continue;
++        }''')
++with Path('Makefile').open('a') as f:
++    f.write('\n$(B)/test_edges: tests/forward/wave.c $(ENGINE) | $(B)\n\t$(CC) $(CFLAGS) $^ -o $@\n')
+--- /dev/null
++++ b/tests/forward/verify.py
+@@ -0,0 +1,69 @@
++"""Verify package switches plus Linux and Darwin execution of real translator output."""
++from statistics import median
++import subprocess,os,sys,itertools
++from collections import defaultdict
++def opts(mode,**kw):
++    env=dict(os.environ,ID_FORWARD_LINKS=str(mode),HV_GROUPS='9',HV_BIT_LOOPS='0',HV_SUPERBLOCKS='1',
++        HV_COMPACT_JIT_METADATA='1',HV_JIT_SPLIT='1',HV_JUMP_MODE='2',HV_SHARE_MISS='1',HV_SYNC_WAIT='2')
++    env.update(kw)
++    return env
++def run(env,app='edges',args=()):
++    p=subprocess.run(['build/test_'+app,*args],text=True,capture_output=True,timeout=90,env=env)
++    if p.returncode:
++        print('FAIL',app,args,{k:v for k,v in env.items() if k in ('ID_FORWARD_LINKS','HV_GROUPS','HV_K2','HV_K3','HV_SUPERBLOCKS','HV_COMPACT_JIT_METADATA','HV_EXIT_CHECKS','HV_BIT_LOOPS','HV_HOIST_CHECK')},p.stdout[-380:],p.stderr[-800:],flush=True)
++        p.check_returncode()
++    return p.stdout
++def cases(mode,quick=0,**kw):
++    output=run(opts(mode,**kw),args=[str(quick)])
++    result={}
++    for line in output.splitlines():
++        if not line.startswith('EDGE '):continue
++        row=dict(x.split('=') for x in line.split()[1:])
++        key=(row.pop('kind'),int(row.pop('n')),int(row.pop('tail')))
++        v={k:float(z) for k,z in row.items()}
++        assert v['mode']==(mode if kw.get('HV_GROUPS','9')=='9' else 0) and v['warm']>0 and v['first']>0
++        assert key not in result
++        result[key]=v
++    assert len(result)==(17 if quick else 49)
++    return result
++if sys.argv[1]=='check':
++    n=0
++    matrix=[{},dict(HV_BIT_LOOPS='1'),dict(HV_K2='1'),dict(HV_K3='1'),dict(HV_SUPERBLOCKS='0'),
++            dict(HV_COMPACT_JIT_METADATA='0'),dict(HV_HOIST_CHECK='0'),dict(HV_GROUPS='8'),dict(HV_SHARE_MISS='0')]
++    for mode in range(3):
++        for variant in matrix:
++            for app in ('jit','mmu','mem','exc','jit_metadata'):
++                run(opts(mode,**variant),app)
++                n+=1
++            cases(mode,1,**variant)
++        cases(mode,1,HV_EXIT_CHECKS='1')
++        print('PASS mode',mode,'including disabled controls',flush=True)
++    print('PASS',n,'engine suites, 510 checked short programs',flush=True)
++    for compact in ('0','1'):
++        for mode in (0,1,2):
++            for bits in ('0','1'):
++                raw=run(opts(mode,HV_COMPACT_JIT_METADATA=compact,HV_BIT_LOOPS=bits),args=['2'])
++                assert 'PASS 672 shared' in raw
++                print('PASS parallel',compact,mode,bits,flush=True)
++    print('PASS 8064 shared executions, 924 page invalidations and 8064 kick requests',flush=True)
++elif sys.argv[1]=='measure':
++    for compact in ('0','1'):
++        results=defaultdict(list)
++        for rep in range(12):
++            order=list(itertools.permutations(range(3)))[rep%6]
++            batches=[(m,cases(m,HV_COMPACT_JIT_METADATA=compact)) for m in order+order[::-1]]
++            for key in batches[0][1]:
++                arms=[[batch[key] for m,batch in batches if m==a] for a in range(3)]
++                assert all(len(v)==2 for v in arms)
++                avg=lambda arm,k:sum(x[k] for x in arms[arm])/2
++                for arm in range(3):
++                    for k in ('links','slots','blocks'):assert arms[arm][0][k]==arms[arm][1][k]
++                    rel=lambda k:100*(avg(arm,k)/avg(0,k)-1)
++                    results[key,arm].append([avg(arm,'warm'),rel('warm'),rel('cpu'),rel('first'),avg(arm,'links'),avg(arm,'slots'),avg(arm,'blocks')])
++            print('Round',compact,rep+1,flush=True)
++        for ((kind,n,tail),mode),trials in results.items():
++            ns,t,c,f,links,slots,blocks=map(median,zip(*trials))
++            wins=sum(1 for r in trials if r[1]<0)
++            print(f'GUEST compact={compact} kind={kind} n={n} tail={tail} mode={mode} ns={ns:.4f} time={t:+.2f} cpu={c:+.2f} first={f:+.2f} links={links:.0f} slots={slots:.0f} blocks={blocks:.0f} wins={wins}')
++    print('PASS 7056 timed guest cases across both metadata layouts',flush=True)
++else:raise ValueError()
