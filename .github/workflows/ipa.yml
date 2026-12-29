@@ -213,6 +213,10 @@ jobs:
           } > "$RUNNER_TEMP/link.c"
           xcrun clang "$RUNNER_TEMP/link.c" -o "$RUNNER_TEMP/touch-check"
           "$RUNNER_TEMP/touch-check"
+      - name: Check keyboard routing, frame measurement and cooling
+        working-directory: Henge
+        run: |
+          set -euo pipefail
           # Exercise the actual responder predicate with a small model of the UIKit hierarchy.
           {
             cat <<'SWIFT'
