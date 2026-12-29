@@ -24,6 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
+          - steps-arm
         default: both
 
 permissions:
@@ -1962,3 +1963,103 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  steps:
+    if: github.event.repository.private == false && inputs.target == 'steps-arm'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 18
+    steps:
+      - name: Check out the pinned recipe
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - name: Check out original build 268
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JacobSalih/iDream
+          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
+          persist-credentials: false
+          path: Henge
+      - name: Build ARM64 base arithmetic and page crossing cases
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          echo '4cd6748998b25ba193f675495b8f73566f5603feb6f21fb3ddc7541f45d1d66b  ../Recipe/disk.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/disk.patch
+          echo '455490693c92ef869bb63810bb8b69a9e0c2e1cbbd073dd1e2fe4def9bbeb476  ../Recipe/input.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/input.patch
+          echo 'cb1dfb1919f02e330beedc8b470e01503fdcfae7d89ff37d8030a373cab64aeb  ../Recipe/memory.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/memory.patch
+          echo '455db6c98d98a9d548677196c99e387f997b2dc6bdc0a75854594ed7e1de72dc  ../Recipe/shared.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/shared.patch
+          echo '5cf205539851adaf0aceca732efcf0c2229cd7d40668dd7b54c2dd42e2f1cc90  ../Recipe/tuning.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/tuning.patch
+          echo '03c81c4cd5932ac652caedd54194b3c0c585a40b758310e3bdd4aa916b93e1c8  ../Recipe/display.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/display.patch
+          echo 'd4663acf35415087feac7f7a2a7b1201249e3ce88b9b6a3c9288001faf6d0dc8  ../Recipe/runs.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/runs.patch
+          echo '603957882de2ea04b6d15839322e30ff6c29620ae59d64d204af5e02f351fbae  ../Recipe/jump.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/jump.patch
+          echo 'f9284849f35e47df00250550a287d02cc20862f9905071c82eb8b85b327f3a94  ../Recipe/meter.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/meter.patch
+          echo 'f4f30e46fac8d14279a93190aa48aaf607429975eab2a0682a10e9ae497c12fa  ../Recipe/profile.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/profile.patch
+          echo 'e1296ab182038894051a52565c82856ac185c97aa5ce047c8b2b6cf579311503  ../Recipe/motion.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/motion.patch
+          echo 'b7ba28903420a95c0e7e67803fdd9e63c8891be8fc9b5c5b492812cf750284d2  ../Recipe/address.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/address.patch
+          echo 'aea42e1e25454e1234be922f3405f9509acff4fc668d8131b6056b4e57552fb5  ../Recipe/timing.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/timing.patch
+          echo '820ee8bf7e13b9a685355ac9d9976a3f2e5ed130fbe675f35b5771ab0fbfd55b  ../Recipe/worker.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/worker.patch
+          echo '30aad1ed9ae8887e5006cc879738b373875d8b8dcdf0af91ba0da6e4f6d594f5  ../Recipe/register.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/register.patch
+          echo '4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f  ../Recipe/reuse-startup.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/reuse-startup.patch
+          echo '8ad7365f87740be2e7ce3436b80831d6e7ae51f95d5bd11790006281215b50f3  ../Recipe/target-irq.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/target-irq.patch
+          echo '9eeda1d38d0a6c5e91079132853bff6fbd0c953707fa6b1417ad6442fa7e3ebf  ../Recipe/feedback-timing.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/feedback-timing.patch
+          echo '6261e5e131331fd46533ad5ea684525a42ef4a36297b91060092f5a05a9e7c72  ../Recipe/sync-completion.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/sync-completion.patch
+          echo '535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969  ../Recipe/accessories.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/accessories.patch
+          echo '2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9  ../Recipe/deadline.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/deadline.patch
+          echo '3a873cbcb41624fdc59fcb4e92abc9ab56b66e4b854b0094f36574544ff9e210  ../Recipe/park.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/park.patch
+          echo '30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b  ../Recipe/paired-motion.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/paired-motion.patch
+          echo 'a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7  ../Recipe/swap-latency.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/swap-latency.patch
+          echo '2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2  ../Recipe/guest-clock.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/guest-clock.patch
+          echo 'a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36  ../Recipe/forward-branches.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/forward-branches.patch
+          echo '9bed73b4d8c4ff72ba87770a65903f0fdda7b9d25eda6e9b12329e375a9a187d  ../Recipe/counter-poll.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/counter-poll.patch
+          echo 'f61065e4c3fd91aa1cf6098e5d007937850d46a5ae73cb3b87220666aaa8669e  ../Recipe/frame-gaps.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/frame-gaps.patch
+          echo 'c2f4ecb6bc1faf25c1e82f58550e46e320538dcfbd7ca51e8276836dc7727aab  ../Recipe/step.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/step.patch
+          echo '4e8e95f605a3af6a4a8c069626fa563716aba4150b885960ab989ac834f3d1fe  ../Recipe/stride-guest.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/stride-guest.patch
+          python3 tests/linklab/mark.py
+          python3 tests/native/adapt.py
+          echo 'f20302a43575df28bae7786bc153adedbe54f8357af2796b3155539acdd7e91d  core/machine.c' | sha256sum -c -
+          echo '1fd504f176d63f6298b04d271baaaedc1d8cdf33d15456163188ebdf1d311688  core/machine.h' | sha256sum -c -
+          echo '26a77f2845f594812bb8fd60e39ff852ea318f93a15f07a8cad90354ccabb790  core/translate.c' | sha256sum -c -
+          echo 'c42f1eb3e4562aaac0bed432deef642e88d717044d8b3523e3f6cd012900e501  core/dispatch.c' | sha256sum -c -
+          echo 'e0979a1e71ff90b8703c6eb6f435d7b23cb369d93863578a6f5fc37d0d55b796  tests/linklab/wave.c' | sha256sum -c -
+          echo '59559de31b3e7ac546a265c27ee9190467531c089dba96c9f368a45efb88da3d  tests/linklab/verify.py' | sha256sum -c -
+          flags='-std=gnu11 -O2 -D_GNU_SOURCE -ffixed-x18 -Wno-format -Icore -Ihost -Idevices -Itests/native -pthread'
+          engine='$(CORE) $(B)/jit_region.o $(B)/enter.o'
+          make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_edges
+      - name: Verify explicit increments and eight concurrent translated CPUs
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          python3 tests/linklab/verify.py check
