@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/tests/cadence/cadence.S
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,241 @@
 +// Eight translated EL1 CPUs, with virtual timer interrupts and optional IPIs.
 +// x0 pixels, x1 64-byte blocks/update, x2 IRQ times, x3 finished times,
 +// x4 period, x5 sample count, x8 strips, x13 active loop or WFI.
@@ -152,16 +152,16 @@
 +    ldp w8, w10, [x0, #8]
 +    ldp w11, w12, [x0, #16]
 +    tbz w11, #0, 51f
-+    add \left, \left, w2
++    add \left, \left, w17
 +51: cbz w12, 52f
-+    add \top, \top, w2
++    add \top, \top, w17
 +52: // Clip to the right and bottom. Keep off-screen area at zero.
 +    add w8, w8, \left
 +    add w10, w10, \top
-+    cmp w8, w4
-+    csel w8, w8, w4, lo
-+    cmp w10, w5
-+    csel w10, w10, w5, lo
++    cmp w8, w19
++    csel w8, w8, w19, lo
++    cmp w10, w9
++    csel w10, w10, w9, lo
 +    subs w8, w8, \left
 +    csel w8, w8, wzr, hi
 +    subs w10, w10, \top
@@ -183,22 +183,22 @@
 +    .p2align 14
 +clip_entry:
 +    stp x0, x1, [sp, #32]
-+    stp x2, x3, [sp, #48]
-+    stp x4, x5, [sp, #64]
++    // x2, x4, x5 and x15 must stay live at every interruptible instruction.
++    stp x19, x3, [sp, #48]
 +    stp x6, x7, [sp, #80]
 +    stp x8, x9, [sp, #96]
 +    stp x10, x11, [sp, #112]
 +    stp x12, x13, [sp, #128]
-+    stp x14, x15, [sp, #144]
++    str x14, [sp, #144]
 +    stp x16, x17, [sp, #160]
 +    mrs x14, cntvct_el0
 +    str x14, [sp, #176]
 +    ldp x13, x1, [sp]
-+    ldp x15, x16, [sp, #16]
-+    and x2, x9, #63
++    ldr x16, [sp, #24]
++    and x17, x9, #63
 +    mov x3, #0
-+    mov x4, #2752
-+    mov x5, #2064
++    mov x19, #2752
++    mov x9, #2064
 +    cbz x1, clip_done
 +    cmp x16, #32
 +    b.eq clip_short
@@ -226,16 +226,17 @@
 +    ldr x14, [sp, #176]
 +    mrs x17, cntvct_el0
 +    sub x17, x17, x14
-+    add x15, x15, x9, lsl #4
-+    stp x3, x17, [x15]
++    ldr x13, [sp, #16]
++    ldr x9, [sp, #104]
++    add x13, x13, x9, lsl #4
++    stp x3, x17, [x13]
 +    ldp x0, x1, [sp, #32]
-+    ldp x2, x3, [sp, #48]
-+    ldp x4, x5, [sp, #64]
++    ldp x19, x3, [sp, #48]
 +    ldp x6, x7, [sp, #80]
 +    ldp x8, x9, [sp, #96]
 +    ldp x10, x11, [sp, #112]
 +    ldp x12, x13, [sp, #128]
-+    ldp x14, x15, [sp, #144]
++    ldr x14, [sp, #144]
 +    ldp x16, x17, [sp, #160]
 +    b clip_resume
 +
