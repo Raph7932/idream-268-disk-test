@@ -1977,7 +1977,7 @@ jobs:
           grep 'ret_elsewhere.*FAIL' build/flat.txt
           echo '5c9eec34c8c72c86a3a0cc6f6c00b7c0e21a7823c8f2e7e48e890da4d572fbc4  ../Recipe/retarget.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/retarget.patch
-          echo '54d66c2a21042147c2adabe9ef3960bcad3ccfe712f772463f4cc996c12b3df7  core/translate.c' | sha256sum -c -
+          echo 'd96763062a62556c411c977977c6c08ff98d69b3217aa0a0255938b68a0875d6  core/translate.c' | sha256sum -c -
           make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_layout
           env HV_K2=1 build/test_jit > build/fixed.txt
           tail -n 1 build/fixed.txt
