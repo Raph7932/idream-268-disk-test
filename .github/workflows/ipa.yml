@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-283-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-284-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -107,6 +107,17 @@ jobs:
           git apply --whitespace=error ../Recipe/register.patch
           echo '4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f  ../Recipe/reuse-startup.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/reuse-startup.patch
+          echo '8ad7365f87740be2e7ce3436b80831d6e7ae51f95d5bd11790006281215b50f3  ../Recipe/target-irq.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/target-irq.patch
+          echo '9eeda1d38d0a6c5e91079132853bff6fbd0c953707fa6b1417ad6442fa7e3ebf  ../Recipe/feedback-timing.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/feedback-timing.patch
+          echo '6261e5e131331fd46533ad5ea684525a42ef4a36297b91060092f5a05a9e7c72  ../Recipe/sync-completion.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/sync-completion.patch
+          grep -Fq 'update_cpu(g, target_of(g, intid));' devices/gicv3.c
+          grep -Fq 'gpu_completes = [r synchronize:args length:n channel:ch stamp:cmd[2]];' devices/pvg_metal.m
+          grep -Fq 'hv_pvg_probe_sync(r->lite' devices/pvg_metal.m
+          grep -Fq 'capacity >= 14 && pvg' ios/Henge/Native/henge-vm.c
+          echo "PASS 284 targeted interrupts, sync completions and opt-in graphics counters"
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -369,6 +380,19 @@ jobs:
           for phrase in ["Frame gaps 16.7 ms", "Mac gaps 9.2 ms", "Parallel memory", "101 blocks/s", "5 duplicate/s", "Build 230", "Lock 80", "TLBI 120"] {
               precondition(dual.contains(phrase), dual)
           }
+          var probeBegin = aStart
+          var probeEnd = aEnd
+          probeBegin.engine += [UInt64](repeating: 0, count: 9)
+          probeEnd.engine += [100, 220000000, 30, 120, 180, 17000000, 20, 60, 40]
+          let graphics = probeEnd.summary(since: probeBegin)
+          for label in ["Metal 10/s", "2.20 ms avg", "3/s over 8.3 ms", "Empty buffers 12/s", "Retries 2/s",
+                        "Graphics IRQ 18/s", "1.70 ms/s", "Sync buffers 6/s", "Pending at return 4/s", "101 blocks/s"] {
+              precondition(graphics.contains(label), graphics)
+          }
+          precondition(!probeEnd.summary(since: aStart).contains("Metal "))
+          probeBegin.engine[13] = 41
+          precondition(!probeEnd.summary(since: probeBegin).contains("Sync buffers"))
+          print("PASS 284 graphics measurement, old samples and counter reset")
           aEnd.translation = 9
           precondition(aEnd.summary(since: aStart).contains("Reuse + startup"))
           aEnd.translation = 8
@@ -676,9 +700,10 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 283' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 284' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
+          plutil -insert IDreamGraphicsPatch -string "7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1" ios/Henge/Info.plist
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
           plutil -replace CFBundleDisplayName -string "iDream Touch" ios/Henge/Info.plist
@@ -721,6 +746,17 @@ jobs:
           cp -R . ../Baseline/
           echo '4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f  ../Recipe/reuse-startup.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/reuse-startup.patch
+          echo '8ad7365f87740be2e7ce3436b80831d6e7ae51f95d5bd11790006281215b50f3  ../Recipe/target-irq.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/target-irq.patch
+          echo '9eeda1d38d0a6c5e91079132853bff6fbd0c953707fa6b1417ad6442fa7e3ebf  ../Recipe/feedback-timing.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/feedback-timing.patch
+          echo '6261e5e131331fd46533ad5ea684525a42ef4a36297b91060092f5a05a9e7c72  ../Recipe/sync-completion.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/sync-completion.patch
+          grep -Fq 'update_cpu(g, target_of(g, intid));' devices/gicv3.c
+          grep -Fq 'gpu_completes = [r synchronize:args length:n channel:ch stamp:cmd[2]];' devices/pvg_metal.m
+          grep -Fq 'hv_pvg_probe_sync(r->lite' devices/pvg_metal.m
+          grep -Fq 'capacity >= 14 && pvg' ios/Henge/Native/henge-vm.c
+          echo "PASS 284 targeted interrupts, sync completions and opt-in graphics counters"
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -994,11 +1030,12 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 283
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 284
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
-          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 283
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 284
+          test "$(plutil -extract IDreamGraphicsPatch raw "$APP/Info.plist")" = 7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1
           test "$(plutil -extract CFBundleIdentifier raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = com.henge.app.JITHelper

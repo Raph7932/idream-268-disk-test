@@ -1,0 +1,46 @@
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -1559,12 +1559,15 @@
+ }
+ 
+ /* The guest asks to see what the GPU made: {task, count, refs}. */
+-- (void)synchronize:(const uint32_t *)a length:(uint32_t)n {
+-    if (n < 8) return;
++/* If this command has a buffer, its own completion performs all readbacks
++   before returning the stamp. Otherwise leave completion to finishChannel,
++   including its ordered buffer when earlier work is still in flight. */
++- (BOOL)synchronize:(const uint32_t *)a length:(uint32_t)n channel:(uint32_t)ch stamp:(uint32_t)stamp {
++    if (n < 8) return NO;
+     uint32_t task = a[0], count = a[1];
+-    if (n < 8 + count * 4ull) return;
++    if (n < 8 + count * 4ull) return NO;
+     HvTaskObjectTable *objs = [self existingTaskTable:task];
+-    if (!objs) return;
++    if (!objs) return NO;
+     id<MTLCommandBuffer> cb = nil;
+     id<MTLBlitCommandEncoder> blit = nil;
+     NSMutableArray *readback = nil;
+@@ -1596,10 +1599,10 @@
+             cb = [queue commandBuffer];
+         }
+     }
+-    if (cb) {
+-        [self commit:cb channel:0 stamp:0 complete:NO readback:readback];
+-        synced++;
+-    }
++    if (!cb) return NO;
++    [self commit:cb channel:ch stamp:stamp complete:YES readback:readback];
++    synced++;
++    return YES;
+ }
+ 
+ /* {task, count, {ref, host invalid, host valid, guest invalid, guest valid}}. */
+@@ -3236,7 +3239,7 @@
+                     uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
+                     [[r existingTaskTable:args[0]] removeObjectForRef:ref];
+                 } else if (op == 0x35 || op == 0x3e) {
+-                    [r synchronize:args length:n];
++                    gpu_completes = [r synchronize:args length:n channel:ch stamp:cmd[2]];
+                 } else if (op == 0x34) {
+                     [r invalidate:args length:n];
+                 } else if (op == 0x3f) {

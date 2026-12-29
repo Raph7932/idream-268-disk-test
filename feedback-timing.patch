@@ -1,0 +1,202 @@
+--- a/devices/pvg_lite.h
++++ b/devices/pvg_lite.h
+@@ -51,6 +51,12 @@
+ /* The display's shared state page, or NULL before the guest named it. */
+ uint8_t *hv_pvg_lite_display_page(HvPvgLite *p);
+ void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *command, uint32_t length);
++/* Timing only. No stamp, channel contents, user data or guest addresses. */
++uint64_t hv_pvg_probe_start(HvPvgLite *p);
++void hv_pvg_probe_done(HvPvgLite *p, uint64_t start);
++void hv_pvg_probe_fence(HvPvgLite *p);
++void hv_pvg_probe_sync(HvPvgLite *p, int pending);
++void hv_pvg_probe_sample(HvPvgLite *p, uint64_t out[9], int enable);
+ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
+ 
+ /* Whether the file HV_PVG_TRACE_FILE names exists (tracing asked for while the guest runs): looked at no more than
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -37,6 +37,7 @@
+ #include <stdatomic.h>
+ #include "pvg_lite.h"
+ #include <mach/mach_time.h>
++#include <time.h>
+ 
+ int hv_pvg_trace_on(void) {
+     static const char *tf;
+@@ -89,6 +90,8 @@
+     double last_tally;
+     _Atomic(HvPvgMetal *) metal; /* release-published after the cached layer is applied */
+     int metal_tried;
++    /* Host-only cumulative counters. The serialized PVG state is separate. */
++    uint64_t probe_since, probe[9];
+     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
+ };
+ 
+@@ -398,7 +401,45 @@
+ 
+ int hv_pvg_lite_old_driver(HvPvgLite *p) { return p->old_driver; }
+ 
+-/* A stamp Metal finished: the guest sees it and the next poll raises the interrupt. */
++/* Measure asynchronous submission to handler entry. This includes driver
++   scheduling and GPU queueing. Overlapping buffers must never be summed
++   to infer time per frame. Ignore work started before this sample. */
++uint64_t hv_pvg_probe_start(HvPvgLite *p) {
++    return p && __atomic_load_n(&p->probe_since, __ATOMIC_RELAXED) ?
++        clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
++}
++
++static void probe_add(HvPvgLite *p, int slot, uint64_t n) {
++    __atomic_fetch_add(&p->probe[slot], n, __ATOMIC_RELAXED);
++}
++static void probe_span(HvPvgLite *p, uint64_t start, int slot) {
++    if (!start) return;
++    uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++    uint64_t since = __atomic_load_n(&p->probe_since, __ATOMIC_RELAXED);
++    if (!since || start < since || end < start) return;
++    probe_add(p, slot, 1);
++    probe_add(p, slot + 1, end - start);
++    if (slot == 0 && end - start > 1000000000ull / 120) probe_add(p, 2, 1);
++}
++void hv_pvg_probe_done(HvPvgLite *p, uint64_t start) { probe_span(p, start, 0); }
++void hv_pvg_probe_fence(HvPvgLite *p) {
++    if (p && __atomic_load_n(&p->probe_since, __ATOMIC_RELAXED)) probe_add(p, 3, 1);
++}
++void hv_pvg_probe_sync(HvPvgLite *p, int pending) {
++    if (!p || !__atomic_load_n(&p->probe_since, __ATOMIC_RELAXED)) return;
++    probe_add(p, 7, 1);
++    if (pending) probe_add(p, 8, 1);
++}
++void hv_pvg_probe_sample(HvPvgLite *p, uint64_t out[9], int enable) {
++    if (!p) return;
++    __atomic_store_n(&p->probe_since, 0, __ATOMIC_RELAXED);
++    if (out) for (int i = 0; i < 9; ++i)
++        out[i] = __atomic_load_n(&p->probe[i], __ATOMIC_RELAXED);
++    if (enable && out)
++        __atomic_store_n(&p->probe_since, clock_gettime_nsec_np(CLOCK_MONOTONIC), __ATOMIC_RELAXED);
++}
++
++/* Publish the completed stamp and signal the interrupt immediately. */
+ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t ch, uint32_t stamp) {
+     uint64_t buf = (uint64_t)reg(p, 0x1030) << 14;
+     uint32_t *s = buf ? guest32(p, buf + 4 * ch) : NULL;
+@@ -407,8 +448,10 @@
+        CPU 0's next poll this could wait for its timer, up to 10 ms if it is idle, and
+        the guest waits for this between the many batches of work in a frame. */
+     __atomic_fetch_or(&p->status, 1u << ch, __ATOMIC_ACQ_REL);
++    uint64_t irq_start = hv_pvg_probe_start(p);
+     hv_gicv3_pend(p->gic, p->gfx_irq);
+     if (p->m->ncpus == 1) hv_machine_wake(p->m);
++    if (irq_start) probe_span(p, irq_start, 4);
+ }
+ 
+ void hv_pvg_lite_set_layer(HvPvgLite *p, void *layer) {
+@@ -675,6 +718,7 @@
+                 if ((int32_t)(p->submitted[b[0]] - b[1]) < 0) {
+                     if (++p->barrier_waits[ch] < 20000) { /* not written yet: this channel waits for a later poll */
+                         p->barrier_retries++;
++                        if (__atomic_load_n(&p->probe_since, __ATOMIC_RELAXED)) probe_add(p, 6, 1);
+                         p->chan_pending |= 1u << ch;
+                         blocked = 1;
+                         break;
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -2422,7 +2422,9 @@
+     HvPvgLite *l = lite;
+     atomic_fetch_add(&inflight, 1);
+     dispatch_group_enter(completions);
++    const uint64_t probe_start = hv_pvg_probe_start(l);
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        if (probe_start) hv_pvg_probe_done(l, probe_start);
+         /* Read timestamps after completion, with no additional GPU waits. */
+         double begin = done.GPUStartTime, end = done.GPUEndTime;
+         if (begin > 0 && end > begin && end - begin < 60)
+@@ -2447,6 +2449,7 @@
+         hv_pvg_lite_complete(lite, ch, stamp);
+         return;
+     }
++    hv_pvg_probe_fence(lite);
+     [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES];
+ }
+ 
+@@ -3214,6 +3217,7 @@
+                 if (queued > 0 && queued < 60)
+                     atomic_fetch_add_explicit(&swap_queue_us, (uint64_t)(queued * 1e6 + 0.5), memory_order_relaxed);
+             }
++            const uint64_t hv_pvg_probe_before = r->synced;
+             BOOL gpu_completes = NO;
+             @try {
+                 if ((op == 0x43 || op == 0x45) && n >= 12) {
+@@ -3265,6 +3269,7 @@
+             } @catch (NSException *x) {
+                 [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
+             }
++            if (r->synced != hv_pvg_probe_before) hv_pvg_probe_sync(r->lite, atomic_load_explicit(&r->inflight, memory_order_relaxed) > 0);
+             if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
+             free(cmd);
+         }
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -444,8 +444,12 @@
+             out[j] = (uint64_t)((__uint128_t)out[j] * tb.numer / tb.denom / 1000);
+         if (!ok) __atomic_store_n(&m->timing_active, 0, __ATOMIC_RELAXED);
+     }
+-    pthread_rwlock_unlock(&api_lock);
+-    return ok ? 5 : 0;
++    /* Preserve callers that only ask for the five engine counts. */
++    HvPvgLite *pvg = hv_vm_board()->pvg;
++    int extended = ok && capacity >= 14 && pvg;
++    hv_pvg_probe_sample(pvg, extended ? out + 5 : NULL, extended && enable);
++    pthread_rwlock_unlock(&api_lock);
++    return ok ? (extended ? 14 : 5) : 0;
+ }
+ 
+ /* Sample just twice during a measurement. Borrow only the existing CPU
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -860,7 +860,7 @@
+                     if !sampleReport.isEmpty {
+                         Text(sampleReport).monospacedDigit().font(.footnote).fixedSize(horizontal: false, vertical: true)
+                     }
+-                    Text("After 3 seconds, drag a Finder window for 10 seconds. Reopen Details for results. Mac gaps measure new swaps. Frame gaps measure new presentations. P95 covers 95% of intervals. Build, lock and TLBI show total worker time translating code, waiting to publish it and invalidating cached mappings. Concurrent work can exceed 1,000 ms/s.")
++                    Text("After 3 seconds, drag a Finder window for 10 seconds. Reopen Details for results. Mac gaps measure new swaps. Frame gaps measure new presentations. P95 covers 95% of intervals. Build, lock and TLBI show total worker time translating code, waiting to publish it and invalidating cached mappings. Concurrent work can exceed 1,000 ms/s. Metal measures submission to callback, including queueing. The 8.3 ms count is per buffer. IRQ measures only the time spent signaling graphics completions. Retries count cross-channel dependencies.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     ActivityDetails(history: activityHistory)
+                     LabeledContent("Display link", value: "\(hostHz) Hz")
+@@ -1311,7 +1311,7 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
+-                    var engine = [UInt64](repeating: 0, count: 5)
++                    var engine = [UInt64](repeating: 0, count: 14)
+                     let begin: Int32 = sampleStart == nil ? 1 : 0
+                     let valid = engine.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -102,14 +102,24 @@
+     var engine: [UInt64] = []
+ 
+     private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
+-        guard engine.count == 5, start.engine.count == 5,
++        guard (engine.count == 5 || engine.count == 14), start.engine.count == engine.count,
+               engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
+         func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
+         func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
+         let built = Int((Double(diff(3)) / dt).rounded())
+         let duplicates = Int((Double(diff(4)) / dt).rounded())
+-        return "\nJIT \(built) blocks/s · \(duplicates) duplicate/s" +
++        var report = "\nJIT \(built) blocks/s · \(duplicates) duplicate/s" +
+             "\nBuild \(ms(0)) · Lock \(ms(1)) · TLBI \(ms(2)) ms/s"
++        guard engine.count == 14 else { return report }
++        func rate(_ i: Int) -> Int { Int((Double(diff(i)) / dt).rounded()) }
++        if diff(5) > 0 {
++            let mean = Double(diff(6)) / Double(diff(5)) / 1e6
++            report += String(format: "\nMetal %d/s · %.2f ms avg · %d/s over 8.3 ms", rate(5), mean, rate(7))
++        }
++        report += "\nEmpty buffers \(rate(8))/s · Retries \(rate(11))/s"
++        report += "\nSync buffers \(rate(12))/s · Pending at return \(rate(13))/s"
++        report += String(format: "\nGraphics IRQ %d/s · %.2f ms/s", rate(9), Double(diff(10)) / dt / 1e6)
++        return report
+     }
+ 
+     private func motion(since start: FrameSample, seconds dt: Double) -> String {
