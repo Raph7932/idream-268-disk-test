@@ -1,0 +1,977 @@
+--- /dev/null
++++ b/core/idream_clock_wait.h
+@@ -0,0 +1,33 @@
++/* Same time base as the guest. Use the kernel only inside a selected
++   horizon. Spurious returns or unsupported platforms use the old wait. */
++#ifndef ID_CLOCK_WAIT_H
++#define ID_CLOCK_WAIT_H
++#include "idream_park.h"
++#include "idream_deadline.h"
++#include <mach/mach_time.h>
++static inline int id_poll_near(uint64_t start,uint64_t due,uint64_t horizon) {
++    return horizon && due && (due <= start || due-start <= horizon);
++}
++static inline int id_poll_sleep(uint64_t target,int near) {
++#if ID_CAN_PARK
++    if (near) {
++        if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
++            uint64_t at=mach_absolute_time();
++            if (at>=target) return 0;
++            uint64_t span=target-at;
++            if (span<=ID_POLL_TICKS) {
++                int word=0;
++                (void)os_sync_wait_on_address_with_timeout(&word,0,sizeof word,
++                    OS_SYNC_WAIT_ON_ADDRESS_NONE,OS_CLOCK_MACH_ABSOLUTE_TIME,span*1000/24);
++                if (mach_absolute_time()<target) mach_wait_until(target);
++                return 1;
++            }
++        }
++    }
++#else
++    (void)near;
++#endif
++    mach_wait_until(target);
++    return 0;
++}
++#endif
+--- a/devices/idream_fence.h
++++ b/devices/idream_fence.h
+@@ -7,7 +7,7 @@
+    Attach a bounded number of wait-only stamps to its completion. Access to
+    this structure is serialized. Never call back into the VM under that lock. */
+ enum { ID_FENCE_LANES=64, ID_FENCE_LIMIT=32 };
+-typedef struct { uint32_t channel, stamp; } IDStamp;
++typedef struct { uint32_t channel, stamp; uint64_t primary_start; } IDStamp;
+ typedef struct {
+     uint64_t screen, monitor;
+     unsigned active, count;
+@@ -31,11 +31,11 @@
+     return b->tail=slot;
+ }
+ static inline int id_fence_share(IDFenceBook *b, uint64_t screen, uint64_t monitor,
+-                                 uint32_t channel, uint32_t stamp) {
++                                 uint32_t channel, uint32_t stamp, uint64_t primary_start) {
+     IDFenceLane *slot=b->tail;
+     if (!slot || !slot->active || slot->count>=ID_FENCE_LIMIT ||
+         screen!=slot->screen || monitor!=slot->monitor) return 0;
+-    IDStamp entry={channel,stamp};
++    IDStamp entry={channel,stamp,primary_start};
+     slot->after[slot->count++]=entry;
+     return 1;
+ }
+--- /dev/null
++++ b/devices/idream_returns.h
+@@ -0,0 +1,46 @@
++/* Host-only. A timestamp follows a primary swap's stamp to its normal
++   completion, never a presenter, cursor command or monitor swap. */
++#ifndef IDREAM_RETURNS_H
++#define IDREAM_RETURNS_H
++#include <stdint.h>
++#include <string.h>
++
++enum { ID_RETURN_DIRECT, ID_RETURN_SHARED, ID_RETURN_FENCE, ID_RETURN_PATHS };
++enum { ID_RETURN_BINS=65, ID_RETURN_WORDS=2+ID_RETURN_PATHS*ID_RETURN_BINS };
++typedef struct {
++    uint64_t mode, sequence;
++    uint64_t counts[ID_RETURN_PATHS*ID_RETURN_BINS];
++} IDSwapReturns;
++
++/* Called on page creation, on acknowledgement and once on state restore.
++   Never expose an address or read guest memory from a UI callback. */
++static inline void id_capture_mode(IDSwapReturns *r,const uint8_t *page) {
++    uint32_t size=0, hz=0, seq=0, ack=0;
++    if (page) {
++        memcpy(&size,page+0x210,4);
++        memcpy(&hz,page+0x214,4);
++        memcpy(&seq,page+0x200,4);
++        if (!page[0xfa9]) memcpy(&ack,page+0xfbc,4);
++    }
++    __atomic_store_n(&r->mode,((uint64_t)hz<<32)|size,__ATOMIC_RELEASE);
++    __atomic_store_n(&r->sequence,((uint64_t)seq<<32)|ack,__ATOMIC_RELEASE);
++}
++
++static inline void id_record_return(IDSwapReturns *r,uint64_t since,uint64_t start,
++                                    uint64_t finish,unsigned path) {
++    if (!since || start<since || finish<start || path>=ID_RETURN_PATHS) return;
++    /* Buckets of 1/6 ms. Bin 50 starts just after the 120 Hz budget.
++       All intervals at or above 10 2/3 ms go in the final bin. */
++    uint64_t delta=finish-start;
++    unsigned bin=delta>=11000000 ? ID_RETURN_BINS-1 : (unsigned)(delta*6/1000000);
++    if (bin>=ID_RETURN_BINS) bin=ID_RETURN_BINS-1;
++    __atomic_fetch_add(&r->counts[path*ID_RETURN_BINS+bin],1,__ATOMIC_RELAXED);
++}
++static inline int id_read_returns(const IDSwapReturns *r,uint64_t *out,int capacity) {
++    if (!r || !out || capacity<ID_RETURN_WORDS) return 0;
++    out[1]=__atomic_load_n(&r->sequence,__ATOMIC_ACQUIRE);
++    out[0]=__atomic_load_n(&r->mode,__ATOMIC_ACQUIRE);
++    for (int i=0;i<ID_RETURN_WORDS-2;i++) out[2+i]=__atomic_load_n(&r->counts[i],__ATOMIC_RELAXED);
++    return ID_RETURN_WORDS;
++}
++#endif
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -95,6 +95,7 @@
+     int metal_tried;
+     /* Host-only cumulative counters. The serialized PVG state is separate. */
+     uint64_t probe_since, probe[18], first_pending_ns;
++    IDSwapReturns returns;
+     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
+ };
+ 
+@@ -235,6 +236,7 @@
+     __atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE); /* mode change: read when the guest sets its mask */
+     __atomic_store_n(id ? &p->monitor_pa : &p->display_pa,pa,__ATOMIC_RELEASE);
+     if (id) __atomic_store_n(&p->monitor_status,1,__ATOMIC_RELEASE);
++    else id_capture_mode(&p->returns,d);
+ #undef PUT32
+ #undef PUTF
+ }
+@@ -246,6 +248,7 @@
+     d[0xfa9] = 0;
+     *(uint32_t *)(d + 0xfc0) = 2;
+     if (id) __atomic_store_n(&p->monitor_status,2,__ATOMIC_RELEASE);
++    else id_capture_mode(&p->returns,d);
+ }
+ 
+ static int task_read(HvPvgLite *p, uint32_t task, uint64_t off, void *to, uint32_t n);
+@@ -491,6 +494,16 @@
+         __atomic_store_n(&p->probe_since, clock_gettime_nsec_np(CLOCK_MONOTONIC), __ATOMIC_RELAXED);
+ }
+ 
++void hv_pvg_probe_return(HvPvgLite *p,uint64_t start,unsigned path) {
++    if (!p || !start) return;
++    uint64_t now=clock_gettime_nsec_np(CLOCK_MONOTONIC);
++    uint64_t since=__atomic_load_n(&p->probe_since,__ATOMIC_RELAXED);
++    id_record_return(&p->returns,since,start,now,path);
++}
++int hv_pvg_probe_screen(HvPvgLite *p,uint64_t *out,int capacity) {
++    return p ? id_read_returns(&p->returns,out,capacity) : 0;
++}
++
+ /* Publish the completed stamp and signal the interrupt immediately. */
+ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t ch, uint32_t stamp) {
+     uint64_t buf = (uint64_t)reg(p, 0x1030) << 14;
+@@ -993,6 +1006,7 @@
+     p->draining = s->draining, p->stamps_pending = s->stamps_pending;
+     p->root_pending = s->root_pending, p->iosfc_pending = s->iosfc_pending, p->old_driver = s->old_driver;
+     p->display_pa = s->display_pa, p->swaps = s->swaps;
++    id_capture_mode(&p->returns,pipe_page(p,0));
+     memcpy(p->submitted, s->submitted, sizeof s->submitted);
+     memcpy(p->barrier_waits, s->barrier_waits, sizeof s->barrier_waits);
+     memcpy(p->task_root, s->task_root, sizeof s->task_root);
+--- a/devices/pvg_lite.h
++++ b/devices/pvg_lite.h
+@@ -5,6 +5,7 @@
+ #include <stdint.h>
+ 
+ #include "gicv3.h"
++#include "idream_returns.h"
+ 
+ /* HengeVM's own graphics device, for hosts without
+    ParavirtualizedGraphics.framework (iOS). It speaks the protocol of Apple's
+@@ -70,6 +71,8 @@
+ void hv_pvg_probe_stages(HvPvgLite *p, uint64_t out[8]);
+ void hv_pvg_probe_worker(HvPvgLite *p, uint64_t start);
+ void hv_pvg_probe_copy(HvPvgLite *p, uint64_t start);
++void hv_pvg_probe_return(HvPvgLite *p,uint64_t start,unsigned path);
++int hv_pvg_probe_screen(HvPvgLite *p,uint64_t *out,int capacity);
+ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
+ 
+ /* Whether the file HV_PVG_TRACE_FILE names exists (tracing asked for while the guest runs): looked at no more than
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -1816,7 +1816,7 @@
+         uint32_t index = U32(0), count = U32(4);
+         if (count > 31) break;
+         __unsafe_unretained id<MTLBuffer> buffers[31];
+-        id strong[31];
++        id strong[count ? count : 1];
+         NSUInteger offsets[31];
+         for (uint32_t i = 0; i < count; i++) {
+             strong[i] = [self get:U32(8 + i * 12) task:task];
+@@ -1846,7 +1846,7 @@
+         uint32_t index = U32(0), count = U32(4);
+         if (count > 128) break;
+         __unsafe_unretained id<MTLTexture> items[128];
+-        id strong[128];
++        id strong[count ? count : 1];
+         for (uint32_t i = 0; i < count; i++) {
+             strong[i] = [self get:U32(8 + i * 4) task:task];
+             items[i] = strong[i];
+@@ -1927,7 +1927,7 @@
+         uint32_t index = U32(0), count = U32(4);
+         if (count > 128) break;
+         __unsafe_unretained id<MTLTexture> items[128];
+-        id strong[128];
++        id strong[count ? count : 1];
+         for (uint32_t i = 0; i < count; i++) {
+             strong[i] = [self get:U32(8 + i * 4) task:task];
+             items[i] = strong[i];
+@@ -1967,7 +1967,7 @@
+         uint32_t count = U32(0);
+         if (count > 256 || r.size < 8 + count * 4ull) break;
+         __unsafe_unretained id<MTLResource> items[256];
+-        id strong[256];
++        id strong[count ? count : 1];
+         uint32_t have = 0;
+         for (uint32_t i = 0; i < count; i++) {
+             id x = [self get:U32(8 + i * 4) task:task];
+@@ -1984,7 +1984,7 @@
+         uint32_t index = U32(0), count = U32(4);
+         if (count > 31 || r.size < 8 + count * 20ull) break;
+         __unsafe_unretained id<MTLBuffer> buffers[31];
+-        id strong[31];
++        id strong[count ? count : 1];
+         NSUInteger offsets[31], strides[31];
+         for (uint32_t i = 0; i < count; i++) {
+             strong[i] = [self get:U32(8 + i * 20) task:task];
+@@ -2203,7 +2203,7 @@
+         uint32_t index = U32(0), count = U32(4);
+         if (count > 31) break;
+         __unsafe_unretained id<MTLBuffer> buffers[31];
+-        id strong[31];
++        id strong[count ? count : 1];
+         NSUInteger offsets[31];
+         for (uint32_t i = 0; i < count; i++) {
+             strong[i] = [self get:U32(8 + i * 12) task:task];
+@@ -2229,7 +2229,7 @@
+         uint32_t index = U32(0), count = U32(4);
+         if (count > 128) break;
+         __unsafe_unretained id<MTLTexture> items[128];
+-        id strong[128];
++        id strong[count ? count : 1];
+         for (uint32_t i = 0; i < count; i++) {
+             strong[i] = [self get:U32(8 + i * 4) task:task];
+             items[i] = strong[i];
+@@ -2432,6 +2432,10 @@
+ }
+ 
+ - (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete readback:(NSArray *)readback {
++    [self commit:cb channel:ch stamp:stamp complete:complete readback:readback primaryStart:0];
++}
++
++- (void)commit:(id<MTLCommandBuffer>)cb channel:(uint32_t)ch stamp:(uint32_t)stamp complete:(BOOL)complete readback:(NSArray *)readback primaryStart:(uint64_t)primaryStart {
+     static int sync = -1; /* HV_PVG_SYNC: wait for the GPU after every batch */
+     if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;
+     HvPvgLite *l = lite;
+@@ -2456,13 +2460,17 @@
+         for (NSArray *pair in readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
+         if (copying) hv_pvg_probe_copy(l, copying);
+         if (complete) hv_pvg_lite_complete(l, ch, stamp);
++        if (complete && primaryStart) hv_pvg_probe_return(l,primaryStart,ID_RETURN_FENCE);
+         if (batch) {
+             IDStamp following[ID_FENCE_LIMIT];
+             os_unfair_lock_lock(&self->completion_lock);
+             unsigned count=id_fence_close(&self->stamps,batch,following);
+             os_unfair_lock_unlock(&self->completion_lock);
+-            for (unsigned i=0;i<count;i++)
++            for (unsigned i=0;i<count;i++) {
+                 hv_pvg_lite_complete(l,following[i].channel,following[i].stamp);
++                if (following[i].primary_start)
++                    hv_pvg_probe_return(l,following[i].primary_start,ID_RETURN_SHARED);
++            }
+         }
+         atomic_fetch_sub(&self->inflight, 1);
+         dispatch_group_leave(self->completions);
+@@ -2473,9 +2481,10 @@
+ }
+ 
+ /* A command that used the GPU not at all, or waited for by others: its stamp after everything before it. */
+-- (void)finishChannel:(uint32_t)ch stamp:(uint32_t)stamp {
++- (void)finishChannel:(uint32_t)ch stamp:(uint32_t)stamp primaryStart:(uint64_t)primaryStart {
+     if (atomic_load(&inflight) == 0) {
+         hv_pvg_lite_complete(lite, ch, stamp);
++        if (primaryStart) hv_pvg_probe_return(lite,primaryStart,ID_RETURN_DIRECT);
+         return;
+     }
+     /* Only this worker submits guest work. Readbacks and the original stamp
+@@ -2485,12 +2494,12 @@
+     if (atomic_load_explicit(&share_waits,memory_order_relaxed)) {
+         os_unfair_lock_lock(&completion_lock);
+         int joined=id_fence_share(&stamps,atomic_load(&presenting_epoch),
+-            otherDisplay ? atomic_load(&otherDisplay->presenting_epoch) : 0,ch,stamp);
++            otherDisplay ? atomic_load(&otherDisplay->presenting_epoch) : 0,ch,stamp,primaryStart);
+         os_unfair_lock_unlock(&completion_lock);
+         if (joined) { hv_pvg_probe_shared(lite); return; }
+     }
+     hv_pvg_probe_fence(lite);
+-    [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES];
++    [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES readback:nil primaryStart:primaryStart];
+ }
+ 
+ /* Returns YES if the GPU's completion gives the stamp back. */
+@@ -3285,6 +3294,7 @@
+     HvReplay *r = (__bridge HvReplay *)m;
+     const double submitted = (cmd[0] & 0xffff) == 8 ? now_seconds() : 0;
+     uint32_t type = cmd[0] & 0xffff;
++    const uint64_t swapStart = type == 8 ? hv_pvg_probe_start(lite) : 0;
+     const uint64_t posted = (type == 0x43 || type == 0x45 || type == 0x37) ? hv_pvg_probe_start(lite) : 0;
+     dispatch_async(r->worker, ^{
+         @autoreleasepool {
+@@ -3353,7 +3363,8 @@
+                 [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
+             }
+             if (r->synced != hv_pvg_probe_before) hv_pvg_probe_sync(r->lite, atomic_load_explicit(&r->inflight, memory_order_relaxed) > 0);
+-            if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
++            if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]
++                                    primaryStart:(swapStart && n>=16 && args[0]==0 ? swapStart : 0)];
+             free(cmd);
+         }
+     });
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -1,6 +1,7 @@
+ #include "vm.h"
+ #include "idream_deadline.h"
+ #include "idream_park.h"
++#include "idream_clock_wait.h"
+ #include "pvg_lite.h"
+ 
+ #include <TargetConditionals.h>
+@@ -389,6 +390,10 @@
+ }
+ 
+ static _Atomic int precise_timers;
++static _Atomic uint64_t active_timer_waits;
++uint64_t hv_vm_active_timer_waits(void) {
++    return atomic_load_explicit(&active_timer_waits,memory_order_relaxed);
++}
+ void hv_vm_set_precise_timers(int on) {
+     __atomic_store_n(&hv_idream_address_waits,!!on,__ATOMIC_RELAXED);
+     atomic_store_explicit(&precise_timers, !!on, memory_order_relaxed);
+@@ -408,10 +413,17 @@
+         if (!m.big_lock_on && atomic_load_explicit(&precise_timers, memory_order_relaxed)) {
+             uint64_t start = mach_absolute_time();
+             uint64_t poll = start + ID_POLL_TICKS, target = poll;
+-            for (int i = 0; i < m.ncpus; ++i)
+-                target = id_deadline_pick(start, poll, target, id_active_due(i));
++            /* Keep the original 1 ms poll and at most one extra nudge.
++               Only use the tighter kernel timeout with a nearby active
++               timer. Sleeping CPUs retain their own interruptible wait. */
++            int near=0, waits=0;
++            for (int i = 0; i < m.ncpus; ++i) {
++                uint64_t due=id_active_due(i);
++                near |= id_poll_near(start,due,10*ID_POLL_TICKS);
++                target = id_deadline_pick(start, poll, target, due);
++            }
+             if (target < poll) {
+-                mach_wait_until(target);
++                waits+=id_poll_sleep(target,near);
+                 uint64_t at = mach_absolute_time();
+                 if (at < poll && !atomic_load(&kicker_stopped)) {
+                     int nudged = 0;
+@@ -424,7 +436,9 @@
+                 }
+             }
+             /* Extra timer wakes never move the device or all-CPU polls. */
+-            mach_wait_until(poll);
++            waits+=id_poll_sleep(poll,near);
++            if (waits && __atomic_load_n(&m.timing_active,__ATOMIC_RELAXED))
++                atomic_fetch_add_explicit(&active_timer_waits,(uint64_t)waits,memory_order_relaxed);
+         } else {
+             usleep(1000);
+         }
+--- a/host/vm.h
++++ b/host/vm.h
+@@ -48,6 +48,7 @@
+ uint64_t hv_vm_gpu_frames(void);
+ int hv_vm_ncpus(void);
+ void hv_vm_set_precise_timers(int on);
++uint64_t hv_vm_active_timer_waits(void);
+ 
+ /* The boot framebuffer iBoot hands the kernel (XNU's boot_args video info):
+    the Apple logo and progress bar while booting or installing, before a GPU
+--- a/ios/Henge/MotionPair.swift
++++ b/ios/Henge/MotionPair.swift
+@@ -1,6 +1,79 @@
+ // A comparison reads four windows of real guest and presentation counters.
+ // It never sends guest input, repeats a frame or writes a preference.
+ import Foundation
++
++/// Primary display mode and time until the guest's swap completion is signalled.
++/// The panel's actual presentation callback is measured separately.
++struct SwapReceipt {
++    static let words = 198
++    private let mode, sequence: UInt64
++    private let bins: [UInt64]
++    init(_ raw: [UInt64] = []) {
++        let valid = raw.count == Self.words
++        mode = valid ? raw[0] : 0
++        sequence = valid ? raw[1] : 0
++        bins = valid ? Array(raw.dropFirst(2)) : []
++    }
++    private var width: UInt64 { mode & 65535 }
++    private var height: UInt64 { (mode >> 16) & 65535 }
++    private var rate: UInt64 { mode >> 48 }
++    private var known: Bool {
++        width > 0 && height > 0 && (1...480).contains(rate) && (mode >> 32) & 65535 == 0
++    }
++    var matches120: Bool { known && rate == 120 }
++    var offer: String {
++        guard known else { return "Mac display mode unavailable" }
++        let seq = sequence >> 32, ack = sequence & 0xffff_ffff
++        let status = seq != 0 && seq == ack ? "acknowledged" : "ack unconfirmed"
++        return "Offered \(width)×\(height) · \(rate) Hz · \(status)"
++    }
++    func sameDisplay(_ other: Self) -> Bool {
++        known && mode == other.mode && sequence == other.sequence
++    }
++    func difference(_ start: Self) -> [UInt64]? {
++        guard sameDisplay(start), bins.count == 196, start.bins.count == 196 else { return nil }
++        var counts = [UInt64]()
++        counts.reserveCapacity(196)
++        for (a, b) in zip(start.bins, bins) {
++            guard a <= b && b - a <= 100_000 else { return nil }
++            counts.append(b - a)
++        }
++        return counts
++    }
++    static func report(_ intervals: [[UInt64]], detail: Bool) -> String {
++        guard !intervals.isEmpty, intervals.count <= 4 else { return "" }
++        var bins = [Int](repeating: 0, count: 65)
++        var path = [Int](repeating: 0, count: 3)
++        var waits = 0
++        for counts in intervals {
++            guard counts.count == 196, counts[195] <= 100_000 else { return "" }
++            waits += Int(counts[195])
++            for (i, value) in counts.dropLast().enumerated() {
++                guard value <= 100_000 else { return "" }
++                bins[i % 65] += Int(value)
++                path[i / 65] += Int(value)
++            }
++        }
++        let n = path.reduce(0,+)
++        let active = "\nActive timer waits \(waits)"
++        guard n > 0 else { return "\nNo swap completions measured" + active }
++        var rank = (n * 95 + 99) / 100
++        var p95 = "≥10.66 ms"
++        for (i, value) in bins.enumerated() {
++            rank -= value
++            if rank <= 0 {
++                if i < 64 {
++                    let upper = ((i + 1) * 100 + 5) / 6
++                    p95 = String(format: "≤%.2f ms", Double(upper) / 100)
++                }
++                break
++            }
++        }
++        let missed = bins.dropFirst(50).reduce(0,+)
++        let paths = detail ? "\nDirect \(path[0]) · Shared \(path[1]) · Fence \(path[2])" : ""
++        return "\nSwap return P95 \(p95) · \(missed)/\(n) over 8.33 ms" + paths + active
++    }
++}
+ 
+ struct MotionPair {
+     struct Point {
+@@ -9,6 +82,7 @@
+         let generation: UInt32
+         let epoch: UInt64
+         let timers, lateTicks, sleeps: UInt64
++        let screen: SwapReceipt
+     }
+ 
+     struct Window {
+@@ -17,6 +91,8 @@
+         let ticks, fresh, swaps, shown, cpu: UInt64
+         let timers, lateTicks, sleeps: UInt64
+         let gaps: [UInt64]
++        let screen: SwapReceipt
++        let returns: [UInt64]
+         var fps: Double { Double(fresh) / seconds }
+     }
+ 
+@@ -41,6 +117,8 @@
+               (21...2048).contains(fresh), (21...2048).contains(shown),
+               cpu <= 256_000_000, sleeps < 100_000_000, timers < 100_000_000,
+               late <= 24_000_000 * 3600, precise || sleeps == 0 else { return false }
++        guard a.screen.matches120, let returns = b.screen.difference(a.screen),
++              windows.first?.screen.sameDisplay(a.screen) ?? true else { return false }
+         var gaps = [UInt64]()
+         gaps.reserveCapacity(Int(swaps - 1))
+         var last = stamp(a.swaps + 1)
+@@ -53,7 +131,7 @@
+         }
+         windows.append(Window(precise: precise, seconds: dt, ticks: ticks, fresh: fresh,
+                               swaps: swaps, shown: shown, cpu: cpu, timers: timers,
+-                              lateTicks: late, sleeps: sleeps, gaps: gaps))
++                              lateTicks: late, sleeps: sleeps, gaps: gaps, screen: a.screen, returns: returns))
+         return true
+     }
+ 
+@@ -74,7 +152,8 @@
+         let cpu = total(\.cpu) > 0 ? String(format: "%.1f", total(\.cpu) / (seconds * 1e6)) : "—"
+         return "\(name) · \(rate(\.fresh)) fresh FPS · \(rate(\.swaps)) Mac swaps/s\n" +
+             "\(rate(\.shown)) shown/s · \(rate(\.ticks)) Hz · \(cpu) CPU cores\n" +
+-            String(format: "Mac P95 %.1f ms", p95) + " · Timers \(lateness)"
++            String(format: "Mac P95 %.1f ms", p95) + " · Timers \(lateness)" +
++            SwapReceipt.report(set.map { $0.returns }, detail: false)
+     }
+ 
+     var summary: String? {
+@@ -85,7 +164,7 @@
+         let counts = windows.map { String(Int($0.fps.rounded())) }.joined(separator: " / ")
+         let engaged = windows.filter { $0.precise }.allSatisfy { $0.sleeps > 0 }
+         let note = engaged ? "" : "\nAt least one precise window had no timed sleeps."
+-        return row(false) + "\n\n" + row(true) + "\n\n" + delta +
++        return windows[0].screen.offer + "\n\n" + row(false) + "\n\n" + row(true) + "\n\n" + delta +
+             "\nOff / On / On / Off · \(counts)" + note
+     }
+ }
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -677,6 +677,14 @@
+     pthread_rwlock_unlock(&api_lock);
+     return mode;
+ }
++int henge_vm_screen_times(uint64_t *out, int capacity) {
++    if (!lock_running()) return 0;
++    HvVmapple *b=hv_vm_board();
++    int used=b ? hv_pvg_probe_screen(b->pvg,out,capacity) : 0;
++    if (used==ID_RETURN_WORDS && capacity>used) out[used++]=hv_vm_active_timer_waits();
++    pthread_rwlock_unlock(&api_lock);
++    return used;
++}
+ int henge_vm_monitor_status(void) {
+     if (!lock_running()) return 0;
+     HvVmapple *b=hv_vm_board();
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -128,6 +128,7 @@
+ void henge_vm_share_waits(int on);
+ void henge_vm_precise_timers(int on);
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable);
++int henge_vm_screen_times(uint64_t *out, int capacity);
+ uint64_t henge_vm_swap_stamp(uint64_t number);
+ /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
+    finger a stable 1..15 per touch; x, y sensor units 0..8134, 0..5206. ts_ms is the touch
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -120,6 +120,7 @@
+     @State private var contentFPS = 0
+     @State private var sampleAfter: TimeInterval?
+     @State private var sampleStart: FrameSample?
++    @State private var screenStart = SwapReceipt()
+     @State private var sampleReport = ""
+     @State private var motionID: UUID?
+     @State private var activityHistory = StartupHistory()
+@@ -1136,6 +1137,14 @@
+         if let id = motionID { finishMotion(id, "Comparison cancelled. Timer setting restored.") }
+     }
+ 
++    @MainActor private func screenReceipt() -> SwapReceipt {
++        var values = [UInt64](repeating: 0, count: SwapReceipt.words)
++        let used = values.withUnsafeMutableBufferPointer { p in
++            henge_vm_screen_times(p.baseAddress, Int32(p.count))
++        }
++        return used == Int32(values.count) ? SwapReceipt(values) : SwapReceipt()
++    }
++
+     @MainActor private func motionPoint(_ id: UUID, _ precise: Bool, _ begin: Bool) -> MotionPair.Point? {
+         guard motionID == id, !Task.isCancelled, sampleAfter == nil, scenePhase == .active,
+               henge_vm_state() == 1, ProcessInfo.processInfo.thermalState == .nominal,
+@@ -1149,7 +1158,7 @@
+                                 fresh: henge_vm_content_frames(), swaps: henge_vm_guest_swaps(),
+                                 shown: henge_vm_presented_frames(), cpu: henge_vm_app_cpu_us(),
+                                 generation: henge_vm_jit_generation(), epoch: GuestRefresh.timingEpoch,
+-                                timers: counts[15], lateTicks: counts[16], sleeps: counts[27])
++                                timers: counts[15], lateTicks: counts[16], sleeps: counts[27], screen: screenReceipt())
+     }
+ 
+     @MainActor private func compareMotion(_ id: UUID) async {
+@@ -1164,6 +1173,10 @@
+             do {
+                 try await Task.sleep(nanoseconds: index == 0 ? 2_000_000_000 : 800_000_000)
+                 guard let a = motionPoint(id, precise, true) else { return }
++                guard a.screen.matches120 else {
++                    result = a.screen.offer + "\nComparison requires a 120 Hz Mac mode. Timer setting restored."
++                    return
++                }
+                 try await Task.sleep(nanoseconds: UInt64(MotionPair.duration * 1e9))
+                 guard let b = motionPoint(id, precise, false),
+                       trial.append(a, b, precise: precise, stamp: { henge_vm_swap_stamp($0) }) else { return }
+@@ -1437,11 +1450,19 @@
+                         sampleReport = snap.summary(since: first, readStamp: { henge_vm_frame_stamp($0) },
+                                                     readSwapStamp: { henge_vm_swap_stamp($0) })
+                         sampleReport += PanelPacing.finish(sampled)
++                        let last = screenReceipt()
++                        sampleReport += "\n" + last.offer
++                        if let delta = last.difference(screenStart) {
++                            sampleReport += SwapReceipt.report([delta], detail: true)
++                        } else {
++                            sampleReport += "\nSwap timing unavailable or mode changed"
++                        }
+                         sampleAfter = nil
+                         sampleStart = nil
+                     } else {
+                         PanelPacing.begin(sampled)
+                         sampleStart = snap
++                        screenStart = screenReceipt()
+                         sampleReport = "Measuring…"
+                         sampleAfter = sampled + 10
+                     }
+--- a/tests/accessory_probe.py
++++ b/tests/accessory_probe.py
+@@ -4,6 +4,7 @@
+     s=Path(name).read_text(encoding='utf-8')
+     return s[s.index(a):s.index(b,s.index(a))]
+ src=between('devices/pvg_lite.c','static uint32_t display_w =','/* Task memory:') + between('devices/xhci.c','static const char *const midi_names','static const struct HvXhciDev devs')
++src+=between('devices/pvg_lite.c','void hv_pvg_lite_command(','/* The Metal side, made')
+ src+=between('core/cpu.h','typedef struct HvTlbEntry {','#define HV_TLB_BITS')
+ src+=between('core/machine.h','#define HV_STASHES','typedef struct HvPerCpu {')
+ src+="""
+--- /dev/null
++++ b/tests/replay_stamps.py
+@@ -0,0 +1,56 @@
++"""Exercise the same CPU-side Metal presentation counters with simulated clocks."""
++from pathlib import Path
++import sys
++src=Path("devices/pvg_metal.m").read_text(encoding="utf-8")
++start=src.index("static _Atomic uint64_t hv_last_shown_swap")
++end=src.index("static _Atomic uint64_t hv_shown;",start)
++excerpt=src[start:end]
++assert "count_shown_swap" in excerpt and "count_submitted_swap" in excerpt
++pre=r'''
++#include <assert.h>
++#include <stdio.h>
++#include <stdint.h>
++#include <stdatomic.h>
++'''
++post=r'''
++static void sample(unsigned hz,unsigned skip) {
++    const uint64_t base=henge_vm_guest_swaps(), before=henge_vm_content_frames();
++    const double epoch=80+base/60.;
++    for (unsigned k=1;k<=1200;++k) {
++        double stamp=epoch+(double)k/hz;
++        count_submitted_swap(stamp);
++        if (k%skip==0) {
++            count_shown_swap(base+k,stamp+.003);
++            count_shown_swap(base+k,stamp+.004);
++            count_shown_swap(base+k-1,stamp+.006);
++        }
++        assert(henge_vm_guest_swaps()==base+k && henge_vm_content_frames()==before+k/skip);
++    }
++    uint64_t last=0;
++    for (unsigned i=1;i<=1200;i++) {
++        uint64_t t=henge_vm_swap_stamp(base+i);
++        assert(t>last);
++        if(last) {
++            uint64_t d=t-last;
++            assert(d==1000000/hz || d==(1000000+hz-1)/hz);
++        }
++        last=t;
++        if (i%skip==0) assert(henge_vm_frame_stamp(before+i/skip)==t+3000);
++    }
++    if(base+1200>FRAME_STAMPS) assert(!henge_vm_swap_stamp(base+1200-FRAME_STAMPS));
++    if(before+1200/skip>FRAME_STAMPS) assert(!henge_vm_frame_stamp(before+1200/skip-FRAME_STAMPS));
++    assert(!henge_vm_swap_stamp(0) && !henge_vm_swap_stamp(base+1201));
++    assert(!henge_vm_frame_stamp(0) && !henge_vm_frame_stamp(before+1200/skip+1));
++}
++int main(void) {
++    for(int i=0;i<100;i++) {
++        sample(120,1);
++        sample(120,2);
++        sample(60,1);
++    }
++    assert(henge_vm_guest_swaps()==360000 && henge_vm_content_frames()==300000);
++    puts("PASS 289 360000 submitted swaps, 300000 fresh, repeats and stale serials ignored");
++    return 0;
++}
++'''
++Path(sys.argv[1]).write_text(pre+excerpt+post,encoding="utf-8")
+--- a/tests/test_accessory.c
++++ b/tests/test_accessory.c
+@@ -4,6 +4,12 @@
+ #include <stdint.h>
+ #include <string.h>
+ #include "idream_midi.h"
++#ifdef _MSC_VER
++#define __atomic_fetch_add(p,v,mo) (*(p)+=(v))
++#define __atomic_load_n(p,mo) (*(p))
++#define __atomic_store_n(p,v,mo) (*(p)=(v))
++#endif
++#include "idream_returns.h"
+ 
+ /* Only physical memory and diagnostics are mocked. The runner includes the
+    production device descriptors, display mode, ack and swap functions below. */
+@@ -11,6 +17,7 @@
+     void *m;
+     uint64_t display_pa, swaps, monitor_pa, monitor_swaps;
+     int monitor_mode, monitor_status, log;
++    IDSwapReturns returns;
+ } HvPvgLite;
+ static uint32_t ram[0xc000 / 4];
+ static uint8_t *hv_phys_ptr(void *m, uint64_t pa,unsigned len) {
+@@ -23,11 +30,67 @@
+ }
+ #ifdef _MSC_VER
+ /* Single-threaded harness only. Clang exercises the real atomics. */
+-#define __atomic_load_n(p,mo) (*(p))
+-#define __atomic_store_n(p,v,mo) (*(p)=(v))
+ #define __atomic_fetch_or(p,v,mo) (*(p)|=(v))
+ #endif
+ #include "devices-under-test.inc"
++static void check_primary(void) {
++    for (uint32_t rate=60;rate<=120;rate+=60) {
++        const char *hz=rate==120?"120":"60";
++#ifdef _MSC_VER
++        assert(!_putenv_s("HV_HZ",hz));
++#else
++        assert(!setenv("HV_HZ",hz,1));
++#endif
++        HvPvgLite dev={0};
++        memset(ram,0,sizeof ram);
++        hv_pvg_lite_set_mode(2752,2064);
++        uint32_t page[]={1,20,1,0,1}, ack[]={2,20,2,0,1};
++        uint32_t swap[]={0x10008,36,3,5,23,0,0,0,0};
++        uint64_t sample[ID_RETURN_WORDS];
++        assert(!pipe_page(&dev,0));
++        assert(!id_read_returns(NULL,sample,ID_RETURN_WORDS));
++        assert(!id_read_returns(&dev.returns,NULL,ID_RETURN_WORDS));
++        assert(!id_read_returns(&dev.returns,sample,ID_RETURN_WORDS-1));
++        hv_pvg_lite_command(&dev,page,sizeof page);
++        uint32_t *d=(uint32_t *)pipe_page(&dev,0);
++        assert(d && d[0x100/4]==4);
++        assert(id_read_returns(&dev.returns,sample,ID_RETURN_WORDS)==197);
++        assert((sample[0]>>48)==rate && (uint32_t)sample[0]==((2064u<<16)|2752u));
++        assert(sample[1]==(1ULL<<32));
++        d[0x100/4]=0;
++        hv_pvg_lite_command(&dev,ack,sizeof ack);
++        assert(id_read_returns(&dev.returns,sample,ID_RETURN_WORDS)==197);
++        assert(sample[1]==(1ULL<<32|1));
++        for (uint32_t k=1;k<=1200;k++) {
++            swap[7]=k+500;
++            hv_pvg_lite_command(&dev,swap,sizeof swap);
++            assert(d[0x100/4]==2 && d[0xf98/4]==k && d[0xfb0/4]==k+500);
++            d[0x100/4]=0;
++        }
++        assert(dev.swaps==1200 && dev.monitor_swaps==0);
++        id_capture_mode(&dev.returns,NULL);
++        assert(!dev.returns.mode && !dev.returns.sequence);
++        id_capture_mode(&dev.returns,(uint8_t *)d);
++        assert(dev.returns.mode==sample[0] && dev.returns.sequence==sample[1]);
++        const uint64_t delta[]={0,1000000,8333333,8333334,9000000,11000000,UINT64_MAX-5};
++        const unsigned bin[]={0,6,49,50,54,64,64};
++        for (unsigned path=0;path<3;path++) {
++            for (unsigned i=0;i<7;i++)
++                id_record_return(&dev.returns,5,5,5+delta[i],path);
++            id_record_return(&dev.returns,0,5,8,path);
++            id_record_return(&dev.returns,6,5,8,path);
++            id_record_return(&dev.returns,1,5,4,path);
++        }
++        id_record_return(&dev.returns,1,5,8,3);
++        assert(id_read_returns(&dev.returns,sample,ID_RETURN_WORDS)==197);
++        for (unsigned i=0;i<3*65;i++) {
++            unsigned want=0;
++            for (unsigned j=0;j<7;j++) want+=bin[j]==i%65;
++            assert(sample[i+2]==want);
++        }
++    }
++    puts("PASS 289 2400 primary swaps, 60 and 120 Hz mode, ack, restore, direct and deferred stamps");
++}
+ static void check_displays(void) {
+     for (int mode=0;mode<=4;mode++) {
+         memset(ram,0,sizeof ram);
+@@ -125,12 +188,13 @@
+     uint64_t a=0,b=0;
+     assert(!id_fence_open(&book,1,0) && !id_fence_open(&book,2,1));
+     IDFenceLane *f=id_fence_open(&book,4,6);
+-    assert(f && !id_fence_share(&book,4,8,1,1) && !id_fence_share(&book,5,6,1,1));
+-    for(unsigned i=0;i<ID_FENCE_LIMIT;i++) assert(id_fence_share(&book,4,6,1,i));
+-    assert(!id_fence_share(&book,4,6,1,100));
++    assert(f && !id_fence_share(&book,4,8,1,1,0) && !id_fence_share(&book,5,6,1,1,0));
++    for(unsigned i=0;i<ID_FENCE_LIMIT;i++) assert(id_fence_share(&book,4,6,1,i,9990000000ULL+i));
++    assert(!id_fence_share(&book,4,6,1,100,0));
+     assert(id_fence_close(&book,f,after)==ID_FENCE_LIMIT);
+-    assert(!id_fence_share(&book,4,6,1,100));
+-    for(unsigned i=0;i<ID_FENCE_LIMIT;i++) assert(after[i].channel==1 && after[i].stamp==i);
++    assert(!id_fence_share(&book,4,6,1,100,0));
++    for(unsigned i=0;i<ID_FENCE_LIMIT;i++)
++        assert(after[i].channel==1 && after[i].stamp==i && after[i].primary_start==9990000000ULL+i);
+     unsigned joined=0, fallback=0;
+     for(unsigned i=0;i<200000 || head!=tail;i++) {
+         seed=seed*1664525u+1013904223u;
+@@ -143,20 +207,22 @@
+             for(unsigned j=0;j<n;j++,retired++) {
+                 assert(retired<sent);
+                 assert(log[retired].stamp==after[j].stamp && log[retired].channel==after[j].channel);
++                assert(log[retired].primary_start==after[j].primary_start);
+             }
+         } else if (choice<101) {
+             if (choice&1) a++; else b++;
+         } else {
+             unsigned channel=seed&15;
+-            if (choice>=174 && id_fence_share(&book,a,b,channel,i)) {
+-                log[sent++]=(IDStamp){channel,i};
++            uint64_t ts=channel==1 ? 90000000000ULL+i : 0;
++            if (choice>=174 && id_fence_share(&book,a,b,channel,i,ts)) {
++                log[sent++]=(IDStamp){channel,i,ts};
+                 joined++;
+             } else {
+                 IDFenceLane *p=id_fence_open(&book,a,b);
+                 if (!p) fallback++;
+                 pending[tail%256]=p;
+                 tail++;
+-                log[sent++]=(IDStamp){channel,tail};
++                log[sent++]=(IDStamp){channel,tail,0};
+             }
+         }
+     }
+@@ -240,4 +306,4 @@
+     printf("PASS 285 page invalidation: 24576 comparisons, isolated misses (full/indexed) %.3f / %.3f ms\n",
+             1000.0*(mid-t)/CLOCKS_PER_SEC,1000.0*(end-mid)/CLOCKS_PER_SEC);
+ }
+-int main(void) { check_displays(); check_midi(); check_fences(); check_stash(); return 0; }
++int main(void) { check_displays(); check_primary(); check_midi(); check_fences(); check_stash(); return 0; }
+--- /dev/null
++++ b/tests/test_active_timer.c
+@@ -0,0 +1,50 @@
++/* Compatibility and timing checks for the 1 ms controller. No busy waiting. */
++#include "idream_clock_wait.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static int compare_ticks(const void *a,const void *b) {
++    uint64_t x=*(const uint64_t *)a,y=*(const uint64_t *)b;
++    return (x>y)-(x<y);
++}
++int main(void) {
++    const uint64_t horizon=10*ID_POLL_TICKS;
++    uint64_t base=UINT64_MAX-2*horizon;
++    assert(!id_poll_near(base,0,horizon));
++    assert(!id_poll_near(base,base,0));
++    assert(id_poll_near(base,base-1,horizon));
++    assert(id_poll_near(base,base+horizon,horizon));
++    assert(!id_poll_near(base,base+horizon+1,horizon));
++    assert(id_poll_near(UINT64_MAX-1,UINT64_MAX,horizon));
++    assert(!id_poll_sleep(mach_absolute_time(),1));
++    mach_timebase_info_data_t tb;
++    assert(mach_timebase_info(&tb)==KERN_SUCCESS && tb.numer*24==tb.denom*1000);
++    for (int i=0;i<4;i++) {
++        int option=(i==1 || i==2);
++        uint64_t lateness[240], sum=0;
++        unsigned events=0, kernels=0;
++        uint64_t due=mach_absolute_time()+200000;
++        while (events<240) {
++            uint64_t now=mach_absolute_time(),poll=now+ID_POLL_TICKS;
++            uint64_t target=id_deadline_pick(now,poll,poll,due);
++            int near=option && id_poll_near(now,due,horizon);
++            if (target<poll) kernels+=id_poll_sleep(target,near);
++            else kernels+=id_poll_sleep(poll,near);
++            now=mach_absolute_time();
++            assert(now>=target);
++            while (events<240 && id_timer_ready(due,now)) {
++                sum+=now-due;
++                lateness[events++]=now-due;
++                due+=200000;
++            }
++            if (now<poll) kernels+=id_poll_sleep(poll,near);
++        }
++        assert((kernels>0)==(option && ID_CAN_PARK));
++        qsort(lateness,240,sizeof(uint64_t),compare_ticks);
++        printf("ACTIVE trial=%d precise=%d n=240 avg_us=%.2f p95_us=%.2f waits=%u\n",
++               i,option,(double)sum/240/24,lateness[227]/24.,kernels);
++    }
++    puts("PASS 289 960 active timer events at 120 Hz, boundary and fallback checks");
++    return 0;
++}
+--- a/tests/test_matched_motion.py
++++ b/tests/test_matched_motion.py
+@@ -44,6 +44,10 @@
+     var lowMotion=false
+     var badStamp=false
+     var badCount=false
++    var offered:UInt64=120
++    var missingPage=false
++    var invalidScreen=false
++    var resized=false
+     var blocked=false
+     var reset=false
+     var sampleCPU:UInt64=0
+@@ -66,6 +70,10 @@
+             case "idle": lowMotion=true
+             case "stamp": badStamp=true
+             case "bridge": badCount=true
++            case "mode": offered=60
++            case "noPage": missingPage=true
++            case "screen": invalidScreen=true
++            case "resize": resized=true
+             case "policy": blocked=true
+             case "flush": generation+=1
+             case "restart": timingEpoch+=1
+@@ -92,6 +100,17 @@
+         guard n==32,let p,!badCount else {return 0}
+         p[15]=timerCount; p[16]=timerTicks; p[27]=sleeps
+         return n
++    }
++    func screen_times(_ p:UnsafeMutablePointer<UInt64>?,_ n:Int32)->Int32 {
++        guard n==198, let p, !invalidScreen else {return 0}
++        if !missingPage {
++            let width:UInt64 = resized ? 2048 : 2752
++            p[0]=(offered << 48) | (UInt64(2064) << 16) | width
++            p[1]=0x100000001
++        }
++        p[2+65+6]=swaps
++        p[197]=sleeps*2
++        return 198
+     }
+     func jit_generation()->UInt32 {generation}
+     func content_frames()->UInt64 {reset ? 0 : content}
+@@ -122,7 +141,9 @@
+             precondition(abs(world.clock-19.2)<0.00001)
+             for expected in ["Regular · 60 fresh FPS","Precise · 100 fresh FPS",
+                 "Off / On / On / Off · 60 / 100 / 100 / 60","120 Hz","Mac P95 10.0 ms",
+-                "Mac P95 16.7 ms","Timers 0.10 ms","Timers 0.50 ms","Timer setting restored."] {
++                "Mac P95 16.7 ms","Timers 0.10 ms","Timers 0.50 ms","Timer setting restored.",
++                "Offered 2752×2064 · 120 Hz · acknowledged","Swap return P95 ≤1.17 ms",
++                "0/640 over 8.33 ms","0/384 over 8.33 ms","Active timer waits 600","Active timer waits 0"] {
+                 precondition(sampleReport.contains(expected),sampleReport)
+             }
+         } else {
+@@ -144,6 +165,24 @@
+ }
+ @main enum Tests {
+     @MainActor static func main() async {
++        var raw=[UInt64](repeating:0,count:198)
++        precondition(!SwapReceipt(raw).matches120)
++        raw[0]=(UInt64(120)<<48) | (UInt64(2064)<<16) | 2752
++        raw[1]=0x100000000
++        precondition(SwapReceipt(raw).offer.contains("ack unconfirmed"))
++        let zero=SwapReceipt(raw)
++        raw[2+49]=95; raw[2+65+50]=4; raw[2+130+64]=1
++        let last=SwapReceipt(raw)
++        let row=SwapReceipt.report([last.difference(zero)!],detail:true)
++        precondition(row.contains("P95 ≤8.34 ms") && row.contains("5/100 over 8.33 ms"))
++        precondition(row.contains("Direct 95 · Shared 4 · Fence 1"))
++        precondition(zero.difference(last)==nil)
++        raw[2+130+64]=60
++        precondition(SwapReceipt.report([SwapReceipt(raw).difference(last)!],detail:false).contains("≥10.66 ms"))
++        raw[1]=0x100000001
++        precondition(SwapReceipt(raw).difference(last)==nil)
++        raw[0] |= 1<<32
++        precondition(!SwapReceipt(raw).matches120)
+         var trials=0
+         for original in [false,true] {
+             let full=TestView()
+@@ -151,8 +190,8 @@
+             await full.exercise()
+             trials+=1
+             for phase in 1...8 {
+-                let all=["heat","stop","link","idle","stamp","bridge","policy","cancel"]
+-                for problem in all + (phase%2==0 ? ["flush","restart","delay","reset"] : []) {
++                let all=["heat","stop","link","idle","stamp","bridge","policy","cancel","mode","noPage","screen"]
++                for problem in all + (phase%2==0 ? ["flush","restart","delay","reset","resize"] : []) {
+                     let v=TestView()
+                     v.deadlineAssist=original
+                     v.world.failure=problem
+@@ -163,8 +202,8 @@
+             }
+         }
+         await TestView().stale()
+-        precondition(trials==162)
+-        print("PASS 288 matched motion, 162 trials and stale task cancellation")
++        precondition(trials==218)
++        print("PASS 289 matched motion, 218 trials, stale task cancellation and swap return percentiles")
+     }
+ }
+ '''

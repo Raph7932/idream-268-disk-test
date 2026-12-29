@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-288-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-289-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -121,6 +121,13 @@ jobs:
           git apply --whitespace=error ../Recipe/park.patch
           echo '30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b  ../Recipe/paired-motion.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/paired-motion.patch
+          echo 'a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7  ../Recipe/swap-latency.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/swap-latency.patch
+          test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
+          grep -Fq 'id_record_return' devices/pvg_lite.c
+          grep -Fq 'id_poll_near(start,due,10*ID_POLL_TICKS)' host/vm.c
+          grep -Fq 'waits+=id_poll_sleep(poll,near);' host/vm.c
+          grep -Fq 'primaryStart:(swapStart' devices/pvg_metal.m
           grep -Fq 'struct MotionPair' ios/Henge/MotionPair.swift
           grep -Fq 'Compare Mac timers' ios/Henge/SessionView.swift
           grep -Fq 'id_park_locked(' core/dispatch.c
@@ -228,6 +235,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/test_matched_motion.py
+          python3 tests/replay_stamps.py "$RUNNER_TEMP/swaps.c"
+          clang -std=c11 -Wall -Werror -O2 "$RUNNER_TEMP/swaps.c" -o "$RUNNER_TEMP/swaps"
+          "$RUNNER_TEMP/swaps"
       - name: Check keyboard routing, frame measurement and cooling
         working-directory: Henge
         run: |
@@ -773,9 +783,10 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 288' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 289' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
+          plutil -insert IDreamSwapPatch -string "a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7" ios/Henge/Info.plist
           plutil -insert IDreamPairPatch -string "30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b" ios/Henge/Info.plist
           plutil -insert IDreamParkPatch -string "3a873cbcb41624fdc59fcb4e92abc9ab56b66e4b854b0094f36574544ff9e210" ios/Henge/Info.plist
           plutil -insert IDreamDeadlinePatch -string "2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9" ios/Henge/Info.plist
@@ -839,6 +850,13 @@ jobs:
           git apply --whitespace=error ../Recipe/park.patch
           echo '30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b  ../Recipe/paired-motion.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/paired-motion.patch
+          echo 'a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7  ../Recipe/swap-latency.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/swap-latency.patch
+          test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
+          grep -Fq 'id_record_return' devices/pvg_lite.c
+          grep -Fq 'id_poll_near(start,due,10*ID_POLL_TICKS)' host/vm.c
+          grep -Fq 'waits+=id_poll_sleep(poll,near);' host/vm.c
+          grep -Fq 'primaryStart:(swapStart' devices/pvg_metal.m
           grep -Fq 'struct MotionPair' ios/Henge/MotionPair.swift
           grep -Fq 'Compare Mac timers' ios/Henge/SessionView.swift
           grep -Fq 'id_park_locked(' core/dispatch.c
@@ -1135,6 +1153,9 @@ jobs:
           set -euo pipefail
           xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -Icore tests/test_idream_deadline.c -o build/test_deadline
           build/test_deadline
+          xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -Icore tests/test_active_timer.c -o build/test_active_timer
+          build/test_active_timer
+          xcrun clang -std=gnu11 -DID_NO_ADDRESS_WAIT -Icore -fsyntax-only tests/test_active_timer.c
           xcrun clang -O2 -std=gnu11 -fblocks -Wall -Wextra -Werror -Icore tests/test_idream_park.c -o build/test_park
           build/test_park
           make -s -j3 build/test_shutdown
@@ -1199,11 +1220,12 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 288
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 289
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
-          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 288
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 289
+          test "$(plutil -extract IDreamSwapPatch raw "$APP/Info.plist")" = a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7
           test "$(plutil -extract IDreamPairPatch raw "$APP/Info.plist")" = 30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b
           test "$(plutil -extract IDreamParkPatch raw "$APP/Info.plist")" = 3a873cbcb41624fdc59fcb4e92abc9ab56b66e4b854b0094f36574544ff9e210
           test "$(plutil -extract IDreamDeadlinePatch raw "$APP/Info.plist")" = 2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9
@@ -1211,7 +1233,7 @@ jobs:
           test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$APP/Info.plist")" = true
           xcrun otool -L "$APP/Henge" > "$RUNNER_TEMP/linked-libraries"
           grep -Fq 'CoreMIDI.framework/CoreMIDI' "$RUNNER_TEMP/linked-libraries"
-          echo "PASS 288 device package, CoreMIDI, monitor scene and source identity"
+          echo "PASS 289 device package, CoreMIDI, monitor scene and source identity"
           test "$(plutil -extract IDreamGraphicsPatch raw "$APP/Info.plist")" = 7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1
