@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/tests/linklab/wave.c
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,251 @@
 +/* Generated guest programs check both paths, register reuse, memory guards,
 +   invalidation and eight CPUs executing common translated code. */
 +#include "machine.h"
@@ -164,7 +164,8 @@
 +}
 +extern __thread unsigned long long studied_steps,studied_groups;
 +static void trial(unsigned kind,unsigned length,unsigned tail,int quick) {
-+    studied_steps=studied_groups=0;
++    extern __thread unsigned long long studied_width;
++    studied_width=studied_steps=studied_groups=0;
 +    unsigned long long before=id_edges();
 +    init(kind,length,1,tail);
 +    uint64_t first=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -182,10 +183,10 @@
 +    if(!m.pointer_steps || hv_knob[HV_K_TEST3] || kind==0 || kind==7)CHECK(!studied_steps);
 +    double total=(double)loops*length;
 +    printf("EDGE kind=%s n=%u tail=%u mode=%d first=%.3f warm=%.4f cpu=%.4f links=%llu slots=%u blocks=%d words=%llu"
-+           " policy=%d groups=%llu steps=%llu\n",
++           " policy=%d groups=%llu width=%llu steps=%llu\n",
 +        tags[kind],length,tail,m.forward_links,cold/1000.,warm/total,used/total,edges,
 +        (unsigned)m.nslots,m.nblocks,(unsigned long long)m.jit.used,
-+        m.pointer_steps,studied_groups,studied_steps);
++        m.pointer_steps,studied_groups,studied_width,studied_steps);
 +    hv_machine_free(&m);
 +}
 +static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
@@ -279,16 +280,16 @@
 +    f.write('\n$(B)/test_edges: tests/linklab/wave.c $(ENGINE) | $(B)\n\t$(CC) $(CFLAGS) $^ -o $@\n')
 +
 +
-+edit('core/translate.c','static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {','''__thread unsigned long long studied_steps,studied_groups;
++edit('core/translate.c','static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {','''__thread unsigned long long studied_steps,studied_groups,studied_width;
 +static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {''')
 +edit('core/translate.c','                delta[b] += (insn &','                studied_steps++;\n                delta[b] += (insn &')
-+edit('core/translate.c','        /* The whole range: A = base + lo,','        studied_groups++;\n        /* The whole range: A = base + lo,')
-+edit('core/translate.c','__thread unsigned long long studied_steps,studied_groups;\n','')
++edit('core/translate.c','        /* The whole range: A = base + lo,','        studied_groups++; studied_width+=grp->accesses;\n        /* The whole range: A = base + lo,')
++edit('core/translate.c','__thread unsigned long long studied_steps,studied_groups,studied_width;\n','')
 +p=Path('core/translate.c')
-+p.write_text('__thread unsigned long long studied_steps,studied_groups;\n'+p.read_text())
++p.write_text('__thread unsigned long long studied_steps,studied_groups,studied_width;\n'+p.read_text())
 --- /dev/null
 +++ b/tests/linklab/verify.py
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,88 @@
 +"""Compare policys against paired controls using guest code with varying branches."""
 +from statistics import median
 +import subprocess,os,sys,itertools
@@ -341,10 +342,14 @@
 +                        row=r[kind,64,0]
 +                        print('PATH',policy,mode,kind,int(row['groups']),int(row['steps']),flush=True)
 +                        assert bool(row['steps'])==bool(policy and kind!='fixed')
-+                        if kind in ('loads','pair','back','write'):
-+                            assert bool(row['groups'])==bool(policy)
-+                        if kind=='split':assert bool(row['groups'])==(policy==2)
-+                        if kind=='fixed':assert row['groups']
++                        # The original post-index operation also covers the
++                        # following load. The final load and store already
++                        # share a guard as well. Check actual group width.
++                        widths={'loads':(0,4,4),'pair':(0,2,2),'back':(0,4,4),
++                                'post':(2,4,4),'write':(2,5,5),'split':(0,0,4),'fixed':(4,4,4)}
++                        width=widths[kind][policy]
++                        assert bool(row['groups'])==bool(width),(kind,policy,row)
++                        assert row['width']==row['groups']*width,(kind,policy,row)
 +            for compact in ('0','1'):
 +                for bits in ('0','1'):
 +                    raw=run(opts(policy,mode,HV_COMPACT_JIT_METADATA=compact,HV_BIT_LOOPS=bits),args=['2'])

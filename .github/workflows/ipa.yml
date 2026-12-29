@@ -2044,16 +2044,16 @@ jobs:
           git apply --whitespace=error ../Recipe/frame-gaps.patch
           echo 'c2f4ecb6bc1faf25c1e82f58550e46e320538dcfbd7ca51e8276836dc7727aab  ../Recipe/step.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/step.patch
-          echo '4e8e95f605a3af6a4a8c069626fa563716aba4150b885960ab989ac834f3d1fe  ../Recipe/stride-guest.patch' | sha256sum -c -
+          echo 'ed852179a06e1cf5c9bd2aa92d5e924debc5e6d53a3ca014c388f682a9c82d18  ../Recipe/stride-guest.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/stride-guest.patch
           python3 tests/linklab/mark.py
           python3 tests/native/adapt.py
           echo 'f20302a43575df28bae7786bc153adedbe54f8357af2796b3155539acdd7e91d  core/machine.c' | sha256sum -c -
           echo '1fd504f176d63f6298b04d271baaaedc1d8cdf33d15456163188ebdf1d311688  core/machine.h' | sha256sum -c -
-          echo '26a77f2845f594812bb8fd60e39ff852ea318f93a15f07a8cad90354ccabb790  core/translate.c' | sha256sum -c -
+          echo 'c4f8f98002620d30a762682d4b1ead61d0a98f4b3d68bfccf3c22ccf751cbd86  core/translate.c' | sha256sum -c -
           echo 'c42f1eb3e4562aaac0bed432deef642e88d717044d8b3523e3f6cd012900e501  core/dispatch.c' | sha256sum -c -
-          echo 'e0979a1e71ff90b8703c6eb6f435d7b23cb369d93863578a6f5fc37d0d55b796  tests/linklab/wave.c' | sha256sum -c -
-          echo '59559de31b3e7ac546a265c27ee9190467531c089dba96c9f368a45efb88da3d  tests/linklab/verify.py' | sha256sum -c -
+          echo '88ebebfe5cf4d41b315b9f12f45ceda439a299283107f19e94629274984a7043  tests/linklab/wave.c' | sha256sum -c -
+          echo 'fe0520a090ab1aa8f52495a31c99a38cd63ab1a80b8cf22d033fa9d983f58491  tests/linklab/verify.py' | sha256sum -c -
           flags='-std=gnu11 -O2 -D_GNU_SOURCE -ffixed-x18 -Wno-format -Icore -Ihost -Idevices -Itests/native -pthread'
           engine='$(CORE) $(B)/jit_region.o $(B)/enter.o'
           make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_edges
