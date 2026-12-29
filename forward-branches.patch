@@ -1,0 +1,433 @@
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Resolve safe short forward branches at emission. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+@@ -120,6 +121,9 @@
+     /* As many blocks as the region holds (a block is at least ~160 bytes of
+        code), so the region filling, not this table, is what flushes; two
+        chainable exits each at most. Untouched entries cost nothing. */
++    const char *edges = getenv("ID_FORWARD_LINKS");
++    m->forward_links = edges && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP ?
++        (!strcmp(edges,"1") ? 1 : !strcmp(edges,"2") ? 2 : 0) : 0;
+     const char *bits = getenv("HV_BIT_LOOPS");
+     m->bit_loops = bits && !strcmp(bits,"1") && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP;
+     const char *shared = getenv("HV_SHARE_MISS");
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Resolve safe short forward branches at emission. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ // Modified 2026-12-28 for optional memory tuning and JIT counters.
+@@ -299,6 +300,7 @@
+     HvJitMetadata slot_site; /* the B in each exit's stub that chaining rewrites to jump to the target */
+     HvJitMetadata slot_stub; /* what that B goes to while it isn't chained */
+     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */
++    int forward_links;
+     int bit_loops;            /* fixed at engine startup */
+     int jump_mode;            /* shared fallback code for indirect jumps */
+     int share_miss_code;      /* reuse memory miss handlers, selected once on boot */
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Resolve safe short forward branches at emission. */
+ /* Modified 2026-12-30. Preserve guest x15 and EL0 timer permissions. */
+ /* Modified 2026-12-29. Direct local bit-test loops inspired by Henge #269. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+@@ -2034,10 +2035,37 @@
+     return 1;
+ }
+
++/* Resolve only plain forward jumps whose target was emitted as part of
++   this exact block. The branch is fixed in the private emission buffer,
++   before any worker can execute it. Leave interrupt checks, restorations,
++   group interiors and other block/page entries on the regular path. */
++static int id_forward_edge(Emit *e, const Ool *o, uint64_t start, uint32_t count) {
++    if (o->kind!=OOL_EXIT || o->plain!=1 || o->nrestore || !e->m->forward_links ||
++        e->flat || e->no_ijc || e->overflow || e->m->trace ||
++        e->m->stats_interval || hv_knob[HV_K_TEST3] || check_exits_always() ||
++        o->pc<=o->site || o->site<start || (o->pc-start)%4 ||
++        (o->pc-start)/4>=count || ((start^o->pc)>>HV_TLB_PAGE_BITS) ||
++        o->pc==e->m->stop_pc || o->pc==e->m->stop_pc2) return 0;
++    uint32_t i=(uint32_t)((o->pc-start)/4);
++    if (!i || !e->clean_entry[i]) return 0;
++    uint32_t word=e->after[i-1];
++    if (word<=o->at || word>=e->other_n || word>=MAX_WORDS) return 0;
++    uint32_t op=e->hot[o->at];
++    if ((op&0x7e000000u)!=0x36000000u &&
++        (e->m->forward_links==1 || ((op&0x7e000000u)!=0x34000000u &&
++        (op&0xff000010u)!=0x54000000u))) return 0;
++    for (uint32_t k=0;k<e->ngrp;k++) {
++        Group *g=&e->grp[k];
++        if (g->live && g->first<i && i<=g->end) return 0;
++    }
++    return hv_branch_retarget(&e->hot[o->at],(int64_t)word-o->at);
++}
++
+ /* Written in the cold part; everything it branches back to is in the hot one. */
+-static void emit_ool(Emit *e) {
++static void emit_ool(Emit *e, uint64_t start, uint32_t count, uint32_t eligible) {
+     for (uint32_t i = 0; i < e->nool; i++) {
+         Ool *o = &e->ool[i];
++        if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) continue;
+         if (o->kind == OOL_SLOW && slow_stub(e, o)) continue;
+         int refill = o->kind == OOL_SLOW && o->rflags;
+         uint32_t retry = o->retry;
+@@ -2381,7 +2409,7 @@
+         e->cur_pc = pc;
+         e->cur_i = i;
+         e->u_prev = e->u_live, e->u_live = 0;
+-        if (m->bit_loops)
++        if (m->bit_loops || m->forward_links)
+             e->clean_entry[i] = !e->u_prev && (e->copy_next != i ||
+                 !(e->copy_guest[6] | e->copy_guest[7] | e->copy_guest[15]));
+         uint32_t n0 = e->n;
+@@ -2398,9 +2426,12 @@
+     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
+     b->ninsns = i;
+     uint32_t inline_words = e->n;
++    /* Capture the limit before plain memory recovery copies are emitted.
++       The fallback translation and those copies keep their usual exits. */
++    uint32_t eligible = m->forward_links && !nogroup ? e->nool : 0;
+     if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
+     cold_on(e);
+-    emit_ool(e);
++    emit_ool(e,b->va,i,eligible);
+     if (m->stats_interval) {
+         m->stats.words_inline += inline_words;
+         m->stats.words_ool += e->n - (e->flat ? inline_words : 0);
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -9,6 +9,9 @@
+     static let refreshKey = "henge.perf.hz"
+     static let accessModeKey = "henge.perf.memoryCodeMode"
+     static let superblocksKey = "henge.perf.superblocks"
++    static let forwardLinksKey = "henge.perf.forwardLinks"
++    static let forwardLinksDefault = false
++    static let forwardLinksValue = "2"
+     static let bitLoopsKey = "henge.perf.bitLoops"
+     static let wfiSpinKey = "henge.perf.wfiSpin"
+     static let fastFlushKey = "henge.perf.fastFlush"
+@@ -39,6 +42,9 @@
+         // Explicit values from the user's henge-env.txt still take precedence.
+         let mode = d.integer(forKey: accessModeKey)
+         env["HV_BIT_LOOPS"] = mode == 9 && d.bool(forKey: bitLoopsKey) ? "1" : "0"
++        let grouped = (d.object(forKey: superblocksKey) as? Bool) ?? true
++        let shortLinks = (d.object(forKey: forwardLinksKey) as? Bool) ?? forwardLinksDefault
++        env["ID_FORWARD_LINKS"] = mode == 9 && grouped && shortLinks ? forwardLinksValue : "0"
+         let branches = (4...9).contains(mode)
+         env["HV_JUMP_MODE"] = branches ? "2" : "0"
+         env["HV_SHARE_MISS"] = (branches || mode == 1 || mode == 3) ? "1" : "0"
+@@ -56,7 +62,7 @@
+                 env["HV_HZ"] = String(requestedHz)
+             }
+         }
+-        if (d.object(forKey: superblocksKey) as? Bool) ?? true { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
++        if grouped { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
+ #if os(iOS)
+         if d.bool(forKey: wfiSpinKey) {
+             env["HV_WFI_SPIN"] = "50"
+--- a/ios/Henge/MotionPair.swift
++++ b/ios/Henge/MotionPair.swift
+@@ -136,6 +136,25 @@
+         return true
+     }
+
++    // Classify observed intervals before presentation. Never connect the
++    // last swap in one comparison window to the first swap in another.
++    // The bands are intentionally descriptive. Cadence alone cannot say
++    // why the guest drew a particular frame or how many actually appeared.
++    static func cadence(_ sorted: [UInt64]) -> String {
++        guard !sorted.isEmpty else { return "" }
++        let p50 = Double(sorted[(sorted.count - 1) / 2]) / 1000
++        var single = 0, double = 0
++        for gap in sorted {
++            if (6_667...10_000).contains(gap) { single += 1 }
++            if (15_000...18_333).contains(gap) { double += 1 }
++        }
++        func percent(_ n: Int) -> Int {
++            Int((100 * Double(n) / Double(sorted.count)).rounded())
++        }
++        return String(format: "Mac median %.1f ms", p50) +
++            " · Near 8 ms \(percent(single))% · Near 17 ms \(percent(double))%"
++    }
++
+     private func row(_ precise: Bool) -> String {
+         let set = windows.filter { $0.precise == precise }
+         let seconds = set.reduce(0.0) { $0 + $1.seconds }
+@@ -153,6 +172,7 @@
+         let cpu = total(\.cpu) > 0 ? String(format: "%.1f", total(\.cpu) / (seconds * 1e6)) : "—"
+         return "\(name) · \(rate(\.fresh)) fresh FPS · \(rate(\.swaps)) Mac swaps/s\n" +
+             "\(rate(\.shown)) shown/s · \(rate(\.ticks)) Hz · \(cpu) CPU cores\n" +
++            Self.cadence(gaps) + "\n" +
+             String(format: "Mac P95 %.1f ms", p95) + " · Timers \(lateness)" +
+             SwapReceipt.report(set.map { $0.returns }, detail: false)
+     }
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -32,6 +32,7 @@
+     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
+     @AppStorage(EngineTuning.accessModeKey) private var accessMode = 0
+     @AppStorage(EngineTuning.superblocksKey) private var superblocks = true
++    @AppStorage(EngineTuning.forwardLinksKey) private var forwardLinks = EngineTuning.forwardLinksDefault
+     @AppStorage(EngineTuning.bitLoopsKey) private var bitLoops = false
+     @AppStorage(EngineTuning.compactJitMetadataKey) private var compactJitMetadata = (ProcessInfo.processInfo.physicalMemory < (10_000 << 20))
+     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
+@@ -188,6 +189,12 @@
+                     Text("Reuse + startup adds startup batching to Register reuse and keeps more values available during memory operations and branches. Fully shut down the Mac before changing modes.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     if accessMode == 9 {
++                        if superblocks {
++                            Toggle("Short forward branches", isOn: $forwardLinks)
++                                .accessibilityIdentifier("jit-forward-links")
++                            Text("Reuses nearby Mac code during translation. Applies on the next full Mac boot.")
++                                .font(.footnote).foregroundStyle(.secondary)
++                        }
+                         Toggle("Direct bit-test loops", isOn: $bitLoops)
+                             .accessibilityIdentifier("jit-bit-loops")
+                         Text("Experimental shortcut for some Mac CPU loops. Applies on the next full Mac boot.")
+--- /dev/null
++++ b/tests/forward/mark.py
+@@ -0,0 +1,17 @@
++"""Enable the package's knob reader for CLI tests, then count emission successes only."""
++from pathlib import Path
++def edit(name,before,after):
++    f=Path(name)
++    s=f.read_text()
++    assert s.count(before)==1,before
++    f.write_text(s.replace(before,after))
++edit('core/machine.c','int hv_machine_init(HvMachine *m, size_t jit_bytes) {','int hv_machine_init(HvMachine *m, size_t jit_bytes) {\n    knobs_init();')
++edit('core/translate.c','static int id_forward_edge(','''static unsigned long long edge_count;
++unsigned long long id_edges(void) { return __atomic_load_n(&edge_count,__ATOMIC_RELAXED); }
++static int id_forward_edge(''')
++edit('core/translate.c','if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) continue;','''if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) {
++            __atomic_add_fetch(&edge_count,1,__ATOMIC_RELAXED);
++            continue;
++        }''')
++with Path('Makefile').open('a') as f:
++    f.write('\n$(B)/test_edges: tests/forward/wave.c $(ENGINE) | $(B)\n\t$(CC) $(CFLAGS) $^ -o $@\n')
+--- /dev/null
++++ b/tests/forward/wave.c
+@@ -0,0 +1,191 @@
++/* Generated guest programs check both paths, register reuse, memory guards,
++   invalidation and eight CPUs executing common translated code. */
++#include "machine.h"
++#include "dispatch.h"
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#define CHECK(v) do {if(!(v)){fprintf(stderr,"FAIL edge line %d kind=%u length=%u epoch=%u\n",__LINE__,shape,count,epoch);abort();}} while(0)
++enum { BASE=0x40000000,DATA=0x31000000,PAGE=16384,N=8 };
++static HvMachine m;
++static HvCpu v[N];
++static _Alignas(PAGE) uint32_t text[16*PAGE/4];
++static _Alignas(PAGE) uint64_t data[2*PAGE/8];
++static unsigned shape,count,epoch,expected10,expected6,expected11,offset;
++static const char *tags[]={"bit","zero","flags","mixed","guard","copy","scatter","plain"};
++extern unsigned long long id_edges(void);
++static unsigned add(unsigned rt,unsigned rn,unsigned imm) {return 0x91000000u|(imm<<10)|(rn<<5)|rt;}
++static void emit(unsigned length,unsigned kind,unsigned cycle) {
++    shape=kind;
++    count=length;
++    epoch=cycle;
++    expected10=expected6=expected11=0;
++    unsigned n=0;
++    for(unsigned i=0;i<count;i++){
++        unsigned value=0x9e3779b9u*(i+57);
++        value^=value>>11;
++        unsigned type=kind<=2?kind:kind==3?(value>>20)%3:kind==6?(value>>17)%3:0;
++        unsigned test=(value>>9)&1, nonzero=(value>>7)&1,bit=(value>>3)&63;
++        unsigned rt=test?4:3, take=(test==nonzero);
++        unsigned amount=1+((i+cycle*3)%19);
++        text[n++]=add(9,9,1);
++        if(kind==7){text[n++]=add(10,10,amount);expected10+=amount;continue;}
++        if(kind==6)for(unsigned j=0;j<(value&3);j++)text[n++]=0xd503201f;
++        if(kind==4)text[n++]=0xd280000c; /* mov x12, #0 */
++        if(type==2)text[n++]=0xf100001fu|(rt<<5); /* cmp xN, #0 */
++        unsigned jump=n++;
++        if(kind==4)text[n++]=0xf940000c; /* ldr x12,[x0] */
++        else if(kind==5)text[n++]=add(6,6,amount);
++        else text[n++]=add(10,10,amount);
++        unsigned off=n-jump;
++        if(type==0)text[jump]=0x36000000u|(bit>>5)<<31|(bit&31)<<19|nonzero<<24|off<<5|rt;
++        if(type==1)text[jump]=0xb4000000u|nonzero<<24|off<<5|rt;
++        if(type==2)text[jump]=0x54000000u|off<<5|nonzero;
++        if(kind==4){
++            text[n++]=0xf940040d; /* ldr x13,[x0,#8] */
++            text[n++]=0xf940080e; /* ldr x14,[x0,#16] */
++            text[n++]=0x8b0c014a; /* add x10,x10,x12 */
++            text[n++]=0x8b0d016b;
++            text[n++]=0x8b0e016b;
++            if(!take)expected10+=5;
++            expected11+=11+17;
++        } else if(kind==5){
++            text[n++]=0x8b06014a; /* add x10,x10,x6 */
++            if(!take)expected6+=amount;
++            expected10+=expected6;
++        } else {
++            text[n++]=add(11,11,amount);
++            if(!take)expected10+=amount;
++            expected11+=amount;
++        }
++        CHECK(n+16<sizeof text/sizeof *text);
++    }
++    text[n++]=0xf1000421;
++    text[n]=0x54000001u|((0u-n)&0x7ffffu)<<5;
++    text[++n]=0xd503201f;
++    m.stop_pc=BASE+n*4;
++}
++static void init(unsigned kind,unsigned length,int threads,unsigned tail) {
++    CHECK(!hv_machine_init(&m,32u<<20));
++    int enabled=atoi(getenv("ID_FORWARD_LINKS"));
++    CHECK(hv_knob[HV_K_GROUPS]==atoi(getenv("HV_GROUPS")));
++    CHECK(m.forward_links==(hv_knob[HV_K_GROUPS]==9?enabled:0) && m.jump_mode==2 && m.chain && !m.big_lock_on);
++    CHECK(hv_knob[HV_K_SUPERBLOCKS]==atoi(getenv("HV_SUPERBLOCKS")));
++    CHECK(m.bit_loops==(hv_knob[HV_K_GROUPS]==9 && atoi(getenv("HV_BIT_LOOPS"))));
++    emit(length,kind,0);
++    offset=tail?PAGE-8:0;
++    data[offset/8]=5;data[offset/8+1]=11;data[offset/8+2]=17;
++    CHECK(!hv_machine_add_ram(&m,BASE,sizeof text,text,0));
++    CHECK(!hv_machine_add_ram(&m,DATA,sizeof data,data,0));
++    for(int i=0;i<threads;i++) {
++        hv_cpu_reset_index(v+i,&m,i);
++        v[i].el=0;v[i].spsel=0;
++        v[i].sp=DATA+sizeof data-(i+1)*128;
++    }
++}
++static void execute(HvCpu *c,uint64_t reps){
++    c->pc=BASE;
++    c->x[0]=DATA+offset;
++    c->x[1]=reps;
++    c->x[3]=c->x[9]=c->x[10]=c->x[11]=c->x[6]=0;
++    c->x[4]=UINT64_MAX;
++    int result=hv_run(c);
++    CHECK(result==HV_EXIT_HALT && c->pc==m.stop_pc && !c->x[1]);
++    CHECK(c->x[0]==DATA+offset && !c->x[3] && c->x[4]==UINT64_MAX);
++    CHECK(c->x[9]==reps*count && c->x[11]==reps*expected11);
++    uint64_t carried=(uint64_t)count*expected6*reps*(reps-1)/2;
++    CHECK(c->x[6]==reps*expected6 && c->x[10]==reps*expected10+carried);
++    if(shape==4)CHECK(c->x[13]==11 && c->x[14]==17);
++}
++static void trial(unsigned kind,unsigned length,unsigned tail,int quick) {
++    unsigned long long before=id_edges();
++    init(kind,length,1,tail);
++    uint64_t first=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    execute(v,1);
++    uint64_t cold=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-first;
++    unsigned loops=(quick?(1u<<15):(1u<<22))/length;
++    execute(v,quick?loops:loops/8);
++    uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    execute(v,loops);
++    uint64_t used=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-cpu;
++    uint64_t warm=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
++    unsigned long long edges=id_edges()-before;
++    int on=m.forward_links && !hv_knob[HV_K_TEST2] && !hv_knob[HV_K_TEST3] &&
++           hv_knob[HV_K_SUPERBLOCKS] && !getenv("HV_EXIT_CHECKS");
++    CHECK(!m.stats.block_flushes && warm && cold);
++    if(!on || kind==7 || (m.forward_links==1 && (kind==1||kind==2)))CHECK(!edges);
++    else if(kind<=3 || kind==6)CHECK(edges);
++    double total=(double)loops*length;
++    printf("EDGE kind=%s n=%u tail=%u mode=%d first=%.3f warm=%.4f cpu=%.4f links=%llu slots=%u blocks=%d words=%llu\n",
++        tags[kind],length,tail,m.forward_links,cold/1000.,warm/total,used/total,edges,
++        (unsigned)m.nslots,m.nblocks,(unsigned long long)m.jit.used);
++    hv_machine_free(&m);
++}
++static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cv=PTHREAD_COND_INITIALIZER;
++static int go,ready;
++static void *run(void *arg){
++    HvCpu *c=arg;
++    pthread_mutex_lock(&mu);
++    ++ready;
++    pthread_cond_broadcast(&cv);
++    while(!go)pthread_cond_wait(&cv,&mu);
++    pthread_mutex_unlock(&mu);
++    execute(c,2048+c->index);
++    return NULL;
++}
++static void sharing(void){
++    for(unsigned kind=0;kind<7;kind++) {
++        init(kind,128,N,kind==4);
++        for(unsigned round=0;round<12;round++) {
++            if(round){
++                emit(128,kind,round);
++                hv_invalidate_code(&m,BASE);
++            }
++            pthread_t t[N];
++            pthread_attr_t attr;
++            CHECK(!pthread_attr_init(&attr));
++            CHECK(!pthread_attr_setstacksize(&attr,8u<<20));
++            go=ready=0;
++            for(int i=0;i<N;i++)CHECK(!pthread_create(&t[i],&attr,run,&v[i]));
++            pthread_mutex_lock(&mu);
++            while(ready!=N)pthread_cond_wait(&cv,&mu);
++            go=1;
++            pthread_cond_broadcast(&cv);
++            pthread_mutex_unlock(&mu);
++            for(int j=0;j<8;j++) {
++                usleep(40);
++                hv_machine_kick_all(&m);
++            }
++            for(int i=0;i<N;i++) {
++                CHECK(!pthread_join(t[i],NULL));
++                if(m.percpu[i].thread)mach_port_deallocate(mach_task_self(),m.percpu[i].thread);
++                m.percpu[i].thread=0;
++            }
++            CHECK(!pthread_attr_destroy(&attr));
++        }
++        hv_machine_free(&m);
++    }
++    puts("PASS 672 shared translations and executions, 77 invalidations and 672 kick requests");
++}
++int main(int argc,char **argv) {
++    CHECK(argc==2);
++    int quick=atoi(argv[1]);
++    if(quick==2){sharing();return 0;}
++    for(unsigned kind=0;kind<8;kind++){
++        for(unsigned n=64;n<=2048;n*=2) {
++            if(quick && n!=64 && n!=1024)continue;
++            trial(kind,n,0,quick);
++        }
++        if(kind==4)trial(kind,512,1,quick);
++    }
++    fflush(stdout);
++    return 0;
++}
+--- a/tests/test_matched_motion.py
++++ b/tests/test_matched_motion.py
+@@ -145,7 +145,9 @@
+                 "Mac P95 16.7 ms","Timers 0.10 ms","Timers 0.50 ms","Timer setting restored.",
+                 "Offered 2752×2064 · 120 Hz · acknowledged","Swap return P95 ≤1.17 ms",
+                 "0/640 over 8.33 ms","0/384 over 8.33 ms","Active timer waits 600 · Extra sleeps 300",
+-                "Active timer waits 0 · Extra sleeps 0"] {
++                "Active timer waits 0 · Extra sleeps 0",
++                "Mac median 16.7 ms · Near 8 ms 0% · Near 17 ms 100%",
++                "Mac median 10.0 ms · Near 8 ms 100% · Near 17 ms 0%"] {
+                 precondition(sampleReport.contains(expected),sampleReport)
+             }
+         } else {
+@@ -193,6 +195,14 @@
+         precondition(SwapReceipt(raw).difference(last)==nil)
+         raw[0] |= 1<<32
+         precondition(!SwapReceipt(raw).matches120)
++        precondition(MotionPair.cadence([]).isEmpty)
++        precondition(MotionPair.cadence([8_333]).contains("Near 8 ms 100%"))
++        precondition(MotionPair.cadence([6_666,6_667,10_000,10_001,14_999,15_000,18_333,18_334])
++            == "Mac median 10.0 ms · Near 8 ms 25% · Near 17 ms 25%")
++        precondition(MotionPair.cadence([8_334,16_667,33_333])
++            == "Mac median 16.7 ms · Near 8 ms 33% · Near 17 ms 33%")
++        precondition(MotionPair.cadence([33_332,33_334]).contains("Near 8 ms 0% · Near 17 ms 0%"))
++        print("PASS 291 swap cadence boundaries, 30, 60 and 120 Hz")
+         var trials=0
+         for original in [false,true] {
+             let full=TestView()
