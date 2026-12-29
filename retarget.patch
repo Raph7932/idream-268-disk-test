@@ -1,0 +1,23 @@
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -2481,12 +2481,19 @@
+
+ uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
+
+-/* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
++/* A B, B.cond, CBZ/CBNZ or TBZ/TBNZ now going off words away, if it reaches. 1 if it does. */
+ int hv_branch_retarget(uint32_t *w, int64_t off) {
+     uint32_t op = *w;
+     if ((op & 0x7c000000) == B_OP) {
+         if (off < -(1 << 25) || off >= (1 << 25)) return 0;
+         *w = (op & 0xfc000000) | (off & 0x3ffffff);
++        return 1;
++    }
++    /* Flat emission can retarget a TBZ/TBNZ directly. Its displacement
++       has 14 bits. A 19-bit patch would also change the bit index. */
++    if ((op & 0x7e000000u) == 0x36000000u) {
++        if (off < -8192 || off >= 8192) return 0;
++        patch_branch(w, off);
+         return 1;
+     }
+     if (off < -(1 << 18) || off >= (1 << 18)) return 0;
