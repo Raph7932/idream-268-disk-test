@@ -1858,7 +1858,7 @@ jobs:
 
   graphics:
     if: github.event.repository.private == false && inputs.target == 'graphics'
-    runs-on: xcode-27
+    runs-on: macos-15
     timeout-minutes: 42
     steps:
       - name: Check out the pinned recipe
@@ -1928,6 +1928,8 @@ jobs:
           git apply --whitespace=error ../Recipe/swap-latency.patch
           echo 'e652020052beefd6efd6c5eead9bf513dcc2c54d95c53950e6c32e0fb6a463a4  ../Recipe/workload.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/workload.patch
+          echo '063692371ff0280eaa06f1647cfd58ce15d47abafd4ea152172560c1df0dda84  ../Recipe/overlap.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/overlap.patch
           python3 tests/cadence/controller.py
           echo 'ad9fd148bf09e44f4c79b7f1fe91ff1ff56448f25d869a228a2c91ab67da103d  tests/cadence/controller.inc' | shasum -a 256 -c -
           echo '21fe350f3b6fc18eece5aaab5b90ccc4a95ead304b9d8ac606561694c397a5c0  tests/cadence/ticks.inc' | shasum -a 256 -c -
@@ -1939,7 +1941,7 @@ jobs:
           echo '199483b024586de84e5c50aec72c34289e1243904d70d6edbce468445f475b35  tests/cadence/ticks.inc' | shasum -a 256 -c -
           make -j3 -s build/test_gate
           cp build/test_gate build/locks1
-      - name: Compare graphics doorbells and independent device work at 120 Hz
+      - name: Compare graphics doorbells and device work on strip and full surfaces at 120 Hz
         working-directory: Henge
         run: |
           set -euo pipefail

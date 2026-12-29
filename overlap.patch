@@ -1,0 +1,62 @@
+--- a/tests/cadence/device.h
++++ b/tests/cadence/device.h
+@@ -151,9 +151,10 @@
+     for (unsigned f=1;f<=traffic_frames;f++) {
+         until(epoch+PERIOD*f-24000);
+         if (test_kind==2 && f%8==1) stall=4200;
++        if (test_kind==4 && f%8==1) stall=250;
+         if (test_kind==3 && f==1) stall=100000;
+         uint64_t a=mach_absolute_time();
+-        for (int k=0;k<11;k++) send_packet(1,0x3f,stamps[1]+1,0,test_kind==1?49152:256);
++        for (int k=0;k<11;k++) send_packet(1,0x3f,stamps[1]+1,0,(test_kind==1 || test_kind==4)?49152:256);
+         send_packet(4,8,stamps[4]+1,stamps[1],64);
+         CHECK(read32(GFX+0x1018)==18 && words(1)[1]==1+11*f && words(1)[4]==3+f);
+         CHECK(words(12)[0xf98/4]==1+f && words(12)[0xfb0/4]==3+f);
+--- a/tests/cadence/scene.c
++++ b/tests/cadence/scene.c
+@@ -23,7 +23,7 @@
+ }
+ #include "controller.inc"
+ extern const unsigned char cadence_begin[],cadence_exit[],cadence_fault[],cadence_vectors[],cadence_end[];
+-static const char *names[]={"small","large","stall","launch"};
++static const char *names[]={"small","large","stall","launch","overlap"};
+ static void write32(uint64_t addr,uint32_t value) {
+     CHECK(hv_phys_write(&m,addr,&value,sizeof value)==0);
+ }
+@@ -72,7 +72,7 @@
+     CHECK(hv_machine_add_ram(&m,(uintptr_t)cadence_begin,cadence_end-cadence_begin,(void *)cadence_begin,1)==0);
+     CHECK(hv_machine_add_ram(&m,(uintptr_t)data,bytes+3*PAGE,data,0)==0);
+     uint64_t *irq=(void *)(data+bytes), *shown=(void *)(data+bytes+PAGE);
+-    unsigned strips=HEIGHT/16;
++    unsigned strips=scene==4?1:HEIGHT/16;
+     cpu.x[0]=(uintptr_t)data;
+     cpu.x[1]=SZ/64/strips;
+     cpu.x[2]=(uintptr_t)irq;
+@@ -149,7 +149,7 @@
+     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
+     CHECK(argc==4);
+     int round=atoi(argv[1]),pattern=atoi(argv[2]),mode=atoi(argv[3]);
+-    CHECK(pattern>=0 && pattern<4 && (mode==0 || mode==1));
++    CHECK(pattern>=0 && pattern<5 && (mode==0 || mode==1));
+     trial(round,pattern,mode,round<0?60:720);
+     return 0;
+ }
+--- a/tests/cadence/schedule.py
++++ b/tests/cadence/schedule.py
+@@ -1,11 +1,11 @@
+ from subprocess import run
+ def check(r,s,m):
+     run(['build/locks'+str(m),str(r),str(s),str(m)],check=True,timeout=50)
+-for s in range(4):
++for s in range(5):
+     for m in range(2):check(-1,s,m)
+-print('PASS graphics control and split lock, 480 interrupts',flush=True)
++print('PASS graphics control and split lock, 600 interrupts',flush=True)
+ for r in range(10):
+-    for stage in range(4):
+-        s=(stage+r)%4
++    for stage in range(5):
++        s=(stage+r)%5
+         for i in (0,1,1,0):check(r,s,(s+r+i)%2)
+-print('PASS 115200 timer events, 1382400 streaming graphics commands and 960000 competing lock requests')
++print('PASS 144000 timer events, 1728000 streaming graphics commands and 1200000 competing lock requests')
