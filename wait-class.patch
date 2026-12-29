@@ -1,0 +1,26 @@
+--- a/core/idream_park.h
++++ b/core/idream_park.h
+@@ -5,6 +5,11 @@
+ #define IDREAM_PARK_H
+ #include <stdint.h>
+ #include <pthread.h>
++/* Test variant only. The harness creates each CPU as a plain pthread
++   and modes 3 and 4 explicitly start all CPUs at user initiated. */
++#include <pthread/qos.h>
++#include <stdlib.h>
++extern int wait_policy;
+ #if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>) && !defined(ID_NO_ADDRESS_WAIT)
+ #include <os/os_sync_wait_on_address.h>
+ #include <mach/mach_time.h>
+@@ -82,7 +87,10 @@
+     if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
+         __atomic_store_n(word,ID_WAKE_ADDRESS,__ATOMIC_RELEASE);
+         pthread_mutex_unlock(mu);
+-        int calls=id_park_timer(word,end,until);
++        uint64_t isolated=0;
++        if (wait_policy>=3 && pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0)) abort();
++        int calls=id_park_timer(word,end,wait_policy==4 ? &isolated : until);
++        if (wait_policy>=3 && pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0)) abort();
+         pthread_mutex_lock(mu);
+         if (*word==ID_WAKE_ADDRESS) __atomic_store_n(word,ID_WAKE_IDLE,__ATOMIC_RELAXED);
+         return calls>0 ? calls : 1;
