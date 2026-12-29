@@ -2002,7 +2002,7 @@ jobs:
           git apply --whitespace=error ../Recipe/forward-branches.patch
           echo 'd90935230e59029189352d02ad82c8cc5bb8dc58e7b7f2fa62e6ea6f016b9408  ../Recipe/placement.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/placement.patch
-          echo '9703fcbc4f7c0b24e76526bb74641e187d46c1cadaa6c943af0103da21a932bc  ../Recipe/dynamic.patch' | sha256sum -c -
+          echo 'ac1f6c87f057417fdc0cacc089a52b261fe52362e6d51ddb60692c52e13edba1  ../Recipe/dynamic.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/dynamic.patch
           python3 tests/linklab/mark.py
           python3 tests/native/adapt.py
@@ -2010,7 +2010,7 @@ jobs:
           echo 'a5925463956cec1f4d57a028eb1f5bfd8a92fa5456dc2e7eb9b7349252431ede  core/machine.h' | sha256sum -c -
           echo '4722059c5691d51d8a08921e7eea83f4006499961dfb390af5de2bca08f69b0e  core/translate.c' | sha256sum -c -
           echo '8ed0c08902fac9d4ad40add43c4840a933557945ce00564270c1fbfb0becbf28  core/dispatch.c' | sha256sum -c -
-          echo 'b6c672cf8063c5be31632c958d8644bc4ec5780c349fc7454af59c46d370f42b  tests/linklab/wave.c' | sha256sum -c -
+          echo 'bf5d728b88640c7772e11a289343baa1112a77607cd09aa192994196b2768129  tests/linklab/wave.c' | sha256sum -c -
           echo '0cee4bfc46181f8d724b297d8ec018c3bfbe4095dcc3476aefe848dc10f2bdb0  tests/linklab/verify.py' | sha256sum -c -
           flags='-std=gnu11 -O2 -D_GNU_SOURCE -ffixed-x18 -Wno-format -Icore -Ihost -Idevices -Itests/native -pthread'
           engine='$(CORE) $(B)/jit_region.o $(B)/enter.o'

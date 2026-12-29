@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/tests/linklab/wave.c
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,220 @@
 +/* Generated guest programs check both paths, register reuse, memory guards,
 +   invalidation and eight CPUs executing common translated code. */
 +#include "machine.h"
@@ -29,7 +29,8 @@
 +#define MASK UINT64_C(0x69ba5ca5770fc168)
 +static uint64_t expected_shift[64];
 +static unsigned stride;
-+static void emit(unsigned kind, unsigned length, unsigned cycle) {
++static void emit(unsigned length, unsigned kind, unsigned cycle) {
++    CHECK(kind<8 && length>=64 && length<=2048);
 +    shape=kind;
 +    count=length;
 +    epoch=cycle;
