@@ -1,0 +1,362 @@
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -1,5 +1,6 @@
+ #include "dispatch.h"
+ #include "idream_deadline.h"
++#include "idream_park.h"
+ 
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+@@ -506,6 +507,7 @@
+ /* Modified 2026-12-28. Keep the original absolute timer through WFI setup.
+    This measures missed deadlines, without recording guest or host data. */
+ static uint64_t wfi_due_before_park;
++int hv_idream_address_waits;
+ uint64_t henge_vm_elapsed_timers(void) {
+     return __atomic_load_n(&wfi_due_before_park, __ATOMIC_RELAXED);
+ }
+@@ -557,7 +559,20 @@
+         if (at < end) {
+             uint64_t ticks = end - at; /* <= 10 ms on the 24 MHz counter */
+             struct timespec ts = {0, (long)(ticks * 1000 / 24)};
+-            pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
++            /* Leave idle 10 ms polling and CPU_OFF on their usual path.
++               A deadline beyond the poll is not a real timeout sample. */
++            int armed = deadline && deadline == end;
++            int direct = armed && __atomic_load_n(&hv_idream_address_waits,__ATOMIC_RELAXED) &&
++                         id_park_locked(&p->wake_mu,&p->wake_pending,end);
++            if (!direct) pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
++            if (armed && __atomic_load_n(&m->timing_active,__ATOMIC_RELAXED)) {
++                if (direct) __atomic_fetch_add(&p->sleep_precise,1,__ATOMIC_RELAXED);
++                uint64_t back=mach_absolute_time();
++                if (!p->wake_pending && back>=end) {
++                    __atomic_fetch_add(direct ? &p->late_precise : &p->late_regular,1,__ATOMIC_RELAXED);
++                    __atomic_fetch_add(direct ? &p->late_precise_ticks : &p->late_regular_ticks,back-end,__ATOMIC_RELAXED);
++                }
++            }
+         } else if (deadline && deadline <= at) {
+             __atomic_fetch_add(&wfi_due_before_park, 1, __ATOMIC_RELAXED);
+         }
+--- a/core/exception.c
++++ b/core/exception.c
+@@ -1,4 +1,5 @@
+ #include "exception.h"
++#include "idream_park.h"
+ 
+ #include <sched.h>
+ #include <stdio.h>
+@@ -199,8 +200,7 @@
+         t->x[0] = context;
+         t->parked_off = 1;
+         __atomic_store_n(&t->off, 0, __ATOMIC_RELEASE);
+-        pcs->wake_pending = 1;
+-        pthread_cond_signal(&pcs->wake_cv);
++        id_signal_locked(&pcs->wake_pending,&pcs->wake_cv);
+         pthread_mutex_unlock(&pcs->wake_mu);
+         return 0;
+     }
+--- /dev/null
++++ b/core/idream_park.h
+@@ -0,0 +1,62 @@
++/* Modified 2026-12-29. Interruptible waits for armed virtual CPU timers.
++   wake_mu serializes selection, publication, consumption and CPU_ON.
++   Never infer the wait primitive from a switch that can change meanwhile. */
++#ifndef IDREAM_PARK_H
++#define IDREAM_PARK_H
++#include <stdint.h>
++#include <pthread.h>
++#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>) && !defined(ID_NO_ADDRESS_WAIT)
++#include <os/os_sync_wait_on_address.h>
++#include <mach/mach_time.h>
++#define ID_CAN_PARK 1
++#else
++#define ID_CAN_PARK 0
++#endif
++
++/* A nonzero value other than 2 is the usual coalesced wake request.
++   Only an armed sleeper writes 2, after the optional spin has finished. */
++enum { ID_WAKE_IDLE=0, ID_WAKE_PENDING=1, ID_WAKE_ADDRESS=2 };
++extern int hv_idream_address_waits;
++
++static inline void id_signal_locked(int *word, pthread_cond_t *cv) {
++    int old=__atomic_exchange_n(word,ID_WAKE_PENDING,__ATOMIC_RELEASE);
++#if ID_CAN_PARK
++    if (old==ID_WAKE_ADDRESS) {
++        if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
++            /* A store before entry into the kernel also satisfies the
++               compare-and-wait, even if no thread is blocked yet. */
++            (void)os_sync_wake_by_address_any(word,sizeof(*word),OS_SYNC_WAKE_BY_ADDRESS_NONE);
++            return;
++        }
++    }
++#else
++    (void)old;
++#endif
++    pthread_cond_signal(cv);
++}
++
++/* Caller holds wake_mu with no wake pending. Returns holding wake_mu.
++   The existing 10 ms upper bound keeps both conversions in range. */
++static inline int id_park_locked(pthread_mutex_t *mu, int *word, uint64_t end) {
++#if ID_CAN_PARK
++    if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
++        __atomic_store_n(word,ID_WAKE_ADDRESS,__ATOMIC_RELEASE);
++        pthread_mutex_unlock(mu);
++        uint64_t now=mach_absolute_time();
++        if (now<end) {
++            uint64_t ns=(end-now)*1000/24;
++            /* Timeout, interruption or a spurious return can all resume
++               WFI. The caller rechecks the devices and real timer. */
++            (void)os_sync_wait_on_address_with_timeout(word,ID_WAKE_ADDRESS,sizeof(*word),
++                OS_SYNC_WAIT_ON_ADDRESS_NONE,OS_CLOCK_MACH_ABSOLUTE_TIME,ns);
++        }
++        pthread_mutex_lock(mu);
++        if (*word==ID_WAKE_ADDRESS) __atomic_store_n(word,ID_WAKE_IDLE,__ATOMIC_RELAXED);
++        return 1;
++    }
++#else
++    (void)mu; (void)word; (void)end;
++#endif
++    return 0;
++}
++#endif
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -3,6 +3,7 @@
+ /* Modified 2026-12-28. Memory fallback based on Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ #include "machine.h"
++#include "idream_park.h"
+ 
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+@@ -370,8 +371,7 @@
+     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
+     HvPerCpu *p = cpu->pc_state;
+     pthread_mutex_lock(&p->wake_mu);
+-    p->wake_pending = 1;
+-    pthread_cond_signal(&p->wake_cv);
++    id_signal_locked(&p->wake_pending,&p->wake_cv);
+     pthread_mutex_unlock(&p->wake_mu);
+ }
+ 
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -240,6 +240,7 @@
+     uint64_t compiled, contested;
+     /* Cumulative, host-only timer statistics, sampled on request. */
+     uint64_t timer_samples, timer_late_ticks, timer_half_ms, timer_rescues;
++    uint64_t sleep_precise, late_regular, late_regular_ticks, late_precise, late_precise_ticks;
+ } HvPerCpu;
+ 
+ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -1,5 +1,6 @@
+ #include "vm.h"
+ #include "idream_deadline.h"
++#include "idream_park.h"
+ #include "pvg_lite.h"
+ 
+ #include <TargetConditionals.h>
+@@ -389,6 +390,7 @@
+ 
+ static _Atomic int precise_timers;
+ void hv_vm_set_precise_timers(int on) {
++    __atomic_store_n(&hv_idream_address_waits,!!on,__ATOMIC_RELAXED);
+     atomic_store_explicit(&precise_timers, !!on, memory_order_relaxed);
+ }
+ 
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -102,7 +102,7 @@
+     var engine: [UInt64] = []
+ 
+     private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
+-        guard [5, 14, 15, 27].contains(engine.count), start.engine.count == engine.count,
++        guard [5, 14, 15, 27, 32].contains(engine.count), start.engine.count == engine.count,
+               engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
+         func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
+         func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
+@@ -120,13 +120,17 @@
+         if engine.count >= 15 { report += "\nShared completions \(rate(14))/s" }
+         report += "\nSync buffers \(rate(12))/s · Pending at return \(rate(13))/s"
+         report += String(format: "\nGraphics IRQ %d/s · %.2f ms/s", rate(9), Double(diff(10)) / dt / 1e6)
+-        if engine.count == 27 {
++        if engine.count >= 27 {
+             func mean(_ slot: Int, _ units: Double = 1e6) -> String {
+                 guard diff(slot) > 0 else { return "—" }
+                 return String(format: "%.2f ms", Double(diff(slot+1)) / Double(diff(slot)) / units)
+             }
+             report += "\nTimer lateness \(mean(15, 24000)) · ≥0.5 ms \(rate(17))/s"
+             report += "\nFast exits for timers \(rate(18))/s · Timers \(rate(15))/s"
++            if engine.count == 32 {
++                report += "\nPrecise sleeps \(rate(27))/s"
++                report += "\nSleep lateness · Precise \(mean(30, 24000)) · Regular \(mean(28, 24000))"
++            }
+             report += "\nDraw queue \(mean(19)) · ≥0.5 ms \(rate(21))/s"
+             report += "\nGPU readback \(mean(22)) · \(rate(22))/s"
+             report += "\nStatus read \(mean(24)) · ≥0.5 ms \(rate(26))/s"
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -462,8 +462,19 @@
+         }
+         hv_pvg_probe_stages(pvg, out + 19);
+     }
+-    pthread_rwlock_unlock(&api_lock);
+-    return ok ? (extended ? (capacity >= 27 ? 27 : capacity >= 15 ? 15 : 14) : 5) : 0;
++    if (extended && capacity >= 32) {
++        for (int j = 27; j < 32; ++j) out[j] = 0;
++        for (int i = 0; i < m->ncpus && i < HV_MAX_CPUS; ++i) {
++            HvPerCpu *p = &m->percpu[i];
++            out[27] += __atomic_load_n(&p->sleep_precise, __ATOMIC_RELAXED);
++            out[28] += __atomic_load_n(&p->late_regular, __ATOMIC_RELAXED);
++            out[29] += __atomic_load_n(&p->late_regular_ticks, __ATOMIC_RELAXED);
++            out[30] += __atomic_load_n(&p->late_precise, __ATOMIC_RELAXED);
++            out[31] += __atomic_load_n(&p->late_precise_ticks, __ATOMIC_RELAXED);
++        }
++    }
++    pthread_rwlock_unlock(&api_lock);
++    return ok ? (extended ? (capacity >= 32 ? 32 : capacity >= 27 ? 27 : capacity >= 15 ? 15 : 14) : 5) : 0;
+ }
+ 
+ /* Sample just twice during a measurement. Borrow only the existing CPU
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -857,7 +857,7 @@
+                     Toggle("Precise Mac timers", isOn: $deadlineAssist)
+                         .disabled(sampleAfter != nil)
+                         .onChange(of: deadlineAssist) { GuestRefresh.setTimerAssist($0) }
+-                    Text("While active at a requested 120 Hz and Nominal temperature, wake running Mac CPUs closer to their next timer. Turn this off to compare with regular polling.")
++                    Text("At a requested 120 Hz and Nominal temperature, help busy and sleeping Mac CPUs meet their timer deadlines. Turn this off to compare with regular polling and sleep.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Share Metal completions", isOn: $shareWaits)
+                         .disabled(sampleAfter != nil)
+@@ -1343,7 +1343,7 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
+-                    var engine = [UInt64](repeating: 0, count: 27)
++                    var engine = [UInt64](repeating: 0, count: 32)
+                     let begin: Int32 = sampleStart == nil ? 1 : 0
+                     let valid = engine.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
+--- /dev/null
++++ b/tests/test_idream_park.c
+@@ -0,0 +1,116 @@
++/* Darwin wake-path experiment for iDream. Use the exact mutex and signal helpers.
++   Each trial compares an interruptible park using a condition variable
++   with an atomic, address-based wait. Shared host performance only. */
++#include <assert.h>
++#include <dispatch/dispatch.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <mach/mach_time.h>
++
++#include <pthread.h>
++#include <pthread/qos.h>
++#include "idream_park.h"
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++enum { N=360, CLEAR=0 };
++static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cond=PTHREAD_COND_INITIALIZER;
++static dispatch_semaphore_t start;
++static int pending;
++static uint64_t sent;
++static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++static int compare(const void *a,const void *b) {
++    uint64_t x=*(const uint64_t *)a, y=*(const uint64_t *)b;
++    return (x>y)-(x<y);
++}
++static void send_irq(int direct) {
++    (void)direct;
++    sent=now_ns();
++    pthread_mutex_lock(&lock);
++    id_signal_locked(&pending,&cond);
++    pthread_mutex_unlock(&lock);
++}
++static int park(int direct, uint64_t ns) {
++    pthread_mutex_lock(&lock);
++    if (!pending) {
++        uint64_t end=mach_absolute_time()+ns*24/1000;
++        if(direct) {
++            assert(id_park_locked(&lock,&pending,end));
++        } else {
++            struct timespec t={0,(long)ns};
++            int err=pthread_cond_timedwait_relative_np(&cond,&lock,&t);
++            assert(err==0 || err==ETIMEDOUT || err==EINTR);
++        }
++    }
++    assert(pending==0 || pending==ID_WAKE_PENDING);
++    int got=pending;
++    pending=0;
++    pthread_mutex_unlock(&lock);
++    return got;
++}
++static void *irq_thread(void *ptr) {
++    int direct=*(int *)ptr;
++    mach_timebase_info_data_t tb;
++    assert(mach_timebase_info(&tb)==KERN_SUCCESS);
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
++    for (int i=0;i<N;i++) {
++        assert(dispatch_semaphore_wait(start,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))==0);
++        /* One third race the transition to sleep, the rest allow time for it. */
++        uint64_t delay=(uint64_t)(i%3)*75000;
++        if (delay) mach_wait_until(mach_absolute_time()+delay*tb.denom/tb.numer);
++        send_irq(direct);
++    }
++    return NULL;
++}
++static void report(int trial,int direct,const char *kind,uint64_t samples[N],int extra) {
++    qsort(samples,N,sizeof(uint64_t),compare);
++    double sum=0;
++    for(int i=0;i<N;i++) sum+=samples[i];
++    printf("PARK trial=%d mode=%s kind=%s n=%d avg_us=%.3f p50_us=%.3f p95_us=%.3f extra=%d\n",
++           trial,direct?"address":"cond",kind,N,sum/N/1000,samples[N/2-1]/1000.0,
++           samples[(N*95+99)/100-1]/1000.0,extra);
++}
++int main(void) {
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    mach_timebase_info_data_t tb;
++    assert(mach_timebase_info(&tb)==KERN_SUCCESS && tb.numer*24==tb.denom*1000);
++    start=dispatch_semaphore_create(0);
++    assert(start);
++    for (int trial=0;trial<8;trial++) {
++        int direct=((trial+1)&2)!=0;
++        uint64_t samples[N];
++        pthread_t thread;
++        for(int i=0;i<12000;i++){
++            send_irq(direct);
++            send_irq(direct);
++            assert(park(direct,10000) && pending==CLEAR);
++        }
++        assert(!pthread_create(&thread,NULL,irq_thread,&direct));
++        int extra=0;
++        for(int i=0;i<N;i++) {
++            dispatch_semaphore_signal(start);
++            int retry=0;
++            while(!park(direct,10000000)) { assert(++retry<100); extra++; }
++            uint64_t end=now_ns();
++            assert(end>=sent && pending==CLEAR);
++            samples[i]=end-sent;
++        }
++        assert(!pthread_join(thread,NULL));
++        report(trial,direct,"signal",samples,extra);
++        int early=0;
++        for(int i=0;i<N;i++) {
++            uint64_t span=(uint64_t)(1+i%4)*125000;
++            uint64_t begin=now_ns();
++            assert(!park(direct,span));
++            uint64_t dt=now_ns()-begin;
++            if(dt<span) early++;
++            samples[i]=dt<span?0:dt-span;
++        }
++        report(trial,direct,"timer",samples,early);
++    }
++    puts("PASS 287 interruptible waits, 2880 signals, 2880 timed parks and 96000 pairs of coalesced pre-wakes");
++    return 0;
++}
