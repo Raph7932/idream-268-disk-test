@@ -24,7 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
-          - arm-layout
+          - branch-reach
         default: both
 
 permissions:
@@ -1856,8 +1856,8 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  native:
-    if: github.event.repository.private == false && inputs.target == 'arm-layout'
+  chain:
+    if: github.event.repository.private == false && inputs.target == 'branch-reach'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 42
     steps:
@@ -1955,40 +1955,20 @@ jobs:
           flags='-std=gnu11 -O2 -g -D_GNU_SOURCE -ffixed-x18 -Wno-format -Icore -Ihost -Idevices -Itests/native -pthread'
           engine='$(CORE) $(B)/jit_region.o $(B)/enter.o'
           make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_exc
-          if build/test_exc > build/before.txt; then echo "Expected regression missing"; exit 1; fi
-          cat build/before.txt
-          grep -q 'counter: EL1 result x15' build/before.txt
-          grep -q 'counter: EL0 denied XZR and X15' build/before.txt
-          grep -q 'counter: EL0 result x15' build/before.txt
           echo 'f8ebc85c0e633d08e386a0305c0cc842d1c681ac62473abf2936af21a81be323  ../Recipe/writeback.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/writeback.patch
           echo 'fd490abe5a12b8e9193da82db0ab1d80ee7ebf15fd52895081954fececa90819  core/translate.c' | sha256sum -c -
-          make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_layout
-          build/test_exc
-          echo "PASS ARM64 guest clock permissions and readback"
-          bad=0
-          for t in test_jit test_mem test_mmu test_jit_metadata; do
-            if ! env HV_JIT_SPLIT=1 HV_GROUPS=9 HV_SHARE_MISS=1 HV_SUPERBLOCKS=1 HV_JUMP_MODE=2 build/$t > build/$t.txt 2>&1; then
-              echo "FAIL $t"
-              head -n 20 build/$t.txt
-              bad=1
-            fi
-            tail -n 1 build/$t.txt
-          done
-          test "$bad" = 0
-          export HV_JIT_SPLIT=1 HV_GROUPS=9 HV_SUPERBLOCKS=1 HV_SHARE_MISS=1 HV_JUMP_MODE=2
-          if env HV_K2=1 build/test_jit > build/flat.txt; then echo "Expected flat branch regression missing"; exit 1; fi
-          grep 'ret_elsewhere.*FAIL' build/flat.txt
           echo '5c9eec34c8c72c86a3a0cc6f6c00b7c0e21a7823c8f2e7e48e890da4d572fbc4  ../Recipe/retarget.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/retarget.patch
           echo 'd96763062a62556c411c977977c6c08ff98d69b3217aa0a0255938b68a0875d6  core/translate.c' | sha256sum -c -
-          make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_layout
-          env HV_K2=1 build/test_jit > build/fixed.txt
-          tail -n 1 build/fixed.txt
-          echo "PASS ARM64 narrow branch targets in flat code"
-      - name: Check native ARM64 recovery and compare code layouts
+          echo '33238abce315915e3432819133a1e2c2fb31e23ec484822065dfe66f47f03491  ../Recipe/reach.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/reach.patch
+          echo '6dcdd43a9cddfa50d5dc1d4ae31120b18072e5da4df595f9bbd3a02dfc46ebdd  core/translate.c' | sha256sum -c -
+          printf '\n$(B)/test_reach: tests/reach/reach.c $(ENGINE) | $(B)\n\t$(CC) $(CFLAGS) $^ -o $@\n' >> Makefile
+          make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_reach
+      - name: Check same-page bit-test exits, short reach and long fallback
         working-directory: Henge
         run: |
           set -euo pipefail
           ulimit -s 65520
-          env HV_JIT_SPLIT=1 python3 tests/layout/compare.py
+          env HV_JIT_SPLIT=1 python3 tests/reach/compare.py
