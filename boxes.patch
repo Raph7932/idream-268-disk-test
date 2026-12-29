@@ -280,7 +280,7 @@
 +    change('core/translate.c','if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) continue;', 'if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) { __atomic_add_fetch(&id_forwards,1,__ATOMIC_RELAXED); continue; }')
 --- /dev/null
 +++ b/tests/cadence/scene.c
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,320 @@
 +/* A software ARM64 EL1 fixture with real translated timer writes, exception
 +   entry, acknowledgement, WFI, guest stores and eret. No desktop or GPU. */
 +#include "dispatch.h"
@@ -363,6 +363,13 @@
 +                (unsigned)cpu->index,result,(long long)(cpu->pc-(uintptr_t)cadence_begin),
 +                (unsigned long long)cpu->esr_el1,(unsigned long long)cpu->x[23],
 +                (unsigned long long)cpu->x[21],(unsigned long long)cpu->x[11]);
++        uintptr_t data_base=(uintptr_t)cpu->sp-3*PAGE+256-SURFACE-3*PAGE*cpu->index;
++        uint64_t pos=cpu->elr_el1-(uintptr_t)cadence_begin;
++        uint64_t far=cpu->far_el1-data_base;
++        fprintf(stderr,"ELR=%lld FARoffset=%lld cpsr=%llx x0offset=%lld x9=%lld x16=%lld gfx=%d x18=%lld ack=%lld\n",
++            (long long)pos,(long long)far,(unsigned long long)cpu->spsr_el1,
++            (long long)(cpu->x[0]-data_base),(long long)cpu->x[9],(long long)cpu->x[16],
++            cpu->x[15]==0x12000000,(long long)cpu->x[18],(long long)cpu->x[29]);
 +        abort();
 +    }
 +    return NULL;
@@ -990,7 +997,7 @@
 +"""Verify the moving-rectangle guest at all sizes, including blocking graphics."""
 +import os,subprocess
 +total=events=swaps=skips=0
-+for r in (-1,0):
++for r in (0,-1):
 +    for s,count in enumerate((0,32,256,1024,256)):
 +        for mode in range(4):
 +            env=dict(os.environ,ID_GRAPHICS_DELAY=str(10400 if r==0 else 3500))

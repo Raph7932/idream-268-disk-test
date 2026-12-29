@@ -2002,7 +2002,7 @@ jobs:
           git apply --whitespace=error ../Recipe/forward-branches.patch
           echo 'd90935230e59029189352d02ad82c8cc5bb8dc58e7b7f2fa62e6ea6f016b9408  ../Recipe/placement.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/placement.patch
-          echo '68cb5dafb62fd8ae0de0c3d6fb6ff56b90d10142d178c772fa3d040ef682eb79  ../Recipe/boxes.patch' | sha256sum -c -
+          echo '4dc31dfd997e9024abd119e0f36c24152f96dc1d091a7241a53e12a2644ff098  ../Recipe/boxes.patch' | sha256sum -c -
           git apply --whitespace=error ../Recipe/boxes.patch
           python3 tests/cadence/controller.py
           python3 tests/native/adapt.py
@@ -2011,7 +2011,7 @@ jobs:
           echo '5497c2ee2f62e64d362664d5b8a67766bddf2a13940b10e8d251204d15072244  core/translate.c' | sha256sum -c -
           echo '23d7a19013d1cfa3b05f69885654efff33aea0bceeab25196b77af10b4ac1f96  core/dispatch.c' | sha256sum -c -
           echo '95f84d687d0cf3e235b26ff591427eb819287cb9fdaa3729372ac9b903818f7d  tests/cadence/cadence.S' | sha256sum -c -
-          echo '0150bc9526b47c39d69209b99b49bca4d0880f73a918fc02d370109ea810f15d  tests/cadence/scene.c' | sha256sum -c -
+          echo '07ca0b8fc2abcecdccd75e75bc54128be154812f0a4c9faf02bba7c5f74a2c33  tests/cadence/scene.c' | sha256sum -c -
           echo 'ad9fd148bf09e44f4c79b7f1fe91ff1ff56448f25d869a228a2c91ab67da103d  tests/cadence/controller.inc' | sha256sum -c -
           echo 'a83b4a4a2d47c38cbe283f94bf44a559c8ddd7d6e36054ee362fb308851856c6  tests/cadence/device.inc' | sha256sum -c -
           mkdir -p build
