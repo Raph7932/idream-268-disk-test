@@ -194,7 +194,7 @@
 +}
 --- /dev/null
 +++ b/tests/forward/mark.py
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,23 @@
 +"""Enable the package's knob reader for CLI tests, then count emission successes only."""
 +from pathlib import Path
 +def edit(name,before,after):
@@ -203,6 +203,12 @@
 +    assert s.count(before)==1,before
 +    f.write_text(s.replace(before,after))
 +edit('core/machine.c','int hv_machine_init(HvMachine *m, size_t jit_bytes) {','int hv_machine_init(HvMachine *m, size_t jit_bytes) {\n    knobs_init();')
++# A host split mapping must be at least 4 KiB. Keep the stress test at
++# 1 KiB usable just as the ordinary Checked engine does.
++assert 'bytes < 4096' in Path('host/jit_region.c').read_text()
++edit('tests/test_jit.c','if (hv_machine_init(&small, 1024) != 0) return 1;',
++     '''if (hv_machine_init(&small, getenv("HV_JIT_SPLIT") ? 4096 : 1024) != 0) return 1;
++        small.jit.capacity = 1024 / sizeof(uint32_t);''')
 +edit('core/translate.c','static int id_forward_edge(','''static unsigned long long edge_count;
 +unsigned long long id_edges(void) { return __atomic_load_n(&edge_count,__ATOMIC_RELAXED); }
 +static int id_forward_edge(''')
@@ -214,7 +220,7 @@
 +    f.write('\n$(B)/test_edges: tests/forward/wave.c $(ENGINE) | $(B)\n\t$(CC) $(CFLAGS) $^ -o $@\n')
 --- /dev/null
 +++ b/tests/forward/verify.py
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,70 @@
 +"""Verify package switches plus Linux and Darwin execution of real translator output."""
 +from statistics import median
 +import subprocess,os,sys,itertools
@@ -227,7 +233,7 @@
 +def run(env,app='edges',args=()):
 +    p=subprocess.run(['build/test_'+app,*args],text=True,capture_output=True,timeout=90,env=env)
 +    if p.returncode:
-+        print('FAIL',app,args,{k:v for k,v in env.items() if k in ('ID_FORWARD_LINKS','HV_GROUPS','HV_K2','HV_K3','HV_SUPERBLOCKS','HV_COMPACT_JIT_METADATA','HV_EXIT_CHECKS','HV_BIT_LOOPS','HV_HOIST_CHECK')},p.stdout[-380:],p.stderr[-800:],flush=True)
++        print('FAIL',app,args,{k:v for k,v in env.items() if k in ('ID_FORWARD_LINKS','HV_GROUPS','HV_K2','HV_K3','HV_SUPERBLOCKS','HV_COMPACT_JIT_METADATA','HV_EXIT_CHECKS','HV_BIT_LOOPS','HV_HOIST_CHECK')},p.stdout[-3500:],p.stderr[-1200:],flush=True)
 +        p.check_returncode()
 +    return p.stdout
 +def cases(mode,quick=0,**kw):
@@ -250,7 +256,8 @@
 +    for mode in range(3):
 +        for variant in matrix:
 +            for app in ('jit','mmu','mem','exc','jit_metadata'):
-+                run(opts(mode,**variant),app)
++                buf=run(opts(mode,**variant),app)
++                if app=='jit':assert '1 KB JIT region:' in buf and '0 failures' in buf
 +                n+=1
 +            cases(mode,1,**variant)
 +        cases(mode,1,HV_EXIT_CHECKS='1')

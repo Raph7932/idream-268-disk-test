@@ -1947,14 +1947,14 @@ jobs:
           git apply --whitespace=error ../Recipe/guest-clock.patch
           echo '90e72bdcb6affa449f701ccd71a2a83389764bd796f69d56ebbe70ac8f83d7c4  ../Recipe/edges.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/edges.patch
-          echo '82394c137a201b7cce3669693a86218d3f02a68eca6747707ae0788f78d33c9c  ../Recipe/forward.patch' | shasum -a 256 -c -
+          echo 'da38e0b752926c172a627242d76229227610e7488a14858ec84e4a3bbd7020e0  ../Recipe/forward.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/forward.patch
           python3 tests/forward/mark.py
           echo 'cd2b023def924eaaae2db80e1d15960a114075e4f287c6b5870f9692b552dbf8  core/machine.c' | shasum -a 256 -c -
           echo '9f614470f68a696589ba69e6fc0cd96e8938c90b440a3d29766fa18006c593c2  core/machine.h' | shasum -a 256 -c -
           echo 'f8708fb2aa2e1e35cd04d0bf0ed95529bd6e3859eece60e0beecdad02b06a671  core/translate.c' | shasum -a 256 -c -
           echo '142f175dcd82851891d2d1b6a6790a0e60611835bc31d2d942fe1bfb679b91fa  tests/forward/wave.c' | shasum -a 256 -c -
-          echo '473caae7fcf7c794fb2ee507a1efa963027c0602fa3107e89eb92865be563502  tests/forward/verify.py' | shasum -a 256 -c -
+          echo '2ab0839cdf3fd67397867a1b4db963fec44f38d8faa879f73b1151b455b3e6e9  tests/forward/verify.py' | shasum -a 256 -c -
           make -s -j3 build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_edges
       - name: Verify forward jump guards and eight concurrent translated CPUs
         working-directory: Henge
