@@ -1,0 +1,674 @@
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -120,6 +120,8 @@
+     /* As many blocks as the region holds (a block is at least ~160 bytes of
+        code), so the region filling, not this table, is what flushes; two
+        chainable exits each at most. Untouched entries cost nothing. */
++    const char *bits = getenv("HV_BIT_LOOPS");
++    m->bit_loops = bits && !strcmp(bits,"1") && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP;
+     const char *shared = getenv("HV_SHARE_MISS");
+     m->share_miss_code = shared && atoi(shared) == 1;
+     const char *jump = getenv("HV_JUMP_MODE");
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -298,6 +298,7 @@
+     HvJitMetadata slot_site; /* the B in each exit's stub that chaining rewrites to jump to the target */
+     HvJitMetadata slot_stub; /* what that B goes to while it isn't chained */
+     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */
++    int bit_loops;            /* fixed at engine startup */
+     int jump_mode;            /* shared fallback code for indirect jumps */
+     int share_miss_code;      /* reuse memory miss handlers, selected once on boot */
+     int compact_jit_metadata; /* fixed for this machine; entries hold word offset + 1 instead of pointers */
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-29. Direct local bit-test loops inspired by Henge #269. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+ /* Modified 2026-12-28. Checked short runs of memory operations. */
+@@ -124,6 +125,7 @@
+     HvMemOp decoded[HV_MAX_BLOCK_INSNS]; /* immediate accesses validated by this block's planner */
+     uint32_t planned, word[HV_MAX_BLOCK_INSNS];
+     uint8_t kind[HV_MAX_BLOCK_INSNS];
++    uint8_t clean_entry[HV_MAX_BLOCK_INSNS];
+     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
+     uint32_t cur_i;
+     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
+@@ -936,6 +938,28 @@
+     if (!p0) cold_off(e);
+ }
+ 
++/* The check for requests was emitted before this branch. Re-enter only
++   where no scratch value or checked memory span is inherited. Never cross
++   a block or page, enter a fallback, or bypass a debugger stop. */
++static int id_local_branch(Emit *e, uint32_t bare, uint64_t pc, uint64_t target) {
++    if (!e->m->bit_loops || (bare & 0x7e000000u) != 0x36000000u || e->nogroup || e->in_cold || e->flat ||
++        e->m->trace || e->m->stats_interval || target >= pc ||
++        target == e->m->stop_pc || target == e->m->stop_pc2 ||
++        (pc - target) % 4 || (pc - target) / 4 > e->cur_i ||
++        ((pc ^ target) >> HV_TLB_PAGE_BITS) != 0) return 0;
++    uint32_t i = e->cur_i - (uint32_t)((pc - target) / 4);
++    if (!e->clean_entry[i]) return 0;
++    for (uint32_t k = 0; k < e->ngrp; ++k) {
++        Group *g = &e->grp[k];
++        if (g->live && g->first < i && i <= g->end) return 0;
++    }
++    uint32_t word = i ? e->after[i - 1] : 0;
++    /* The translator already stripped imm14. Preserve b5:b40. */
++    if (word >= e->n || e->n - word > 8192) return 0;
++    put(e, bare | (((word - e->n) & 0x3fffu) << 5));
++    return 1;
++}
++
+ /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
+ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
+     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
+@@ -970,8 +994,10 @@
+     if (!is_stolen(rt)) {
+         int hoist = hoist_check(e, target, pc);
+         if (hoist) put_hoisted_check(e, bare, target, pc);
+-        put(e, bare);
+-        put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
++        if (!tb || !hoist || !id_local_branch(e, bare, pc, target)) {
++            put(e, bare);
++            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
++        }
+         if (superblocks() && go_on(e, pc)) return 0;
+         put_branch_exit(e, pc + 4, 1);
+         return 1;
+@@ -2351,6 +2377,9 @@
+         e->cur_pc = pc;
+         e->cur_i = i;
+         e->u_prev = e->u_live, e->u_live = 0;
++        if (m->bit_loops)
++            e->clean_entry[i] = !e->u_prev && (e->copy_next != i ||
++                !(e->copy_guest[6] | e->copy_guest[7] | e->copy_guest[15]));
+         uint32_t n0 = e->n;
+         ended = translate_one(e, i < e->planned ? e->word[i] : code[i], pc);
+         if (m->stats_interval) {
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -288,6 +288,12 @@
+     private var applied = 0
+     private var timerAssist = false
+     private static var allowAssist = true
++    static private(set) var timingEpoch: UInt64 = 0
++    static func matchedMode(_ precise: Bool) -> Bool {
++        guard let current = primary else { return false }
++        return current.applied == 120 && current.budget.heat == .nominal &&
++            current.timerAssist == precise && current.link != nil
++    }
+ 
+     static func setTimerAssist(_ enabled: Bool) {
+         allowAssist = enabled
+@@ -307,6 +313,9 @@
+ 
+     static func update(adaptive: Bool, heat: ProcessInfo.ThermalState) {
+         guard let current = primary else { return }
++        if current.budget.heat != heat || current.budget.adaptive != adaptive {
++            timingEpoch &+= 1
++        }
+         current.budget.adaptive = adaptive
+         current.budget.heat = heat
+         current.budget.preferHighRefresh = preferHighRefresh
+@@ -317,6 +326,7 @@
+     private func adjust() {
+         let target = budget.target
+         let assist = Self.allowAssist && target == 120 && budget.heat == .nominal
++        if applied != target || assist != timerAssist { Self.timingEpoch &+= 1 }
+         if assist != timerAssist && Self.primary === self {
+             timerAssist = assist
+             henge_vm_precise_timers(assist ? 1 : 0)
+@@ -348,7 +358,11 @@
+         clock.add(to: .main, forMode: .common)
+     }
+     func stop() {
+-        if Self.primary === self { Self.primary = nil; henge_vm_precise_timers(0) }
++        if Self.primary === self {
++            Self.timingEpoch &+= 1
++            Self.primary = nil
++            henge_vm_precise_timers(0)
++        }
+         timerAssist = false
+         link?.invalidate()
+         link = nil
+--- a/ios/Henge/EngineTuning.swift
++++ b/ios/Henge/EngineTuning.swift
+@@ -9,6 +9,7 @@
+     static let refreshKey = "henge.perf.hz"
+     static let accessModeKey = "henge.perf.memoryCodeMode"
+     static let superblocksKey = "henge.perf.superblocks"
++    static let bitLoopsKey = "henge.perf.bitLoops"
+     static let wfiSpinKey = "henge.perf.wfiSpin"
+     static let fastFlushKey = "henge.perf.fastFlush"
+     static let pCoreQosKey = "henge.perf.pCoreQos"
+@@ -37,6 +38,7 @@
+         // Set the complete profile on each boot so a return to Standard clears all switches.
+         // Explicit values from the user's henge-env.txt still take precedence.
+         let mode = d.integer(forKey: accessModeKey)
++        env["HV_BIT_LOOPS"] = mode == 9 && d.bool(forKey: bitLoopsKey) ? "1" : "0"
+         let branches = (4...9).contains(mode)
+         env["HV_JUMP_MODE"] = branches ? "2" : "0"
+         env["HV_SHARE_MISS"] = (branches || mode == 1 || mode == 3) ? "1" : "0"
+--- /dev/null
++++ b/ios/Henge/MotionPair.swift
+@@ -0,0 +1,91 @@
++// A comparison reads four windows of real guest and presentation counters.
++// It never sends guest input, repeats a frame or writes a preference.
++import Foundation
++
++struct MotionPair {
++    struct Point {
++        let time: Double
++        let ticks, fresh, swaps, shown, cpu: UInt64
++        let generation: UInt32
++        let epoch: UInt64
++        let timers, lateTicks, sleeps: UInt64
++    }
++
++    struct Window {
++        let precise: Bool
++        let seconds: Double
++        let ticks, fresh, swaps, shown, cpu: UInt64
++        let timers, lateTicks, sleeps: UInt64
++        let gaps: [UInt64]
++        var fps: Double { Double(fresh) / seconds }
++    }
++
++    // One full sweep of the supplied Core Animation and AppKit examples.
++    static let duration = 3.2
++    static let order = [false, true, true, false]
++    private(set) var windows: [Window] = []
++
++    mutating func append(_ a: Point, _ b: Point, precise: Bool,
++                         stamp: (UInt64) -> UInt64) -> Bool {
++        let dt = b.time - a.time
++        guard windows.count < Self.order.count, precise == Self.order[windows.count],
++              dt >= 3.19, dt <= 3.55, a.generation == b.generation, a.epoch == b.epoch,
++              a.ticks <= b.ticks, a.fresh <= b.fresh, a.swaps <= b.swaps, a.shown <= b.shown,
++              a.cpu <= b.cpu, a.timers <= b.timers, a.lateTicks <= b.lateTicks, a.sleeps <= b.sleeps else { return false }
++        let ticks = b.ticks - a.ticks, swaps = b.swaps - a.swaps
++        let fresh = b.fresh - a.fresh, shown = b.shown - a.shown
++        let cpu = b.cpu - a.cpu, sleeps = b.sleeps - a.sleeps
++        let timers = b.timers - a.timers, late = b.lateTicks - a.lateTicks
++        let hz = Double(ticks) / dt
++        guard (108...124).contains(hz), (21...2048).contains(swaps),
++              (21...2048).contains(fresh), (21...2048).contains(shown),
++              cpu <= 256_000_000, sleeps < 100_000_000, timers < 100_000_000,
++              late <= 24_000_000 * 3600, precise || sleeps == 0 else { return false }
++        var gaps = [UInt64]()
++        gaps.reserveCapacity(Int(swaps - 1))
++        var last = stamp(a.swaps + 1)
++        guard last > 0 else { return false }
++        for number in (a.swaps + 2)...b.swaps {
++            let next = stamp(number)
++            guard next > last, next - last <= 500_000 else { return false }
++            gaps.append(next - last)
++            last = next
++        }
++        windows.append(Window(precise: precise, seconds: dt, ticks: ticks, fresh: fresh,
++                              swaps: swaps, shown: shown, cpu: cpu, timers: timers,
++                              lateTicks: late, sleeps: sleeps, gaps: gaps))
++        return true
++    }
++
++    private func row(_ precise: Bool) -> String {
++        let set = windows.filter { $0.precise == precise }
++        let seconds = set.reduce(0.0) { $0 + $1.seconds }
++        func total(_ key: KeyPath<Window, UInt64>) -> Double {
++            set.reduce(0.0) { $0 + Double($1[keyPath: key]) }
++        }
++        func rate(_ key: KeyPath<Window, UInt64>) -> Int {
++            Int((total(key) / seconds).rounded())
++        }
++        let gaps = set.flatMap { $0.gaps }.sorted()
++        let p95 = Double(gaps[(95 * gaps.count + 99) / 100 - 1]) / 1000
++        let timers = total(\.timers)
++        let lateness = timers > 0 ? String(format: "%.2f ms", total(\.lateTicks) / (24000 * timers)) : "—"
++        let name = precise ? "Precise" : "Regular"
++        let cpu = total(\.cpu) > 0 ? String(format: "%.1f", total(\.cpu) / (seconds * 1e6)) : "—"
++        return "\(name) · \(rate(\.fresh)) fresh FPS · \(rate(\.swaps)) Mac swaps/s\n" +
++            "\(rate(\.shown)) shown/s · \(rate(\.ticks)) Hz · \(cpu) CPU cores\n" +
++            String(format: "Mac P95 %.1f ms", p95) + " · Timers \(lateness)"
++    }
++
++    var summary: String? {
++        guard windows.count == 4 else { return nil }
++        let one = windows[1].fps - windows[0].fps
++        let two = windows[2].fps - windows[3].fps
++        let delta = String(format: "Precise minus regular · %+.1f and %+.1f FPS", one, two)
++        let counts = windows.map { String(Int($0.fps.rounded())) }.joined(separator: " / ")
++        let engaged = windows.filter { $0.precise }.allSatisfy { $0.sleeps > 0 }
++        let note = engaged ? "" : "\nAt least one precise window had no timed sleeps."
++        return row(false) + "\n\n" + row(true) + "\n\n" + delta +
++            "\nOff / On / On / Off · \(counts)" + note
++    }
++}
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -121,6 +121,7 @@
+     @State private var sampleAfter: TimeInterval?
+     @State private var sampleStart: FrameSample?
+     @State private var sampleReport = ""
++    @State private var motionID: UUID?
+     @State private var activityHistory = StartupHistory()
+     @State private var encodeRate = 0
+     @State private var gpuRate = 0
+@@ -373,6 +374,7 @@
+             id_midi_host_set(on ? 1 : 0, scenePhase == .active ? 1 : 0)
+         }
+         .onChange(of: scenePhase) { phase in
++            if phase != .active { interruptMotion() }
+             if midiEnabled { id_midi_host_set(1, phase == .active ? 1 : 0) }
+             let currentMac = runningMac ?? mac
+             guard phase != .active else {
+@@ -414,6 +416,7 @@
+             VolumeClicks.shared.start()
+         }
+         .onDisappear {
++            interruptMotion()
+             UIApplication.shared.isIdleTimerDisabled = false
+             if midiEnabled { id_midi_host_set(0, 0) }
+             henge_vm_touch_panel(0, nil)
+@@ -431,6 +434,9 @@
+         }
+         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
+         .task(id: bootAttempt) { await run() }
++        .task(id: motionID) {
++            if let id = motionID { await compareMotion(id) }
++        }
+         .task { await Sharing.followMacClipboard() }
+     }
+ 
+@@ -855,15 +861,15 @@
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Show frame rate", isOn: $showFrameMeter)
+                     Toggle("Precise Mac timers", isOn: $deadlineAssist)
+-                        .disabled(sampleAfter != nil)
++                        .disabled(sampleAfter != nil || motionID != nil)
+                         .onChange(of: deadlineAssist) { GuestRefresh.setTimerAssist($0) }
+                     Text("At a requested 120 Hz and Nominal temperature, help busy and sleeping Mac CPUs meet their timer deadlines. Turn this off to compare with regular polling and sleep.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Share Metal completions", isOn: $shareWaits)
+-                        .disabled(sampleAfter != nil)
++                        .disabled(sampleAfter != nil || motionID != nil)
+                         .onChange(of: shareWaits) { flag in henge_vm_share_waits(flag ? 1 : 0) }
+                     Toggle("Separate Mac cursor", isOn: $separateCursor)
+-                        .disabled(sampleAfter != nil)
++                        .disabled(sampleAfter != nil || motionID != nil)
+                     Button(sampleAfter == nil ? "Measure 10 seconds" : "Cancel measurement") {
+                         if sampleAfter == nil {
+                             sampleStart = nil
+@@ -878,6 +884,8 @@
+                             _ = henge_vm_engine_times(nil, 0, 0)
+                         }
+                     }
++                    .disabled(motionID != nil)
++                    motionControl
+                     if !sampleReport.isEmpty {
+                         Text(sampleReport).monospacedDigit().font(.footnote).fixedSize(horizontal: false, vertical: true)
+                     }
+@@ -1089,6 +1097,9 @@
+     }
+ 
+     private func applyHostHeat(_ state: ProcessInfo.ThermalState) {
++        if state != .nominal, let id = motionID {
++            finishMotion(id, "Temperature changed. Comparison stopped and timer setting restored.")
++        }
+         let high = state == .serious || state == .critical || (adaptiveCooling && state == .fair)
+         GuestRefresh.update(adaptive: adaptiveCooling, heat: state)
+         henge_vm_set_host_thermal_pressure(high ? 1 : 0)
+@@ -1096,7 +1107,73 @@
+         HengeLog.log("session", "thermal state: \(Self.thermalLabel(state))")
+     }
+ 
++    @ViewBuilder private var motionControl: some View {
++        if Device.isPad && (Device.maxDisplayRefreshHz >= 120 || motionID != nil) {
++            Button(motionID == nil ? "Compare Mac timers" : "Cancel comparison") {
++                if motionID != nil {
++                    interruptMotion()
++                } else if state == 1 && sampleAfter == nil {
++                    sampleReport = "Starting comparison…"
++                    motionID = UUID()
++                    showDetails = false
++                }
++            }
++            .disabled(motionID == nil && (sampleAfter != nil || state != 1 || thermalState != .nominal))
++            Text("At Nominal and 120 Hz, keep motion going for 18 seconds. Four passes compare regular and precise timers. Your setting is restored automatically.")
++                .font(.footnote).foregroundStyle(.secondary)
++        }
++    }
++
++    @MainActor private func finishMotion(_ id: UUID, _ message: String) {
++        guard motionID == id else { return }
++        motionID = nil
++        _ = henge_vm_engine_times(nil, 0, 0)
++        GuestRefresh.setTimerAssist(deadlineAssist)
++        sampleReport = message
++    }
++
++    @MainActor private func interruptMotion() {
++        if let id = motionID { finishMotion(id, "Comparison cancelled. Timer setting restored.") }
++    }
++
++    @MainActor private func motionPoint(_ id: UUID, _ precise: Bool, _ begin: Bool) -> MotionPair.Point? {
++        guard motionID == id, !Task.isCancelled, sampleAfter == nil, scenePhase == .active,
++              henge_vm_state() == 1, ProcessInfo.processInfo.thermalState == .nominal,
++              GuestRefresh.matchedMode(precise) else { return nil }
++        var counts = [UInt64](repeating: 0, count: 32)
++        let used = counts.withUnsafeMutableBufferPointer { p in
++            henge_vm_engine_times(p.baseAddress, Int32(p.count), begin ? 1 : 0)
++        }
++        guard used == 32 else { return nil }
++        return MotionPair.Point(time: ProcessInfo.processInfo.systemUptime, ticks: GuestRefresh.ticks,
++                                fresh: henge_vm_content_frames(), swaps: henge_vm_guest_swaps(),
++                                shown: henge_vm_presented_frames(), cpu: henge_vm_app_cpu_us(),
++                                generation: henge_vm_jit_generation(), epoch: GuestRefresh.timingEpoch,
++                                timers: counts[15], lateTicks: counts[16], sleeps: counts[27])
++    }
++
++    @MainActor private func compareMotion(_ id: UUID) async {
++        var trial = MotionPair()
++        var result = "Comparison interrupted. Timer setting restored. Keep the Mac moving at Nominal and 120 Hz."
++        defer { finishMotion(id, result) }
++        for (index, precise) in MotionPair.order.enumerated() {
++            guard motionID == id, !Task.isCancelled, scenePhase == .active,
++                  henge_vm_state() == 1, ProcessInfo.processInfo.thermalState == .nominal else { return }
++            GuestRefresh.setTimerAssist(precise)
++            sampleReport = "Comparing Mac timers · \(index + 1) of 4"
++            do {
++                try await Task.sleep(nanoseconds: index == 0 ? 2_000_000_000 : 800_000_000)
++                guard let a = motionPoint(id, precise, true) else { return }
++                try await Task.sleep(nanoseconds: UInt64(MotionPair.duration * 1e9))
++                guard let b = motionPoint(id, precise, false),
++                      trial.append(a, b, precise: precise, stamp: { henge_vm_swap_stamp($0) }) else { return }
++            } catch { return }
++        }
++        if let summary = trial.summary { result = summary + "\nTimer setting restored." }
++    }
++
+     private func run() async {
++        interruptMotion()
+         error = nil
+         retainedSnapshot = false
+         confirmDiscard = false
+@@ -1266,6 +1343,7 @@
+         var tick = 0
+         while !Task.isCancelled {
+             state = henge_vm_state()
++            if state != 1 { interruptMotion() }
+             if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
+                 try? await Task.sleep(nanoseconds: 100_000_000)
+                 continue
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -32,6 +32,7 @@
+     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
+     @AppStorage(EngineTuning.accessModeKey) private var accessMode = 0
+     @AppStorage(EngineTuning.superblocksKey) private var superblocks = true
++    @AppStorage(EngineTuning.bitLoopsKey) private var bitLoops = false
+     @AppStorage(EngineTuning.compactJitMetadataKey) private var compactJitMetadata = (ProcessInfo.processInfo.physicalMemory < (10_000 << 20))
+     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
+     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
+@@ -186,6 +187,12 @@
+                     }
+                     Text("Reuse + startup adds startup batching to Register reuse and keeps more values available during memory operations and branches. Fully shut down the Mac before changing modes.")
+                         .font(.footnote).foregroundStyle(.secondary)
++                    if accessMode == 9 {
++                        Toggle("Direct bit-test loops", isOn: $bitLoops)
++                            .accessibilityIdentifier("jit-bit-loops")
++                        Text("Experimental shortcut for some Mac CPU loops. Applies on the next full Mac boot.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
+                     Picker(L10n.text("JIT Code Cache Size"), selection: $codeCacheMB) {
+                         Text("512 MB").tag(512)
+                         Text("768 MB").tag(768)
+--- a/tests/jit_programs.S
++++ b/tests/jit_programs.S
+@@ -10,6 +10,45 @@
+     .globl _jit_programs_begin
+     .globl _jit_programs_finish
+ _jit_programs_begin:
++
++// Tight loops, high and low bit tests, flags and write-through scratch.
++PROGRAM local_edges
++    mov x9, #11
++    mov x5, #0
++1:  eor x5, x5, x9
++    sub x9, x9, #1
++    cbnz x9, 1b
++    mov x10, #1
++2:  add x5, x5, x10
++    lsl x10, x10, #1
++    tbz x10, #47, 2b
++    mov x11, #-1
++3:  eor x5, x5, x11
++    lsr x11, x11, #1
++    tbnz x11, #11, 3b
++    mov x12, #300
++    mov x6, #3
++4:  add x6, x6, x5
++    eor x7, x6, x12
++    add x5, x7, x6
++    subs x12, x12, #1
++    b.ne 4b
++END local_edges
++
++PROGRAM local_nested
++    mov x9, #17
++1:  mov x10, #33
++2:  madd x0, x9, x10, x0
++    subs x10, x10, #1
++    b.ne 2b
++    sub x9, x9, #1
++    cbnz x9, 1b
++    mov x4, #-1
++3:  eor x4, x4, #1
++    cmn x4, #1
++    cset x3, eq
++    cbz x3, 3b
++END local_nested
+ 
+ PROGRAM arith
+     add x0, x1, x2
+--- a/tests/test_jit.c
++++ b/tests/test_jit.c
+@@ -5,6 +5,8 @@
+ #include <stdlib.h>
+ 
+ DECLARE_PROGRAM(arith);
++DECLARE_PROGRAM(local_edges);
++DECLARE_PROGRAM(local_nested);
+ DECLARE_PROGRAM(loop);
+ DECLARE_PROGRAM(condbr);
+ DECLARE_PROGRAM(csel_ops);
+@@ -24,6 +26,7 @@
+     TEST_PROGRAM(csel_ops), TEST_PROGRAM(bl_sub), TEST_PROGRAM(simd_fp),
+     TEST_PROGRAM(stolen),  TEST_PROGRAM(pcrel),  TEST_PROGRAM(long_block), TEST_PROGRAM(pstate_bits),
+     TEST_PROGRAM(ret_elsewhere), TEST_PROGRAM(far_pages),
++    TEST_PROGRAM(local_edges), TEST_PROGRAM(local_nested),
+ };
+ 
+ /* EL0, so the indirect-branch cache takes these low (user) addresses. */
+--- /dev/null
++++ b/tests/test_matched_motion.py
+@@ -0,0 +1,179 @@
++"""Test real Swift timing logic with a virtual clock. No GUI or VM access."""
++from pathlib import Path
++import subprocess,tempfile,sys
++
++ios=Path('ios/Henge')
++session=(ios/'SessionView.swift').read_text()
++begin=session.index('    @MainActor private func finishMotion(')
++methods=session[begin:session.index('    private func run() async',begin)]
++for needle in ['if phase != .active { interruptMotion() }','if state != 1 { interruptMotion() }',
++               '.onDisappear {\n            interruptMotion()', '.task(id: motionID)',
++               'if state != .nominal, let id = motionID', 'private func run() async {\n        interruptMotion()']:
++    assert needle in session,needle
++assert methods.count('Task.sleep(nanoseconds:')==2
++assert 'deadlineAssist =' not in methods
++methods=methods.replace('Task.sleep(nanoseconds:', 'world.sleep(nanoseconds:')
++methods=methods.replace('ProcessInfo.processInfo.systemUptime','world.clock')
++methods=methods.replace('ProcessInfo.processInfo.thermalState','world.heat')
++methods=methods.replace('GuestRefresh.', 'world.')
++methods=methods.replace('henge_vm_', 'world.')
++stub=r'''
++import Foundation
++enum Heat { case nominal, fair }
++enum Phase { case active, background }
++struct End: Error {}
++@MainActor final class Mock {
++    var clock=2.0
++    var slots=0
++    var trigger=0
++    var failure=""
++    var heat=Heat.nominal
++    var running:Int32=1
++    var timingEpoch:UInt64=0
++    var ticks:UInt64=0
++    var content:UInt64=0
++    var swaps:UInt64=0
++    var timerCount:UInt64=0
++    var timerTicks:UInt64=0
++    var sleeps:UInt64=0
++    var precise=false
++    var active=false
++    var calls=[Bool]()
++    var generation:UInt32=1
++    var hz=120
++    var lowMotion=false
++    var badStamp=false
++    var badCount=false
++    var blocked=false
++    var reset=false
++    var sampleCPU:UInt64=0
++    var old:UInt64=0
++    func state()->Int32 {running}
++    func matchedMode(_ mode:Bool)->Bool { precise==mode && !blocked }
++    func setTimerAssist(_ on:Bool) {
++        if on != precise { timingEpoch += 1 }
++        calls.append(on)
++        precise=on
++    }
++    func sleep(nanoseconds:UInt64) async throws {
++        slots+=1
++        var seconds=Double(nanoseconds)/1e9
++        if slots==trigger {
++            switch failure {
++            case "heat": heat = .fair
++            case "stop": running=2
++            case "link": hz=60
++            case "idle": lowMotion=true
++            case "stamp": badStamp=true
++            case "bridge": badCount=true
++            case "policy": blocked=true
++            case "flush": generation+=1
++            case "restart": timingEpoch+=1
++            case "delay": seconds+=1
++            case "reset": reset=true
++            case "cancel": throw End()
++            default: fatalError("Invalid case")
++            }
++        }
++        clock+=seconds
++        ticks+=UInt64((seconds*Double(hz)).rounded())
++        old=swaps
++        let n=lowMotion ? 0 : UInt64((seconds*(precise ? 100 : 60)).rounded())
++        content+=n; swaps+=n
++        sampleCPU+=UInt64(seconds*1_500_000)
++        if active {
++            timerCount+=400
++            timerTicks+=precise ? 960_000 : 4_800_000
++            if precise {sleeps+=150}
++        }
++    }
++    func engine_times(_ p:UnsafeMutablePointer<UInt64>?,_ n:Int32,_ yes:Int32)->Int32 {
++        active=yes==1
++        guard n==32,let p,!badCount else {return 0}
++        p[15]=timerCount; p[16]=timerTicks; p[27]=sleeps
++        return n
++    }
++    func jit_generation()->UInt32 {generation}
++    func content_frames()->UInt64 {reset ? 0 : content}
++    func guest_swaps()->UInt64 {swaps}
++    func presented_frames()->UInt64 {content}
++    func app_cpu_us()->UInt64 {sampleCPU}
++    func swap_stamp(_ i:UInt64)->UInt64 {
++        guard !badStamp, i>old, i<=swaps else {return 0}
++        return (i-old)*(precise ? 10_000 : 16_667)
++    }
++}
++@MainActor final class TestView {
++    let world=Mock()
++    var motionID: UUID? = UUID()
++    var scenePhase=Phase.active
++    var sampleAfter:Double?=nil
++    var deadlineAssist=true
++    var sampleReport=""
++'''
++checks=r'''
++    func exercise() async {
++        let id = motionID!
++        await compareMotion(id)
++        precondition(!world.active && motionID==nil && world.precise==deadlineAssist)
++        precondition(world.calls.last==deadlineAssist)
++        if world.failure.isEmpty {
++            precondition(world.calls == [false,true,true,false,deadlineAssist])
++            precondition(abs(world.clock-19.2)<0.00001)
++            for expected in ["Regular · 60 fresh FPS","Precise · 100 fresh FPS",
++                "Off / On / On / Off · 60 / 100 / 100 / 60","120 Hz","Mac P95 10.0 ms",
++                "Mac P95 16.7 ms","Timers 0.10 ms","Timers 0.50 ms","Timer setting restored."] {
++                precondition(sampleReport.contains(expected),sampleReport)
++            }
++        } else {
++            precondition(!sampleReport.contains("fresh FPS"),world.failure)
++        }
++    }
++    func stale() async {
++        let past=motionID!
++        interruptMotion()
++        let newID=UUID()
++        motionID=newID
++        world.active=true
++        world.precise=false
++        await compareMotion(past)
++        precondition(motionID==newID && world.active && !world.precise)
++        interruptMotion()
++        precondition(motionID==nil && !world.active && world.precise)
++    }
++}
++@main enum Tests {
++    @MainActor static func main() async {
++        var trials=0
++        for original in [false,true] {
++            let full=TestView()
++            full.deadlineAssist=original
++            await full.exercise()
++            trials+=1
++            for phase in 1...8 {
++                let all=["heat","stop","link","idle","stamp","bridge","policy","cancel"]
++                for problem in all + (phase%2==0 ? ["flush","restart","delay","reset"] : []) {
++                    let v=TestView()
++                    v.deadlineAssist=original
++                    v.world.failure=problem
++                    v.world.trigger=phase
++                    await v.exercise()
++                    trials+=1
++                }
++            }
++        }
++        await TestView().stale()
++        precondition(trials==162)
++        print("PASS 288 matched motion, 162 trials and stale task cancellation")
++    }
++}
++'''
++with tempfile.TemporaryDirectory() as d:
++    f=Path(d)/'Synthetic.swift'
++    f.write_text(stub+methods+checks)
++    if '--emit-only' in sys.argv:
++        print('PASS generated deterministic Swift trial harness')
++    else:
++        exe=Path(d)/'synthetic'
++        subprocess.run(['xcrun','swiftc','-parse-as-library',str(ios/'MotionPair.swift'),str(f),'-o',str(exe)],check=True,timeout=90)
++        subprocess.run([str(exe)],check=True,timeout=20)
