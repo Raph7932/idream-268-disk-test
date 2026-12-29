@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-291-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-292-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -129,6 +129,10 @@ jobs:
           git apply --whitespace=error ../Recipe/forward-branches.patch
           grep -Fq 'static int id_forward_edge(' core/translate.c
           grep -Fq 'jit-forward-links' ios/Henge/SettingsView.swift
+          echo '9bed73b4d8c4ff72ba87770a65903f0fdda7b9d25eda6e9b12329e375a9a187d  ../Recipe/counter-poll.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/counter-poll.patch
+          grep -Fq 'static void put_counter_poll(' core/translate.c
+          grep -Fq 'jit-clock-poll' ios/Henge/SettingsView.swift
           grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
           grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
           test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
@@ -797,6 +801,17 @@ jobs:
               precondition(String(cString: getenv("HV_BIT_LOOPS")!) == "0")
           }
           print("PASS 291 forward branches, superblock gate and rollback")
+          preferences.removeObject(forKey: EngineTuning.counterPollKey)
+          EngineTuning.apply(defaults: preferences,documents: temp)
+          precondition(String(cString: getenv("ID_COUNTER_POLL")!) == "1")
+          for (v, grouped, on, expected) in [(9,true,true,"1"),(9,false,true,"0"),(8,true,true,"0"),(0,true,true,"0"),(9,true,false,"0"),(9,true,true,"1")] {
+              preferences.set(v,forKey: EngineTuning.accessModeKey)
+              preferences.set(grouped,forKey: EngineTuning.superblocksKey)
+              preferences.set(on,forKey: EngineTuning.counterPollKey)
+              EngineTuning.apply(defaults: preferences,documents: temp)
+              precondition(String(cString: getenv("ID_COUNTER_POLL")!) == expected)
+          }
+          print("PASS 292 clock hint startup and rollback")
           preferences.set(5, forKey: EngineTuning.accessModeKey)
           try "HV_GROUPS=1\nHV_JUMP_MODE=0\nHV_SHARE_MISS=0 # test\n".write(to: temp.appendingPathComponent("henge-env.txt"), atomically: true, encoding: .utf8)
           check("1","0")
@@ -807,9 +822,10 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 291' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 292' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
+          plutil -insert IDreamCounterPatch -string "9bed73b4d8c4ff72ba87770a65903f0fdda7b9d25eda6e9b12329e375a9a187d" ios/Henge/Info.plist
           plutil -insert IDreamForwardPatch -string "a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36" ios/Henge/Info.plist
           plutil -insert IDreamClockPatch -string "2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2" ios/Henge/Info.plist
           plutil -insert IDreamSwapPatch -string "a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7" ios/Henge/Info.plist
@@ -884,6 +900,10 @@ jobs:
           git apply --whitespace=error ../Recipe/forward-branches.patch
           grep -Fq 'static int id_forward_edge(' core/translate.c
           grep -Fq 'jit-forward-links' ios/Henge/SettingsView.swift
+          echo '9bed73b4d8c4ff72ba87770a65903f0fdda7b9d25eda6e9b12329e375a9a187d  ../Recipe/counter-poll.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/counter-poll.patch
+          grep -Fq 'static void put_counter_poll(' core/translate.c
+          grep -Fq 'jit-clock-poll' ios/Henge/SettingsView.swift
           grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
           grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
           test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
@@ -1084,8 +1104,8 @@ jobs:
           PY
           # Only the disposable host trees get the switch reader and extra test kernels.
           cp core/idream_park.h ../Baseline/core/
-          sed '/^    const char \*edges = getenv("ID_FORWARD_LINKS");$/,/^        (!strcmp(edges,.*;$/d; /^    const char \*bits = getenv("HV_BIT_LOOPS");$/d; /^    m->bit_loops = bits /d' core/machine.c > ../Baseline/core/machine.c
-          ! grep -Eq "bit_loops|forward_links|ID_FORWARD_LINKS" ../Baseline/core/machine.c
+          sed '/^    const char \*edges = getenv("ID_FORWARD_LINKS");$/,/^        (!strcmp(edges,.*;$/d; /^    const char \*bits = getenv("HV_BIT_LOOPS");$/d; /^    const char \*poll = getenv("ID_COUNTER_POLL");$/d; /^    m->counter_poll = poll /d; /^    m->bit_loops = bits /d' core/machine.c > ../Baseline/core/machine.c
+          ! grep -Eq "bit_loops|forward_links|ID_FORWARD_LINKS|counter_poll|ID_COUNTER_POLL" ../Baseline/core/machine.c
           cp tests/bench_programs.S tests/test_bench.c ../Baseline/tests/
           make -s -B -j3 -C ../Baseline build/test_bench
           make -s -B -j3 build/test_bench
@@ -1213,12 +1233,17 @@ jobs:
           python3 tests/forward/mark.py
           make -s -j3 build/test_edges build/test_jit build/test_exc build/test_mem build/test_mmu build/test_jit_metadata
           export HV_JIT_SPLIT=1 HV_GROUPS=9 HV_JUMP_MODE=2 HV_SHARE_MISS=1 HV_SYNC_WAIT=2 HV_SUPERBLOCKS=1
+          for clock in 0 1; do
+            export ID_COUNTER_POLL="$clock"
           for policy in 0 1 2; do
             export ID_FORWARD_LINKS="$policy"
             for bits in 0 1; do
               export HV_BIT_LOOPS="$bits" HV_COMPACT_JIT_METADATA="$bits"
               for suite in test_jit test_exc test_mem test_mmu test_jit_metadata; do
                 "build/$suite" > "$RUNNER_TEMP/forward-check" || { cat "$RUNNER_TEMP/forward-check"; exit 1; }
+                if [ "$suite" = test_exc ]; then
+                  grep -Fq "CLOCKPOLICY enabled=$clock " "$RUNNER_TEMP/forward-check"
+                fi
                 if [ "$suite" = test_jit ]; then
                   grep -Fq 'with a 1 KB JIT region:' "$RUNNER_TEMP/forward-check"
                   grep -Fq '0 failures' "$RUNNER_TEMP/forward-check"
@@ -1229,7 +1254,9 @@ jobs:
               build/test_edges 2
             done
           done
-          echo "PASS 291 forward branches, 30 suites, 102 guest cases and 4032 shared executions"
+            echo "PASS 291 forward branches, 30 suites, 102 guest cases and 4032 shared executions"
+          done
+          echo "PASS 292 paired guest clock modes, 60 suites, 204 guest cases and 8064 shared executions"
       - name: Set up XcodeGen and build tools
         run: |
           set -euo pipefail
@@ -1288,11 +1315,12 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 291
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 292
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
-          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 291
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 292
+          test "$(plutil -extract IDreamCounterPatch raw "$APP/Info.plist")" = 9bed73b4d8c4ff72ba87770a65903f0fdda7b9d25eda6e9b12329e375a9a187d
           test "$(plutil -extract IDreamForwardPatch raw "$APP/Info.plist")" = a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36
           test "$(plutil -extract IDreamClockPatch raw "$APP/Info.plist")" = 2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2
           test "$(plutil -extract IDreamSwapPatch raw "$APP/Info.plist")" = a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7
@@ -1303,7 +1331,7 @@ jobs:
           test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$APP/Info.plist")" = true
           xcrun otool -L "$APP/Henge" > "$RUNNER_TEMP/linked-libraries"
           grep -Fq 'CoreMIDI.framework/CoreMIDI' "$RUNNER_TEMP/linked-libraries"
-          echo "PASS 291 device package, CoreMIDI, monitor scene and source identity"
+          echo "PASS 292 device package, CoreMIDI, monitor scene and source identity"
           test "$(plutil -extract IDreamGraphicsPatch raw "$APP/Info.plist")" = 7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1
