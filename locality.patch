@@ -1,0 +1,282 @@
+--- /dev/null
++++ b/tests/layout/layout.c
+@@ -0,0 +1,104 @@
++/* Measure instruction layout with a fixed arithmetic result, including
++   checked recovery copies, a forced page crossing and a register-only control. */
++#include "machine.h"
++#include "dispatch.h"
++#include <mach/mach_time.h>
++#include <pthread/qos.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#define CHECK(v) do {if (!(v)) {fprintf(stderr,"FAIL layout line %d\n",__LINE__); abort();}} while(0)
++enum { PAGE=16384, CODE=32*PAGE };
++static HvMachine m;
++static HvCpu cpu;
++static _Alignas(16384) uint32_t text[CODE/4];
++static _Alignas(16384) uint64_t data[PAGE*3/8];
++extern const uint32_t scalar[],pair[],scratch[],negative[],end_shapes[];
++extern __thread unsigned long long hot_words,cold_words,copies,relocated,descriptors,forced;
++static const uint32_t *const templates[]={scalar,pair,scratch,negative,end_shapes};
++static const char *names[]={"scalar","pair","scratch","negative"};
++static void new_code(unsigned shape,unsigned blocks) {
++    size_t bytes=(uintptr_t)templates[shape+1]-(uintptr_t)templates[shape];
++    CHECK(bytes>16 && !(bytes&3) && bytes*blocks+16<CODE);
++    size_t n=0;
++    for (unsigned i=0;i<blocks;i++) {
++        memcpy(text+n,templates[shape],bytes);
++        n+=bytes/4;
++    }
++    text[n++]=0xf1000421; /* subs x1,x1,#1 */
++    CHECK(n<0x40000);
++    text[n]=0x54000001u|((uint32_t)(0u-n)&0x7ffffu)<<5; /* b.ne first */
++    text[n+1]=0xd503201fu;
++    m.stop_pc=(uintptr_t)&text[n+1];
++}
++static void test(unsigned shape,unsigned blocks,unsigned tail,unsigned iterations,unsigned mode) {
++    CHECK(!hv_machine_init(&m,32u<<20));
++    CHECK(m.cold_copies==(int)mode && hv_knob[HV_K_GROUPS]==9 && m.chain);
++    CHECK(m.share_miss_code==atoi(getenv("HV_SHARE_MISS")));
++    CHECK(hv_knob[HV_K_TEST2]==atoi(getenv("HV_K2")));
++    CHECK(hv_knob[HV_K_RECHECK]==atoi(getenv("HV_RECHECK")));
++    CHECK(hv_knob[HV_K_TEST3]==(getenv("HV_K3")?atoi(getenv("HV_K3")):0));
++    CHECK(hv_knob[HV_K_SYNCWAIT]==2 && m.jump_mode==2);
++    copies=relocated=hot_words=cold_words=descriptors=forced=0;
++    new_code(shape,blocks);
++    CHECK(!hv_machine_add_ram(&m,(uintptr_t)text,sizeof text,text,1));
++    CHECK(!hv_machine_add_ram(&m,(uintptr_t)data,sizeof data,data,0));
++    hv_cpu_reset(&cpu,&m);
++    cpu.el=0;cpu.spsel=0;
++    uint64_t *a=data+PAGE/8-tail;
++    memset(data,0,sizeof data);
++    a[-1]=a[6]=0xf011feed;
++    a[0]=0xfc021e809ab447e1ull; a[1]=0x3e7fb4a5862480a7ull;
++    a[2]=0x8602c41c432fb982ull; a[3]=0xcdfb1234652abcd1ull;
++    const uint64_t sum=(a[0]+a[1])+(a[2]^a[3]);
++    uint64_t pre[4];memcpy(pre,a,sizeof pre);
++    double cold=0,warm=0,cpu_ns=0;
++    for (int phase=0;phase<3;phase++) {
++        cpu.pc=(uintptr_t)text;
++        cpu.x[0]=(uintptr_t)a;
++        cpu.x[1]=phase?iterations:1;
++        cpu.x[4]=cpu.x[5]=0;
++        cpu.x[13]=cpu.x[9]=a[0];cpu.x[10]=a[1];
++        cpu.x[14]=cpu.x[11]=a[2];cpu.x[12]=a[3];
++        uint64_t total=cpu.x[1]*blocks;
++        uint64_t before=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),start=mach_absolute_time();
++        int result=hv_run(&cpu);
++        uint64_t end=mach_absolute_time(),after=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++        CHECK(result==HV_EXIT_HALT && cpu.pc==m.stop_pc);
++        CHECK(cpu.x[4]==total && cpu.x[5]==sum*total && cpu.x[1]==0 && cpu.x[0]==(uintptr_t)a);
++        CHECK(!memcmp(pre,a,sizeof pre));
++        CHECK(a[-1]==0xf011feed && a[6]==0xf011feed);
++        CHECK(a[4]==(shape==3?0:sum*total) && a[5]==(shape==1?total:0));
++        CHECK(!m.stats.block_flushes && m.nblocks>=(int)blocks);
++        if (!phase) cold=(end-start)/24.;
++        if (phase==2) {
++            warm=(end-start)*(1000./24.)/total;
++            cpu_ns=(double)(after-before)/total;
++        }
++    }
++    CHECK((copies>0)==(shape!=3));
++    CHECK(relocated==(mode && !hv_knob[HV_K_TEST2]?copies:0));
++    CHECK(forced==(mode && getenv("ID_FORCE_LAYOUT") && shape!=3 ? 1 : 0));
++    CHECK(!descriptors || (mode && m.share_miss_code));
++    printf("LAYOUT mode=%u kind=%s blocks=%u tail=%u steps=%u warm=%.4f cpu=%.4f first=%.2f hot=%llu cold=%llu copies=%llu moved=%llu desc=%llu\n",
++        mode,names[shape],blocks,tail,blocks*iterations,warm,cpu_ns,cold,hot_words,cold_words,copies,relocated,descriptors);
++    fflush(stdout);
++    hv_machine_free(&m);
++}
++int main(int argc,char **argv) {
++    mach_timebase_info_data_t tb;
++    CHECK(mach_timebase_info(&tb)==KERN_SUCCESS && 24*tb.numer==1000*tb.denom);
++    CHECK(argc==3);
++    int mode=atoi(argv[1]),quick=atoi(argv[2]);
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    if (quick) {
++        for (int shape=0;shape<4;shape++) for (int tail=0;tail<8;tail++) test(shape,64,tail,16,mode);
++    } else {
++        for (int shape=0;shape<4;shape++) {
++            for (unsigned blocks=64;blocks<=4096;blocks*=8) test(shape,blocks,0,(1u<<22)/blocks,mode);
++            if (shape!=3) test(shape,512,3,4096,mode);
++        }
++    }
++    return 0;
++}
+--- /dev/null
++++ b/tests/layout/shapes.S
+@@ -0,0 +1,62 @@
++// Three memory workloads plus an arithmetic control. A branch skips
++// padding at each boundary to prevent grouping across elements.
++.text
++.p2align 6
++.globl _scalar
++.globl _pair
++.globl _scratch
++.globl _negative
++.globl _end_shapes
++_scalar:
++    ldr x9, [x0]
++    ldr x10, [x0, #8]
++    ldr x11, [x0, #16]
++    ldr x12, [x0, #24]
++    add x9, x9, x10
++    eor x11, x11, x12
++    add x9, x9, x11
++    add x5, x5, x9
++    str x5, [x0, #32]
++    add x4, x4, #1
++    b 1f
++    nop
++1:
++_pair:
++    ldp x9, x10, [x0]
++    ldp x11, x12, [x0, #16]
++    add x9, x9, x10
++    eor x11, x11, x12
++    add x9, x9, x11
++    add x5, x5, x9
++    add x4, x4, #1
++    stp x5, x4, [x0, #32]
++    b 2f
++    nop
++2:
++_scratch:
++    ldr x6, [x0]
++    ldr x7, [x0, #8]
++    add x6, x6, x7
++    ldr x15, [x0, #16]
++    ldr x10, [x0, #24]
++    eor x15, x15, x10
++    add x6, x6, x15
++    add x5, x5, x6
++    str x5, [x0, #32]
++    add x4, x4, #1
++    b 3f
++    nop
++3:
++_negative:
++    add x9, x9, x10
++    eor x11, x11, x12
++    add x9, x9, x11
++    add x5, x5, x9
++    mov x9, x13
++    mov x11, x14
++    add x4, x4, #1
++    b 4f
++    nop
++4:
++_end_shapes:
++    nop
+--- /dev/null
++++ b/tests/layout/instrument.py
+@@ -0,0 +1,39 @@
++"""Lab-only source changes. Observe compilation, force a guarded retry, and
++enable the same knob loader on the CLI as the iOS entry point."""
++from pathlib import Path
++def once(s,a,b):
++    assert s.count(a)==1,a
++    return s.replace(a,b)
++def cli(s):
++    return once(s,'int hv_machine_init(HvMachine *m, size_t jit_bytes) {','''int hv_machine_init(HvMachine *m, size_t jit_bytes) {
++    knobs_init();''')
++def counters(s):
++    s=once(s,'static __thread Emit E;', '''__thread unsigned long long hot_words,cold_words,copies,relocated,descriptors,forced;
++static __thread Emit E;''')
++    s=once(s,'        g->copy_at = e->n;', '''        copies++;
++        relocated+=!!e->in_cold;
++        g->copy_at = e->n;''')
++    s=once(s,'    e->back[e->nback].cold_join = (uint8_t)recovery;', '''    descriptors+=recovery;
++    e->back[e->nback].cold_join = (uint8_t)recovery;''')
++    s=once(s,'    if (!e->in_cold) cold_on(e);\n    emit_ool(e);','''    if (!e->in_cold) cold_on(e);
++    if (e->recovery_first<e->nool && !forced && getenv("ID_FORCE_LAYOUT")) {
++        /* Simulate a full cold section before the first miss handler.
++           A complete, fresh plain emission must replace this attempt. */
++        e->n = MAX_WORDS-1;
++        forced++;
++    }
++    emit_ool(e);''')
++    return once(s,'    e->pool_at = pool_at;', '''    hot_words+=e->nhot;
++    cold_words+=e->ncold;
++    e->pool_at = pool_at;''')
++if __name__=='__main__':
++    for name,f in (('core/machine.c',cli),('core/translate.c',counters)):
++        p=Path(name)
++        p.write_text(f(p.read_text()))
++    p=Path('tests/test_jit.c')
++    p.write_text(once(p.read_text(),'if (hv_machine_init(&small, 1024) != 0) return 1;',
++'''if (hv_machine_init(&small, getenv("HV_JIT_SPLIT") ? 4096 : 1024) != 0) return 1;
++        small.jit.capacity = 1024 / sizeof(uint32_t);'''))
++    with Path('Makefile').open('a') as f:
++        f.write('\n$(B)/test_layout: tests/layout/layout.c tests/layout/shapes.S $(ENGINE) | $(B)\n')
++        f.write('\t$(CC) $(CFLAGS) $^ -o $@\n')
+--- /dev/null
++++ b/tests/layout/compare.py
+@@ -0,0 +1,65 @@
++"""ARM64 correctness, forced fallback and paired cache-layout timings."""
++from collections import defaultdict
++from statistics import median
++import os,subprocess
++def launch(name,mode,env,quick=1):
++    args=['build/'+name]
++    if name=='test_layout':args.extend([str(mode),str(quick)])
++    cfg=dict(os.environ,HV_GROUPS='9',HV_JUMP_MODE='2',HV_SUPERBLOCKS='1',
++        HV_SYNC_WAIT='2',HV_SHARE_MISS='1',HV_RECHECK='1',HV_K2='0',ID_COLD_COPIES=str(mode))
++    cfg.update(env)
++    p=subprocess.run(args,capture_output=True,text=True,timeout=90,env=cfg)
++    if p.returncode:
++        print('FAIL',name,mode,env,p.returncode,p.stdout[-800:],p.stderr[-700:],flush=True)
++        raise SystemExit(1)
++    return p.stdout
++def parse(mode,env,quick=1):
++    out=launch('test_layout',mode,env,quick)
++    rows={}
++    for line in out.splitlines():
++        if not line.startswith('LAYOUT '):continue
++        data={k:v if k=='kind' else float(v) for k,v in (f.split('=') for f in line.split()[1:])}
++        tag=data['kind'],int(data['blocks']),int(data['tail'])
++        assert tag not in rows and data['warm']>0 and (quick or data['cpu']>0) and data['mode']==mode
++        rows[tag]=data
++    assert len(rows)==(32 if quick else 15)
++    return rows
++cases=[{},dict(HV_JIT_SPLIT='1'),dict(HV_K2='1'),dict(HV_SHARE_MISS='0'),dict(HV_K3='1'),
++    dict(HV_RECHECK='0'),dict(HV_COMPACT_JIT_METADATA='1',HV_JIT_SPLIT='1'),
++    dict(HV_TLBT='0'),dict(HV_BIT_LOOPS='1'),dict(HV_SUPERBLOCKS='0')]
++n=checked=0
++for mode in range(2):
++    for config in cases+([dict(ID_FORCE_LAYOUT='1')] if mode else []):
++        for name in ('test_mem','test_mmu','test_jit','test_exc','test_jit_metadata'):
++            result=launch(name,mode,config)
++            if name=='test_jit_metadata': assert '0 failures (pointer and compact)' in result
++            n+=1
++        rows=parse(mode,config)
++        checked+=len(rows)
++        if config=={} and mode:
++            assert sum(d['desc'] for d in rows.values())>0
++        print('SUITE',mode,config,'checks',checked,'descriptors',int(sum(d['desc'] for d in rows.values())),flush=True)
++print('PASS',n,'engine suite invocations,',checked,'layout and page-tail checks',flush=True)
++for compact in (0,1):
++    config=dict(HV_COMPACT_JIT_METADATA=str(compact),HV_JIT_SPLIT='1')
++    all_results=defaultdict(list)
++    for i in range(16):
++        order=(0,1,1,0) if (compact+i)%2==0 else (1,0,0,1)
++        runs=[parse(m,config,0) for m in order]
++        for tag in runs[0]:
++            a,b=[[r[tag] for r,m in zip(runs,order) if m==t] for t in range(2)]
++            for key in ('hot','cold','copies','desc','moved'):
++                assert a[0][key]==a[1][key] and b[0][key]==b[1][key]
++            assert a[0]['copies']==b[0]['copies']
++            if tag[0]!='negative':assert a[0]['hot']>b[0]['hot'] and b[0]['moved']
++            else:assert a[0]['hot']==b[0]['hot']
++            mean=lambda arm,k:sum(r[k] for r in arm)*0.5
++            ratio=lambda k:100*(mean(b,k)/mean(a,k)-1)
++            all_results[tag].append([mean(a,'warm'),mean(b,'warm'),ratio('warm'),ratio('cpu'),ratio('first'),
++                int(a[0]['hot']),int(b[0]['hot']),int(b[0]['desc']),int(b[0]['moved'])])
++        print('Completed quartet',compact,i+1,flush=True)
++    for (kind,blocks,tail),pairs in all_results.items():
++        a,b,d,cpu,cold,h0,h1,de,mv=map(median,zip(*pairs))
++        wins=sum(v[2]<0 for v in pairs)
++        print(f'CACHE compact={compact} kind={kind} blocks={blocks} tail={tail} a={a:.3f} b={b:.3f} change={d:+.2f} cpu={cpu:+.2f} first={cold:+.2f} wins={wins} oldHot={h0:.0f} newHot={h1:.0f} desc={de:.0f} moved={mv:.0f}',flush=True)
++print('PASS both metadata layouts, 32 matched quartets, 1920 timed memory and control batches')
