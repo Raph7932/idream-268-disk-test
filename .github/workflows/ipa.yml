@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-282-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-283-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -105,6 +105,8 @@ jobs:
           git apply --whitespace=error ../Recipe/worker.patch
           echo '30aad1ed9ae8887e5006cc879738b373875d8b8dcdf0af91ba0da6e4f6d594f5  ../Recipe/register.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/register.patch
+          echo '4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f  ../Recipe/reuse-startup.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/reuse-startup.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -367,6 +369,8 @@ jobs:
           for phrase in ["Frame gaps 16.7 ms", "Mac gaps 9.2 ms", "Parallel memory", "101 blocks/s", "5 duplicate/s", "Build 230", "Lock 80", "TLBI 120"] {
               precondition(dual.contains(phrase), dual)
           }
+          aEnd.translation = 9
+          precondition(aEnd.summary(since: aStart).contains("Reuse + startup"))
           aEnd.translation = 8
           precondition(aEnd.summary(since: aStart).contains("Register reuse"))
           aEnd.translation = 7
@@ -632,7 +636,7 @@ jobs:
               preferences.set(v, forKey: EngineTuning.accessModeKey)
               check(g,m)
           }
-          for (v,g,m,j) in [(4,"0","1","2"), (5,"3","1","2"), (0,"0","0","0"), (4,"0","1","2"), (9,"0","0","0")] {
+          for (v,g,m,j) in [(4,"0","1","2"), (5,"3","1","2"), (0,"0","0","0"), (4,"0","1","2"), (10,"0","0","0")] {
               preferences.set(v, forKey: EngineTuning.accessModeKey)
               check(g,m,j)
           }
@@ -656,6 +660,12 @@ jobs:
               precondition(String(cString: getenv("HV_SYNC_WAIT")!) == "2")
           }
           print("PASS 282 register reuse and return to earlier modes")
+          for (v,g,m,j) in [(9,"9","1","2"),(8,"8","1","2"),(9,"9","1","2"),(7,"7","1","2"),(0,"0","0","0")] {
+              preferences.set(v, forKey: EngineTuning.accessModeKey)
+              check(g,m,j)
+              precondition(String(cString: getenv("HV_SYNC_WAIT")!) == "2")
+          }
+          print("PASS 283 profile and same-process rollback")
           preferences.set(5, forKey: EngineTuning.accessModeKey)
           try "HV_GROUPS=1\nHV_JUMP_MODE=0\nHV_SHARE_MISS=0 # test\n".write(to: temp.appendingPathComponent("henge-env.txt"), atomically: true, encoding: .utf8)
           check("1","0")
@@ -666,8 +676,9 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 282' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 283' "$plist"
           done
+          plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
           plutil -replace CFBundleDisplayName -string "iDream Touch" ios/Henge/Info.plist
@@ -677,7 +688,6 @@ jobs:
           test "$(uname -m)" = arm64
           mkdir Baseline Checked
           git -C Henge archive HEAD | tar -xf - -C Checked
-          git -C Henge archive HEAD | tar -xf - -C Baseline
           cd Checked
           git apply --whitespace=error ../Recipe/disk.patch
           git apply --whitespace=error ../Recipe/input.patch
@@ -707,6 +717,10 @@ jobs:
           git apply --whitespace=error ../Recipe/worker.patch
           echo '30aad1ed9ae8887e5006cc879738b373875d8b8dcdf0af91ba0da6e4f6d594f5  ../Recipe/register.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/register.patch
+          # Freeze the exact patched 282 control before applying the 283 delta.
+          cp -R . ../Baseline/
+          echo '4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f  ../Recipe/reuse-startup.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/reuse-startup.patch
           if grep -Eq 'HV_PVG_VBLANK|vblank\(p\)|d \+ 0x100\), 8,' devices/pvg_lite.c; then exit 1; fi
           grep -Fq 'PUT32(0x214, r << 16);' devices/pvg_lite.c
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
@@ -791,6 +805,13 @@ jobs:
             done
           done
           echo "PASS 20 register suites with rollback control"
+          for option in HV_JIT_SPLIT=1 HV_SUPERBLOCKS=1 HV_COMPACT_JIT_METADATA=1 HV_SUPERBLOCKS=0; do
+            for test in test_jit test_mmu test_mem test_exc test_jit_metadata; do
+              echo "Reuse + startup mode $option $test"
+              env HV_GROUPS=9 HV_SHARE_MISS=1 HV_JUMP_MODE=2 HV_SYNC_WAIT=2 HV_SUPERBLOCKS=1 "$option" "build/$test" | awk '/1 KB JIT region/ {print} {last=$0} END {print last}'
+            done
+          done
+          echo "PASS 20 reuse + startup suites with rollback control"
       - name: Compare warm loops and translation churn
         run: |
           set -euo pipefail
@@ -868,34 +889,44 @@ jobs:
           insert('test_bench.c','TEST_PROGRAM(bench_loop),',''.join('TEST_PROGRAM('+n+'), ' for n in programs))
           insert('bench_programs.S','PROGRAM bench_loop\n',''.join('PROGRAM '+n+'\n'+body+'\nEND '+n+'\n\n' for n,body in programs.items()))
           PY
+          # Only the disposable host trees get the switch reader and extra test kernels.
+          cp core/machine.c ../Baseline/core/
+          cp tests/bench_programs.S tests/test_bench.c ../Baseline/tests/
+          make -s -B -j3 -C ../Baseline build/test_bench
           make -s -B -j3 build/test_bench
           python3 - <<'PY'
           import os,json,statistics,subprocess,itertools
-          series={i:{} for i in (6,7,8)}
+          series={i:{} for i in (7,8,9)}
           orders=list(itertools.permutations(series))*2
           for order in orders:
               for v in order:
                   env=dict(os.environ,HV_JIT_SPLIT="1",HV_SHARE_MISS="1",HV_JUMP_MODE="2",HV_SYNC_WAIT="2",HV_SUPERBLOCKS="1",HV_GROUPS=str(v))
-                  out=subprocess.check_output(["build/test_bench","--batch","2","4"],env=env,text=True)
+                  exe="build/test_bench" if v==9 else "../Baseline/build/test_bench"
+                  out=subprocess.check_output([exe,"--batch","2","4"],env=env,text=True)
+                  churn=subprocess.check_output([exe,"--churn","1","1000","2"],env=env,text=True)
+                  for row in churn.splitlines():
+                      if row.startswith("{"):
+                          r=json.loads(row)
+                          series[v].setdefault(r["workload"],[]).append(r["jit_ms"])
                   for row in out.splitlines():
                       if not row.startswith("{"):continue
                       r=json.loads(row)
                       assert r["retranslations"]==0
                       if r["round"]==1:
                           series[v].setdefault(r["workload"],[]).append(r["jit_ms"])
-          assert len(series[8])==7
-          for name in sorted(series[8]):
-              values=series[8][name]
+          assert len(series[9])==8
+          for name in sorted(series[9]):
+              values=series[9][name]
               assert len(values)==len(orders)
               report=[]
-              for mode in (6,7):
+              for mode in (7,8):
                   ref=series[mode][name]
                   assert len(ref)==len(values)
                   pct=statistics.median(100*(y/x-1) for x,y in zip(ref,values))
                   wins=sum(y<x for x,y in zip(ref,values))
                   report.append(f"vs{mode}={pct:+.2f}% wins={wins}/{len(ref)}")
-              print("RegisterTime",name,*report)
-          print("PASS 282 paired ARM comparison")
+              print("ReuseTime",name,*report)
+          print("PASS 283 paired ARM comparison against 282")
           PY
       - name: Test interrupt controller and devices
         working-directory: Checked
@@ -963,9 +994,19 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 282
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 283
+          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
+          test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
+          test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 283
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
+          test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1
+          test "$(plutil -extract CFBundleIdentifier raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = com.henge.app.JITHelper
+          test "$(plutil -extract CFBundleIdentifier raw "$APP/Frameworks/StikJIT.framework/Info.plist")" = com.henge.app.StikJIT
+          test -s "$APP/henge-jit.js"
           xcrun lipo "$APP/Henge" -verify_arch arm64
+          xcrun lipo "$APP/PlugIns/HengeJITHelper.appex/HengeJITHelper" -verify_arch arm64
+          xcrun lipo "$APP/Frameworks/StikJIT.framework/StikJIT" -verify_arch arm64
           codesign --verify --strict --verbose=2 "$APP/Frameworks/StikJIT.framework"
           codesign --verify --strict --verbose=2 "$APP/PlugIns/HengeJITHelper.appex"
           codesign --verify --strict --verbose=2 "$APP"
