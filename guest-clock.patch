@@ -17,7 +17,7 @@
                      __atomic_fetch_add(direct ? &p->late_precise : &p->late_regular,1,__ATOMIC_RELAXED);
 --- a/core/idream_park.h
 +++ b/core/idream_park.h
-@@ -35,27 +35,59 @@
+@@ -35,27 +35,60 @@
      pthread_cond_signal(cv);
  }
 
@@ -27,7 +27,8 @@
 +   intermediate wake checks the same interrupt word and absolute deadline.
 +   Never poll in a loop or deliver an early guest timer interrupt. */
 +#ifdef __APPLE__
-+API_AVAILABLE(macos(14.4),ios(17.4),tvos(17.4),watchos(10.4))
++__attribute__((availability(macos,introduced=14.4), availability(ios,introduced=17.4),
++               availability(tvos,introduced=17.4), availability(watchos,introduced=10.4)))
 +#endif
 +static inline int id_park_timer(int *word, uint64_t end, uint64_t *until) {
 +    uint64_t now=mach_absolute_time();
