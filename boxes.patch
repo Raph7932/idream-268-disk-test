@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/tests/cadence/cadence.S
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,240 @@
 +// Eight translated EL1 CPUs, with virtual timer interrupts and optional IPIs.
 +// x0 pixels, x1 64-byte blocks/update, x2 IRQ times, x3 finished times,
 +// x4 period, x5 sample count, x8 strips, x13 active loop or WFI.
@@ -145,31 +145,36 @@
 +// Test one list of 32, 256 or 1024 rectangles per sweep. Coordinates
 +// change with the timer number. x14 measures guest clock ticks. All four
 +// arms submit the same commands and the same full-sized buffer.
-+    .macro clip_sweep groups
-+    .rept \groups
-+    .rept 4
-+    // x6 and x7 are the top left corner. Apply a motion offset.
-+    ldp w6, w7, [x0]
++    .macro clip_box left, top
++    // Use both ordinary guest registers and ones that need JIT scratch
++    // repair, keeping the same positions and calculation for each list.
++    ldp \left, \top, [x0]
 +    ldp w8, w10, [x0, #8]
 +    ldp w11, w12, [x0, #16]
 +    tbz w11, #0, 51f
-+    add w6, w6, w2
++    add \left, \left, w2
 +51: cbz w12, 52f
-+    add w7, w7, w2
++    add \top, \top, w2
 +52: // Clip to the right and bottom. Keep off-screen area at zero.
-+    add w8, w8, w6
-+    add w10, w10, w7
++    add w8, w8, \left
++    add w10, w10, \top
 +    cmp w8, w4
 +    csel w8, w8, w4, lo
 +    cmp w10, w5
 +    csel w10, w10, w5, lo
-+    subs w8, w8, w6
++    subs w8, w8, \left
 +    csel w8, w8, wzr, hi
-+    subs w10, w10, w7
++    subs w10, w10, \top
 +    csel w10, w10, wzr, hi
 +    umaddl x3, w8, w10, x3
 +    add x0, x0, #24
-+    .endr
++    .endm
++    .macro clip_sweep groups
++    .rept \groups
++    clip_box w14,w16
++    clip_box w6,w7
++    clip_box w14,w16
++    clip_box w6,w7
 +    b 53f
 +    b _cadence_fault
 +53:
@@ -187,6 +192,7 @@
 +    stp x14, x15, [sp, #144]
 +    stp x16, x17, [sp, #160]
 +    mrs x14, cntvct_el0
++    str x14, [sp, #176]
 +    ldp x13, x1, [sp]
 +    ldp x15, x16, [sp, #16]
 +    and x2, x9, #63
@@ -217,6 +223,7 @@
 +    subs x1, x1, #1
 +    b.ne clip_large
 +clip_done:
++    ldr x14, [sp, #176]
 +    mrs x17, cntvct_el0
 +    sub x17, x17, x14
 +    add x15, x15, x9, lsl #4
