@@ -1,0 +1,1142 @@
+--- /dev/null
++++ b/tests/cadence/cadence.S
+@@ -0,0 +1,254 @@
++// Eight translated EL1 CPUs, with virtual timer interrupts and optional IPIs.
++// x0 pixels, x1 64-byte blocks/update, x2 IRQ times, x3 finished times,
++// x4 period, x5 sample count, x8 strips, x13 active-loop counter divider, high bit for no reads or zero for WFI.
++    .text
++    .p2align 14
++    .globl _cadence_begin
++    .globl _cadence_exit
++    .globl _cadence_fault
++    .globl _cadence_vectors
++    .globl _cadence_end
++_cadence_begin:
++    mov x24, #0
++    mov x25, #0
++    mov x11, #0
++    mov x21, #0
++    mov x17, #0
++    mov x18, #0
++    mov x29, #0
++    mov x30, #0
++    mrs x20, cntvct_el0
++    add x20, x20, x4
++    add x20, x20, x7
++    mov x26, x20
++    msr cntv_cval_el0, x20
++    mov x19, #1
++    msr cntv_ctl_el0, x19
++    mov x7, x13
++    mov x19, xzr
++    msr daifclr, #2
++1:  cmp x11, x21
++    b.ne 4f
++    cbz x13, 2f
++    // Active scene update between timer interrupts.
++    add x17, x17, #1
++    add v1.4s, v1.4s, v0.4s
++    eor v2.16b, v1.16b, v2.16b
++    tbnz x13, #63, 1b
++    subs x7, x7, #1
++    b.ne 1b
++    mrs x12, cntvct_el0
++    cmp x12, x19
++    b.lo _cadence_fault
++    mov x19, x12
++    mov x7, x13
++    b 1b
++2:  msr daifset, #2
++    cmp x11, x21
++    b.ne 3f
++    wfi
++3:  msr daifclr, #2
++    b 1b
++4:  mov x9, x21
++    cbnz x15, clip_entry
++clip_resume:
++    mov x14, x6
++10:
++    sub x16, x9, #1
++    udiv x10, x16, x8
++    msub x10, x10, x8, x16
++    mul x10, x10, x1
++    add x10, x0, x10, lsl #6
++    dup v0.4s, w9
++    mov x12, x1
++5:  stp q0, q0, [x10]
++    stp q0, q0, [x10, #32]
++    add x10, x10, #64
++    subs x12, x12, #1
++    b.ne 5b
++    subs x14, x14, #1
++    b.ne 10b
++    cbz x15, 13f
++    // Only the primary CPU owns the graphics rings. Each fresh surface
++    // publishes eleven synthetic packets and one dependent swap.
++    add x18, x18, #1
++    mov x14, #0x20000000
++    mov w10, #704
++    mul w10, w10, w18
++    str w10, [x14, #0x400]
++    dmb ishst
++    mov w12, #1
++    str w12, [x15, #0x1020]
++    lsl w10, w18, #6
++    str w10, [x14, #0x43c]
++    dmb ishst
++    mov w12, #4
++    str w12, [x15, #0x1020]
++    // IRQ 49 reads and clears the completion mask. Do not retire a
++    // frame on a drawing interrupt or a timer alone.
++11: msr daifset, #2
++    cmp x29, x18
++    b.eq 12f
++    wfi
++    msr daifclr, #2
++    b 11b
++12: msr daifclr, #2
++13:
++    mrs x10, cntvct_el0
++    str x10, [x3, x16, lsl #3]
++    mov x11, x9
++    cmp x11, x5
++    b.ne 1b
++    b _cadence_exit
++_cadence_fault:
++    mov x5, #0
++    b _cadence_exit
++_cadence_exit:
++    nop
++    .p2align 11
++_cadence_vectors:
++    b _cadence_fault
++    .space 0x1fc
++    b _cadence_fault
++    .space 0x7c
++    // IRQ taken at EL1 using SP_EL1. Preserve the progress of any current fill.
++    mrs x22, cntvct_el0
++    mrs x23, S3_0_C12_C12_0
++    cmp x23, #49
++    b.eq 14f
++    cmp x23, #3
++    b.eq 9f
++    cmp x23, #27
++    b.ne _cadence_fault
++    cmp x21, x5
++    b.hs _cadence_fault
++    str x22, [x2, x21, lsl #3]
++    add x21, x21, #1
++    cmp x21, x5
++    b.hs 6f
++    add x20, x20, x4
++    msr cntv_cval_el0, x20
++    b 7f
++6:  msr cntv_ctl_el0, xzr
++7:  cbz x27, 8f
++    cmp x21, x28
++    b.hi 8f
++    msr S3_0_C12_C11_5, x27
++    add x25, x25, #1
++8:  msr S3_0_C12_C12_1, x23
++    eret
++9:  add x24, x24, #1
++    b 8b
++14: cbz x15, _cadence_fault
++    ldr w22, [x15, #0x1018]
++    add x30, x30, #1
++    tbz w22, #4, 8b
++    mov x22, #0x20000000
++    add x22, x22, #0x4000
++    ldr w29, [x22, #16]
++    cmp x29, x18
++    b.ne _cadence_fault
++    b 8b
++// Test one list of 32, 256 or 1024 rectangles per sweep. Coordinates
++// change with the timer number. x14 measures guest clock ticks. All four
++// arms submit the same commands and the same full-sized buffer.
++    .macro clip_box left, top
++    // Use both ordinary guest registers and ones that need JIT scratch
++    // repair, keeping the same positions and calculation for each list.
++    ldp \left, \top, [x0]
++    ldp w8, w10, [x0, #8]
++    ldp w11, w12, [x0, #16]
++    tbz w11, #0, 51f
++    add \left, \left, w17
++51: cbz w12, 52f
++    add \top, \top, w17
++52: // Clip to the right and bottom. Keep off-screen area at zero.
++    add w8, w8, \left
++    add w10, w10, \top
++    cmp w8, w19
++    csel w8, w8, w19, lo
++    cmp w10, w9
++    csel w10, w10, w9, lo
++    subs w8, w8, \left
++    csel w8, w8, wzr, hi
++    subs w10, w10, \top
++    csel w10, w10, wzr, hi
++    umaddl x3, w8, w10, x3
++    add x0, x0, #24
++    .endm
++    .macro clip_sweep groups
++    .rept \groups
++    clip_box w14,w16
++    clip_box w6,w7
++    clip_box w14,w16
++    clip_box w6,w7
++    b 53f
++    b _cadence_fault
++53:
++    .endr
++    .endm
++    .p2align 14
++clip_entry:
++    stp x0, x1, [sp, #32]
++    // x2, x4, x5 and x15 must stay live at every interruptible instruction.
++    stp x19, x3, [sp, #48]
++    stp x6, x7, [sp, #80]
++    stp x8, x9, [sp, #96]
++    stp x10, x11, [sp, #112]
++    stp x12, x13, [sp, #128]
++    str x14, [sp, #144]
++    stp x16, x17, [sp, #160]
++    mrs x14, cntvct_el0
++    str x14, [sp, #176]
++    ldp x13, x1, [sp]
++    ldr x16, [sp, #24]
++    and x17, x9, #63
++    mov x3, #0
++    mov x19, #2752
++    mov x9, #2064
++    cbz x1, clip_done
++    cmp x16, #32
++    b.eq clip_short
++    cmp x16, #256
++    b.eq clip_medium
++    b clip_large
++clip_short:
++    mov x0, x13
++    clip_sweep 8
++    mrs x14, cntvct_el0
++    subs x1, x1, #1
++    b.ne clip_short
++    b clip_done
++clip_medium:
++    mov x0, x13
++    clip_sweep 64
++    mrs x14, cntvct_el0
++    subs x1, x1, #1
++    b.ne clip_medium
++    b clip_done
++clip_large:
++    mov x0, x13
++    clip_sweep 256
++    mrs x14, cntvct_el0
++    subs x1, x1, #1
++    b.ne clip_large
++clip_done:
++    ldr x14, [sp, #176]
++    mrs x17, cntvct_el0
++    sub x17, x17, x14
++    ldr x13, [sp, #16]
++    ldr x9, [sp, #104]
++    add x13, x13, x9, lsl #4
++    stp x3, x17, [x13]
++    ldp x0, x1, [sp, #32]
++    ldp x19, x3, [sp, #48]
++    ldp x6, x7, [sp, #80]
++    ldp x8, x9, [sp, #96]
++    ldp x10, x11, [sp, #112]
++    ldp x12, x13, [sp, #128]
++    ldr x14, [sp, #144]
++    ldp x16, x17, [sp, #160]
++    b clip_resume
++
++    .p2align 14
++_cadence_end:
+--- /dev/null
++++ b/tests/cadence/controller.py
+@@ -0,0 +1,45 @@
++from pathlib import Path
++def emit(src):
++    a=src.index('static _Atomic int precise_timers;')
++    k=src.index('static void *kicker_thread(',a)
++    end=src.index('\n}',k)+2
++    data=src[a:end]
++    def change(old,new):
++        nonlocal data
++        assert data.count(old)==1,old
++        data=data.replace(old,new)
++    change('    uint32_t tick = 0;', '    uint64_t initial=clock_cpu();\n    uint32_t tick = 0;')
++    change('waits+=id_poll_sleep(target,near);','extras++; waits+=id_poll_sleep(target,near);')
++    change('waits+=id_poll_sleep(poll,near);','polls++; waits+=id_poll_sleep(poll,near);')
++    change('    return NULL;', '    kickCPU=clock_cpu()-initial;\n    return NULL;')
++    return data+'\n'
++def marks(src):
++    tag='static void put_counter_poll(Emit *e, int r) {'
++    assert src.count(tag)==1
++    return src.replace(tag,"""static unsigned long long measured_sites;
++unsigned long long observed_sites(void) {
++    return __atomic_load_n(&measured_sites,__ATOMIC_RELAXED);
++}
++"""+tag+"""
++    __atomic_add_fetch(&measured_sites,1,__ATOMIC_RELAXED);""")
++if __name__=='__main__':
++    Path('tests/cadence/controller.inc').write_text(emit(Path('host/vm.c').read_text()))
++    p=Path('core/translate.c')
++    p.write_text(marks(p.read_text()))
++    with Path('Makefile').open('a') as f:
++        f.write('\n.PHONY: $(B)/test_frame\n')
++        f.write('$(B)/test_frame: tests/cadence/scene.c tests/cadence/cadence.S devices/pvg_lite.c $(ENGINE) $(B)/gicv3.o $(B)/timer.o | $(B)\n')
++        f.write('\t$(CC) $(CFLAGS) $(APP_MODE) -Wno-unused-parameter -mmacosx-version-min=15.0 $^ -framework CoreFoundation -o $@\n')
++
++def change(path,old,new):
++    p=Path(path)
++    s=p.read_text()
++    assert s.count(old)==1,old
++    p.write_text(s.replace(old,new))
++if __name__=='__main__':
++    change('core/machine.c','int hv_machine_init(HvMachine *m, size_t jit_bytes) {','int hv_machine_init(HvMachine *m, size_t jit_bytes) {\n    knobs_init();')
++    change('core/dispatch.c','static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {','unsigned long long id_adjacent;\nstatic void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {')
++    change('core/dispatch.c','if (adjacent) insn = 0xd503201fu;', 'if (adjacent) { __atomic_add_fetch(&id_adjacent,1,__ATOMIC_RELAXED); insn = 0xd503201fu; }')
++    change('core/translate.c','static __thread Emit E;','unsigned long long id_moves,id_forwards;\nstatic __thread Emit E;')
++    change('core/translate.c','        g->copy_at = e->n;','        if (e->in_cold) __atomic_add_fetch(&id_moves,1,__ATOMIC_RELAXED);\n        g->copy_at = e->n;')
++    change('core/translate.c','if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) continue;', 'if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) { __atomic_add_fetch(&id_forwards,1,__ATOMIC_RELAXED); continue; }')
+--- /dev/null
++++ b/tests/cadence/scene.c
+@@ -0,0 +1,328 @@
++/* A software ARM64 EL1 fixture with real translated timer writes, exception
++   entry, acknowledgement, WFI, guest stores and eret. No desktop or GPU. */
++#include "dispatch.h"
++#include "machine.h"
++#include "timer.h"
++#include "idream_clock_wait.h"
++#include <pthread/qos.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#define CHECK(v) do {if (!(v)) {fprintf(stderr,"FAIL scene line %d\n",__LINE__); abort();}} while(0)
++enum { WIDTH=2752, HEIGHT=2064, SZ=WIDTH*HEIGHT*4, PAGE=16384, MAX=2000,
++       PERIOD=200000, N=8, SURFACE=(SZ+PAGE-1)&~(PAGE-1), BANK=SURFACE+(4*N-1)*PAGE, ARENA=BANK+4*PAGE };
++enum { DIST=0x10000000, RD=0x11000000 };
++static HvMachine m;
++static HvCpu cpus[N];
++static _Atomic int kicker_stopped;
++static uint64_t polls, extras, kickCPU;
++static inline uint64_t clock_cpu(void) {
++    return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++}
++#include "display.h"
++#include "controller.inc"
++extern const unsigned char cadence_begin[],cadence_exit[],cadence_fault[],cadence_vectors[],cadence_end[];
++static const char *names[]={"control","short","medium","large","handoff","active"};
++/* The host computes every clipped area independently. The guest sums a
++   known number of identical sweeps and publishes a result per update. */
++typedef struct { uint32_t x,y,w,h,dx,dy; } Box;
++typedef struct { uint64_t area,ticks; } Score;
++_Static_assert(sizeof(Box)==24 && sizeof(Score)==16,"guest widths");
++static uint64_t clipped[64];
++static unsigned repeats;
++static const unsigned sizes[]={0,32,256,1024,256,256};
++static void prepare_rects(Box *rects,unsigned count){
++    uint32_t state=723113;
++    for(unsigned i=0;i<count;i++) {
++        state=1664525u*state+1013904223u;
++        uint32_t u=state;
++        state=1664525u*state+1013904223u;
++        uint32_t v=state;
++        rects[i]=(Box){u%2832,v%2144,1+((u>>16)%776),1+((v>>16)%544),(u>>11)&1,(v>>12)&1};
++    }
++    for(unsigned t=0;t<64;t++){
++        uint64_t total=0;
++        for(unsigned i=0;i<count;i++){
++            Box b=rects[i];
++            unsigned left=b.x+(b.dx?t:0),top=b.y+(b.dy?t:0);
++            if(left>=WIDTH || top>=HEIGHT)continue;
++            if(b.w>WIDTH-left)b.w=WIDTH-left;
++            if(b.h>HEIGHT-top)b.h=HEIGHT-top;
++            total+=(uint64_t)b.w*b.h;
++        }
++        clipped[t]=total*repeats;
++        CHECK(!count || clipped[t]>0);
++    }
++}
++extern unsigned long long id_moves,id_adjacent,id_forwards;
++
++
++static uint64_t worker_cpu[N];
++static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cv=PTHREAD_COND_INITIALIZER;
++static int ready, go;
++static void *worker(void *arg) {
++    HvCpu *cpu=arg;
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    pthread_mutex_lock(&mu);
++    ready++;
++    pthread_cond_broadcast(&cv);
++    while (!go) pthread_cond_wait(&cv,&mu);
++    pthread_mutex_unlock(&mu);
++    uint64_t initial=clock_cpu();
++    int result=hv_run(cpu);
++    worker_cpu[cpu->index]=clock_cpu()-initial;
++    if (result!=HV_EXIT_HALT || cpu->pc!=m.stop_pc || cpu->x[21]!=cpu->x[5] || cpu->x[11]!=cpu->x[5]) {
++        fprintf(stderr,"FAIL core %u exit=%d pc_delta=%lld esr=%llx intid=%llu irq=%llu done=%llu\n",
++                (unsigned)cpu->index,result,(long long)(cpu->pc-(uintptr_t)cadence_begin),
++                (unsigned long long)cpu->esr_el1,(unsigned long long)cpu->x[23],
++                (unsigned long long)cpu->x[21],(unsigned long long)cpu->x[11]);
++        uintptr_t data_base=(uintptr_t)cpu->sp-3*PAGE+256-SURFACE-3*PAGE*cpu->index;
++        uint64_t pos=cpu->elr_el1-(uintptr_t)cadence_begin;
++        uint64_t far=cpu->far_el1-data_base;
++        fprintf(stderr,"ELR=%lld FARoffset=%lld cpsr=%llx x0offset=%lld x9=%lld x16=%lld gfx=%d x18=%lld ack=%lld\n",
++            (long long)pos,(long long)far,(unsigned long long)cpu->spsr_el1,
++            (long long)(cpu->x[0]-data_base),(long long)cpu->x[9],(long long)cpu->x[16],
++            cpu->x[15]==0x12000000,(long long)cpu->x[18],(long long)cpu->x[29]);
++        abort();
++    }
++    return NULL;
++}
++static uint64_t timer(HvMachine *vm,HvCpu *v) {
++    return hv_timer_update(vm->gic,v);
++}
++static void write32(uint64_t addr,uint32_t value) {
++    CHECK(hv_phys_write(&m,addr,&value,sizeof value)==0);
++}
++#include "device.inc"
++static void configure(int precise) {
++    CHECK(!hv_machine_init(&m,64<<20));
++    hv_knob[HV_K_GROUPS]=HV_GROUPS_REUSE_STARTUP;
++    hv_knob[HV_K_SYNCWAIT]=2;
++    hv_knob[HV_K_SUPERBLOCKS]=1;
++    for (int i=0;i<N;i++) {
++        HvCpu *cpu=&cpus[i];
++        hv_cpu_reset_index(cpu,&m,i);
++        cpu->mpidr=i;
++        cpu->cpacr_el1=3u<<20;
++        cpu->vbar_el1=(uintptr_t)cadence_vectors;
++        cpu->pc=(uintptr_t)cadence_begin;
++    }
++    CHECK(m.ncpus==N && m.jump_mode==2 && m.share_miss_code && m.chain && !m.big_lock_on);
++    m.stop_pc=(uintptr_t)cadence_exit;
++    m.stop_pc2=(uintptr_t)cadence_fault;
++    HvGic *g=hv_gicv3_create(&m,DIST,RD);
++    CHECK(g);
++    write32(DIST,3);
++    for (int i=0;i<N;i++) {
++        unsigned r=RD+0x20000u*i;
++        write32(r+0x14,0);
++        write32(r+0x10080,(1u<<HV_PPI_VTIMER)|(1u<<3));
++        write32(r+0x10100,(1u<<HV_PPI_VTIMER)|(1u<<3));
++        write32(r+0x10418,0x80000000u);
++        write32(r+0x10400,0x80000000u);
++        m.icc_write(&m,&cpus[i],(3<<14)|(4<<7)|(6<<3),0xff);
++        m.icc_write(&m,&cpus[i],(3<<14)|(12<<7)|(12<<3)|7,1);
++        CHECK(g->cpu[i].enabled[27] && g->cpu[i].group[27] && g->cpu[i].igrpen1);
++        CHECK(g->cpu[i].enabled[3] && g->cpu[i].group[3]);
++    }
++    m.tick=timer;
++    m.timing_active=1;
++    hv_vm_set_precise_timers(precise);
++}
++static int cmp(const void *a,const void *b) {
++    uint64_t x=*(const uint64_t *)a,y=*(const uint64_t *)b;
++    return (x>y)-(x<y);
++}
++static void trial(int round,int scene,int mode,unsigned frames) {
++    CHECK(frames>0 && 2*frames<=MAX);
++    polls=extras=kickCPU=0;
++    CHECK(!setenv("HV_GROUPS","9",1));
++    CHECK(!setenv("ID_COUNTER_POLL",mode==4?"0":"1",1));
++    CHECK(!setenv("ID_FORWARD_LINKS",(mode&1)?"2":"0",1));
++    CHECK(!setenv("ID_JIT_LAYOUT",(mode&2)?"3":"0",1));
++    configure(1);
++    CHECK(m.forward_links==2*(mode&1) && m.cold_copies==!!(mode&2) && m.sequential==!!(mode&2));
++    CHECK(m.counter_poll==(mode!=4));
++    const unsigned latency[]={760,760,760,760,3500,760};
++    display_setup(frames,latency[scene]);
++    unsigned char *data=aligned_alloc(PAGE,ARENA);
++    CHECK(data && (uintptr_t)cadence_vectors%2048==0);
++    memset(data,0,ARENA);
++    Box *rects=(Box *)(data+BANK);
++    Score *scores=(Score *)(data+BANK+2*PAGE);
++    CHECK(sizes[scene]*sizeof(Box)<=2*PAGE && (frames+1)*sizeof(Score)<=2*PAGE);
++    prepare_rects(rects,sizes[scene]);
++    uint64_t clip[MAX]={0};
++    CHECK(hv_machine_add_ram(&m,(uintptr_t)cadence_begin,cadence_end-cadence_begin,(void *)cadence_begin,1)==0);
++    CHECK(hv_machine_add_ram(&m,(uintptr_t)data,ARENA,data,0)==0);
++    pthread_t threads[N],kicker;
++    pthread_attr_t attr;
++    CHECK(!pthread_attr_init(&attr));
++    CHECK(!pthread_attr_setstacksize(&attr,8u<<20));
++    go=ready=0;
++    atomic_store(&kicker_stopped,0);
++    const unsigned strips=1,send=scene==4;
++    for (int i=0;i<N;i++) {
++        HvCpu *v=&cpus[i];
++        unsigned char *slot=data+SURFACE+3*i*PAGE;
++        int rate=(i==1 && send)?2:1;
++        v->x[0]=(uintptr_t)(i?data+SURFACE+(3*N+i-1)*PAGE:data);
++        v->x[1]=i?PAGE/64:SZ/64/strips;
++        v->x[2]=(uintptr_t)slot;
++        v->x[3]=(uintptr_t)(slot+PAGE);
++        v->x[4]=PERIOD/rate;
++        v->x[5]=frames*rate;
++        v->x[8]=i?1:strips;
++        v->x[6]=1;
++        v->x[7]=i*21000ull;
++        v->x[13]=(!i && (scene==4 || scene==5))?8192:((i==2 && send)?UINT64_MAX:0);
++        v->x[15]=i?0:GFX;
++        v->x[27]=i==1 && send?(3u<<24)|1:0;
++        v->x[28]=frames*rate*4/5;
++        v->sp=(uintptr_t)slot+3*PAGE-256;
++        if (!i) {
++            uint64_t *args=(uint64_t *)(uintptr_t)v->sp;
++            args[0]=(uintptr_t)rects;
++            args[1]=repeats;
++            args[2]=(uintptr_t)scores;
++            args[3]=sizes[scene];
++        }
++        CHECK(!pthread_create(&threads[i],&attr,worker,v));
++    }
++    CHECK(!pthread_attr_destroy(&attr));
++    pthread_mutex_lock(&mu);
++    while (ready!=N) pthread_cond_wait(&cv,&mu);
++    CHECK(!pthread_create(&kicker,NULL,kicker_thread,NULL));
++    uint64_t start=mach_absolute_time();
++    go=1;
++    pthread_cond_broadcast(&cv);
++    pthread_mutex_unlock(&mu);
++    for (int i=0;i<N;i++) CHECK(!pthread_join(threads[i],NULL));
++    atomic_store(&kicker_stopped,1);
++    CHECK(!pthread_join(kicker,NULL));
++    double wall=(mach_absolute_time()-start)/24000000.0;
++    CHECK(polls>0 && !m.stats.block_flushes);
++    display_finish();
++    uint64_t enqueue[MAX],dispatch[MAX],stamp[MAX],response[MAX];
++    uint64_t late[MAX]={0},sum=0,core=0,waits=0,extra=0;
++    uint64_t gap[MAX],duration[MAX],prev=0;
++    unsigned gaps=0,slow=0,very=0,tight=0;
++    uint64_t earliest=UINT64_MAX,latest=0;
++    unsigned done=0,onTime=0,over=0,events=0,otherFit=0;
++    for (int i=0;i<N;i++) {
++        HvCpu *v=&cpus[i];
++        if (v->x[26]<earliest) earliest=v->x[26];
++        if (v->x[26]>latest) latest=v->x[26];
++        unsigned n=frames*(1+(i==1 && send)),rows=i?1:strips,pixels=i?PAGE/4:SZ/4;
++        CHECK(!v->cntv_ctl && (!i || !m.percpu[i].irq_line) && v->x[5]==n);
++        CHECK(v->x[21]==n && v->x[11]==n && (!v->x[13] || v->x[17]));
++        CHECK((uintptr_t)(data+SURFACE+3*i*PAGE)==v->x[2] && v->x[3]==v->x[2]+PAGE);
++        CHECK(v->x[0]==(uintptr_t)(i?data+SURFACE+(3*N+i-1)*PAGE:data));
++        uint64_t *irq=(void *)(uintptr_t)v->x[2],*shown=(void *)(uintptr_t)v->x[3];
++        uint32_t expected[HEIGHT/16]={0};
++        for (unsigned f=0;f<n;f++) {
++            uint64_t ideal=v->x[26]+v->x[4]*f;
++            CHECK(irq[f]>=ideal && (!f || irq[f]>=irq[f-1]));
++            if (!i) {
++                late[f]=irq[f]-ideal;
++                sum+=late[f];
++                over+=late[f]>=PERIOD;
++            }
++            if (!i) {
++                if (shown[f]) {
++                    CHECK(scores[f+1].area==clipped[(f+1)%64]);
++                    CHECK(!scene || scores[f+1].ticks);
++                    clip[done]=scores[f+1].ticks;
++                } else CHECK(!scores[f+1].area && !scores[f+1].ticks);
++            }
++            if (shown[f]) {
++                CHECK(shown[f]>=irq[f]);
++                expected[f%rows]=f+1;
++                if (!i) {
++                    if (prev) {
++                        CHECK(shown[f]>=prev);
++                        gap[gaps++]=shown[f]-prev;
++                        slow+=shown[f]-prev>=240000; /* 10 ms */
++                        very+=shown[f]-prev>=300000; /* 12.5 ms */
++                    }
++                    prev=shown[f];
++                    unsigned index=done+1;
++                    CHECK(index<=produced && irq[f]<=submitted[index] && submitted[index]<=returned[index]);
++                    CHECK(returned[index]<=stamped[index] && stamped[index]<=shown[f]);
++                    enqueue[done]=submitted[index]-irq[f];
++                    dispatch[done]=returned[index]-submitted[index];
++                    stamp[done]=stamped[index]-returned[index];
++                    response[done]=shown[f]-stamped[index];
++                    CHECK(stamp[done]>=24*latency[scene]);
++                    duration[done++]=shown[f]-irq[f];
++                    tight+=shown[f]<ideal+144000; /* 6 ms */
++                    onTime+=shown[f]<ideal+PERIOD;
++                } else otherFit+=shown[f]<ideal+v->x[4];
++            }
++        }
++        CHECK(shown[n-1] && !shown[n] && !irq[n]);
++        uint32_t *output=(void *)(uintptr_t)v->x[0];
++        for (unsigned j=0;j<pixels;j++) CHECK(output[j]==expected[j/(pixels/rows)]);
++        CHECK(!i || v->x[24]==0);
++        CHECK(v->x[25]==(send && i==1?n*4/5:0));
++        core+=worker_cpu[i];
++        waits+=m.percpu[i].sleep_precise;
++#ifdef ID_ADAPT
++        extra+=m.percpu[i].sleep_extra;
++#endif
++        events+=n;
++    }
++    CHECK(done==produced && gaps && done==gaps+1 && done<=frames && onTime<=done);
++    CHECK(waits>0);
++    extern unsigned long long observed_sites(void);
++    CHECK(!!observed_sites()==(mode!=4));
++    if (scene>=4) {
++        uint64_t loops=cpus[0].x[17];
++        CHECK(cpus[0].x[19] && loops>=8192 && cpus[0].x[7]==8192-loops%8192);
++    }
++    CHECK(mode&1 || !id_forwards);
++    CHECK(mode&2 || (!id_moves && !id_adjacent));
++    qsort(clip,done,sizeof *clip,cmp);
++    Sampled fast=display_count(stamped+1,produced,cpus[0].x[26],frames,PERIOD);
++    CHECK(fast.max<=produced);
++    CHECK(extra<=2*waits);
++    CHECK(cpus[0].x[24]<=cpus[1].x[25] && (!!cpus[0].x[24])==send);
++#define U(v) ((unsigned long long)(v))
++#define Q95(a,n) ((a)[(95*(n)+99)/100-1]/24.)
++    qsort(late,frames,sizeof *late,cmp);
++    qsort(gap,gaps,sizeof *gap,cmp);
++    qsort(duration,done,sizeof *duration,cmp);
++    qsort(enqueue,done,sizeof *enqueue,cmp);
++    qsort(dispatch,done,sizeof *dispatch,cmp);
++    qsort(stamp,done,sizeof *stamp,cmp);
++    qsort(response,done,sizeof *response,cmp);
++    printf("COMBO round=%d pattern=%s mode=%d n=%u events=%u mean=%.2f p95=%.2f gap50=%.2f gap95=%.2f gap99=%.2f work95=%.2f over8=%u done=%u fit=%u tight=%u slow=%u very=%u other=%u wall=%.4f ctrl=%.3f guest=%.3f waits=%llu extra=%llu irq=%llu delay=%u enqueue=%.2f queue=%.2f stamp=%.2f response=%.2f sent=%llu recv=%llu stagger=%.1f turns=%u records=%u clip50=%.2f clip95=%.2f forward=%llu moved=%llu adjacent=%llu sites=%llu loops=%llu polls=%llu nudges=%llu lo=%u hi=%u sum=%u\n",
++        round,names[scene],mode,frames,events,(double)sum/frames/24,Q95(late,frames),
++        gap[(gaps-1)/2]/24.,Q95(gap,gaps),gap[(99*gaps+99)/100-1]/24.,Q95(duration,done),
++        over,done,onTime,tight,slow,very,otherFit,wall,kickCPU/wall/1e6,core/wall/1e6,
++        U(waits),U(extra),U(cpus[0].x[30]),latency[scene],Q95(enqueue,done),Q95(dispatch,done),Q95(stamp,done),Q95(response,done),U(cpus[1].x[25]),U(cpus[0].x[24]),(latest-earliest)/24.,repeats,sizes[scene],clip[(done-1)/2]/24.,Q95(clip,done),id_forwards,id_moves,id_adjacent,observed_sites(),U(cpus[0].x[17]),U(polls),U(extras),fast.min,fast.max,fast.sum);
++#undef Q95
++#undef U
++    fflush(stdout);
++    HvGic *g=m.gic;
++    pthread_mutex_destroy(&g->mu);
++    free(g);
++    hv_machine_free(&m);
++    free(data);
++}
++int main(int argc,char **argv) {
++    mach_timebase_info_data_t tb;
++    CHECK(mach_timebase_info(&tb)==KERN_SUCCESS && 24*tb.numer==1000*tb.denom && ID_CAN_PARK);
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    CHECK(argc==5);
++    int round=atoi(argv[1]),scene=atoi(argv[2]),mode=atoi(argv[3]);
++    CHECK(scene>=0 && scene<6 && mode>=0 && mode<5);
++    repeats=atoi(argv[4]);
++    CHECK((!!repeats)==(!!scene) && repeats*sizes[scene]<=2000000);
++    trial(round,scene,mode,round<0?60:720);
++    return 0;
++}
+--- /dev/null
++++ b/tests/cadence/device.inc
+@@ -0,0 +1,122 @@
++/* A serial recording substitute. The guest owns the producer indexes,
++   rings, doorbells, status reads, IRQ acknowledgement and timer loop.
++   No Metal commands or real GPU timings are used. */
++#include <dispatch/dispatch.h>
++#include "pvg_lite.h"
++enum { GFX=0x12000000, IOS=0x13000000, RAM=0x20000000, NP=64, DISPLAY=4, DRAW=5, SWAP=56 };
++static _Alignas(16384) unsigned char mem[NP*PAGE];
++static uint64_t submitted[MAX],returned[MAX],stamped[MAX];
++static uint32_t produced,drained,seen,packets,delay_us;
++static int token;
++static HvPvgLite *pv;
++static dispatch_queue_t graphics_queue;
++static inline uint32_t *words(unsigned page) {return (uint32_t *)(mem+page*PAGE);}
++static inline uint32_t *record(unsigned ch) {return words(0)+0x400/4+(ch-1)*5;}
++typedef struct { HvPvgLite *lite; unsigned ch; uint32_t *cmd; } Packet;
++static void consume(void *ctx) {
++    Packet *p=ctx;
++    unsigned ch=p->ch;
++    uint32_t *cmd=p->cmd;
++    CHECK(p->lite==pv && cmd[1]==64 && cmd[15]==(cmd[2]^0x40506172u));
++    uint32_t n=cmd[2];
++    if (ch==1) {
++        CHECK(cmd[0]==0x3f && n==++packets);
++    } else {
++        CHECK(ch==4 && cmd[0]==0x10008 && cmd[3]==1 && cmd[4]==11*n && packets==11*n);
++        CHECK(n==++drained && cmd[7]==n && n<MAX);
++        returned[n]=mach_absolute_time();
++        if(delay_us) {
++            int word=0;
++            uint64_t target=returned[n]+delay_us*24ull;
++            (void)os_sync_wait_on_address_with_timeout(&word,0,sizeof word,OS_SYNC_WAIT_ON_ADDRESS_NONE,
++                OS_CLOCK_MACH_ABSOLUTE_TIME,delay_us*1000ull);
++            if(mach_absolute_time()<target) mach_wait_until(target);
++        }
++    }
++    hv_pvg_lite_command(pv,cmd,64);
++    if(ch==4) {
++        CHECK(words(DISPLAY)[0xf98/4]==n && words(DISPLAY)[0xfb0/4]==n);
++        stamped[n]=mach_absolute_time();
++    }
++    hv_pvg_lite_complete(pv,ch,n);
++    free(cmd);
++    free(p);
++}
++HvPvgMetal *hv_pvg_metal_create(HvPvgLite *p) { CHECK(p);return (HvPvgMetal *)&token; }
++void hv_pvg_metal_destroy(HvPvgMetal *p) { CHECK(p==(void *)&token); }
++void hv_pvg_metal_submit(HvPvgMetal *p,HvPvgLite *lite,uint32_t ch,uint32_t *cmd,uint32_t len) {
++    CHECK(p && lite==pv && cmd && len==64);
++    if(ch==4){
++        CHECK(cmd[2]==++produced && produced<MAX && seen==11*produced);
++        submitted[produced]=mach_absolute_time();
++    } else CHECK(ch==1 && cmd[2]==++seen);
++    Packet *q=malloc(sizeof *q);
++    CHECK(q);
++    *q=(Packet){lite,ch,cmd};
++    dispatch_async_f(graphics_queue,q,consume);
++}
++static void barrier(void *unused) {}
++void hv_pvg_metal_quiesce(HvPvgMetal *p) {dispatch_sync_f(graphics_queue,NULL,barrier);}
++void hv_pvg_metal_unmap(HvPvgMetal *p,uint32_t mapping) { abort(); }
++void hv_pvg_metal_cursor_moved(HvPvgMetal *p) { abort(); }
++void hv_pvg_metal_set_layer(HvPvgMetal *p,void *layer) {}
++void hv_pvg_metal_set_monitor(HvPvgMetal *p,void *layer) {}
++void hv_pvg_metal_set_cursor_style(HvPvgMetal *p,int scale,int sharp) {}
++uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *p) {return drained;}
++int hv_pvg_metal_frame(HvPvgMetal *p,const uint8_t **pixels,uint32_t *w,uint32_t *h) {return -1;}
++int hv_pvg_metal_snapshot(HvPvgMetal *p,uint8_t *out,uint32_t w,uint32_t h) {return -1;}
++size_t hv_pvg_metal_display_state(HvPvgMetal *p,void *out,size_t cap) {return 0;}
++void hv_pvg_metal_set_display_state(HvPvgMetal *p,const void *in,size_t len) {}
++static void display_setup(unsigned frames,unsigned delay) {
++    CHECK(frames<MAX && frames*11*64<=(SWAP-DRAW)*PAGE && frames*64<=(NP-SWAP)*PAGE);
++    graphics_queue=dispatch_queue_create("fixture.graphics",dispatch_queue_attr_make_with_qos_class(
++        DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
++    CHECK(graphics_queue);
++    memset(mem,0,sizeof mem);
++    memset(submitted,0,sizeof submitted);
++    memset(returned,0,sizeof returned);
++    memset(stamped,0,sizeof stamped);
++    seen=packets=produced=drained=0;
++    delay_us=delay;
++    CHECK(!hv_machine_add_ram(&m,RAM,sizeof mem,mem,0));
++    hv_pvg_lite_set_mode(WIDTH,HEIGHT);
++    pv=hv_pvg_lite_create(&m,m.gic,GFX,IOS,49,48);
++    CHECK(pv);
++    write32(GFX+0x101c,RAM/PAGE);
++    write32(GFX+0x1030,RAM/PAGE+1);
++    for (unsigned j=0;j<2;j++) {
++        unsigned id=j?4:1;
++        unsigned first=j?SWAP:DRAW,last=j?NP:SWAP;
++        record(id)[4]=RAM/PAGE+2+j;
++        for(unsigned i=first;i<last;i++)words(2+j)[i-first]=RAM/PAGE+i;
++        unsigned count=j?frames:frames*11;
++        for(unsigned k=1;k<=count;k++) {
++            uint32_t *cmd=words(first)+(k-1)*16;
++            cmd[0]=j?0x10008:0x3f;
++            cmd[1]=64;cmd[2]=k;
++            cmd[15]=k^0x40506172u;
++            if(j){cmd[3]=1;cmd[4]=11*k;cmd[7]=k;}
++        }
++    }
++    uint32_t announce[5]={1,20,1,0,RAM/PAGE+DISPLAY},ack[5]={2,20,2,0,1};
++    hv_pvg_lite_command(pv,announce,sizeof announce);
++    hv_pvg_lite_command(pv,ack,sizeof ack);
++    CHECK(words(DISPLAY)[0x214/4]==(120u<<16) && words(DISPLAY)[0x210/4]==(HEIGHT<<16|WIDTH));
++    CHECK(words(DISPLAY)[0xfc0/4]==2 && words(DISPLAY)[0x100/4]==4);
++    words(DISPLAY)[0x100/4]=0;
++    write32(DIST+0x084,1u<<17);
++    write32(DIST+0x430,0x80808080u);
++    write32(DIST+0x104,1u<<17);
++    HvGic *g=m.gic;
++    CHECK(g->group[49] && g->enabled[49] && !g->route[49]);
++}
++static void display_finish(void) {
++    hv_pvg_metal_quiesce((void *)&token);
++    CHECK(produced && produced==drained && seen==packets && seen==11*produced);
++    CHECK(record(1)[1]==704*produced && record(4)[1]==64*produced);
++    CHECK(words(1)[1]==11*produced && words(1)[4]==produced && words(DISPLAY)[0x100/4]==2);
++    CHECK(cpus[0].x[18]==produced && cpus[0].x[29]==produced && cpus[0].x[30]>=produced);
++    hv_pvg_lite_destroy(pv);
++    pv=NULL;
++    dispatch_release(graphics_queue);
++}
+--- /dev/null
++++ b/tests/cadence/display.h
+@@ -0,0 +1,26 @@
++/* Offline resampling only. The worker's completion timestamps are the
++   earliest an ideal latest-ready presenter could use each distinct swap.
++   No drawable, scanout, interpolation, scanline or GPU model is assumed. */
++typedef struct { unsigned min, max, sum; } Sampled;
++enum { PHASES=24 };
++static unsigned sample_phase(const uint64_t *times,unsigned n,uint64_t origin,
++                             unsigned slots,unsigned step,unsigned phase) {
++    unsigned used=0,ready=0,previous=0;
++    for(unsigned k=0;k<slots;k++) {
++        uint64_t end=origin+((uint64_t)k*step)+(uint64_t)phase*step/PHASES;
++        while(ready<n && times[ready]<=end)ready++;
++        if(ready>previous){used++;previous=ready;}
++    }
++    return used;
++}
++static Sampled display_count(const uint64_t *times,unsigned n,uint64_t origin,
++                             unsigned slots,unsigned step) {
++    Sampled s={slots,0,0};
++    for(unsigned phase=1;phase<=PHASES;phase++) {
++        unsigned unique=sample_phase(times,n,origin,slots,step,phase);
++        if(unique>s.max)s.max=unique;
++        if(unique<s.min)s.min=unique;
++        s.sum+=unique;
++    }
++    return s;
++}
+--- /dev/null
++++ b/tests/cadence/plan.py
+@@ -0,0 +1,40 @@
++"""Calibrate a fixed list size once against the original path, then hold it
++constant for all four policies. This is a synthetic CPU stress test."""
++from statistics import median
++import subprocess
++records=[0,32,256,1024,256,256]
++def check(r,s,m,n):
++    p=subprocess.run(['build/test_frame',str(r),str(s),str(m),str(n)],text=True,timeout=60,capture_output=True)
++    if p.returncode:
++        print('FAIL',r,s,m,n,p.stdout[-300:],p.stderr[-600:],flush=True)
++        p.check_returncode()
++    result=[x for x in p.stdout.splitlines() if x.startswith('COMBO ')]
++    assert len(result)==1
++    row=dict(x.split('=') for x in result[0].split()[1:])
++    v={k:float(t) for k,t in row.items() if k!='pattern'}
++    assert v['records']==records[s] and v['turns']==n
++    if s:
++        assert bool(v['forward'])==bool(m&1)
++        assert bool(v['moved'])==bool(m&2)
++    assert v['done'] and v['events']==v['n']*(8+(s==4))
++    print(result[0],flush=True)
++    return v['clip50']
++sizes=[0]
++for s in range(1,6):
++    seed=262144//records[s]
++    us=median(check(-2,s,0,seed) for _ in range(3))
++    assert us>0
++    target=1800 if s==4 else 3800
++    count=max(1,min(1980000//records[s],round(target*seed/us)))
++    sizes.append(count)
++    print('SIZE scene=%d reps=%d us=%.2f target=%d'%(s,count,us,target),flush=True)
++for s in range(6):
++    for m in range(5):check(-1,s,m,sizes[s])
++print('PASS 15 calibration trials and 30 guest smoke cases',flush=True)
++for r in range(10):
++    for k in range(6):
++        s=(k+r)%6
++        arms=[(n+r+s)%5 for n in (0,1,4,2,3)]
++        if r>=5:arms.reverse()
++        for m in arms:check(r,s,m,sizes[s])
++print('PASS 300 timed full-screen cases, 1764000 virtual timers and 2400 buffers')
+--- /dev/null
++++ b/tests/native/adapt.py
+@@ -0,0 +1,75 @@
++"""Test-only Linux host layer. No change to the iOS or macOS engine."""
++from pathlib import Path
++import re
++here=Path(__file__).resolve().parent
++def sub(s,a,b):
++    assert s.count(a)==1,a
++    return s.replace(a,b)
++def f(path,fn):
++    path=Path(path)
++    path.write_text(fn(path.read_text()))
++def label(s):
++    # External symbols are not prefixed on ELF. Keep assembler and C macros.
++    s=re.sub(r'(?<![\w)])_(?=[a-zA-Z]|\\name)','',s)
++    s=re.sub(r'\b(\w+)@PAGEOFF',r':lo12:\1',s)
++    s=re.sub(r'\b(\w+)@PAGE',r'\1',s)
++    return s
++def jit(s):
++    s=(here/'region.inc').read_text()+'\n'+s[s.index('int hv_jit_region_attach('):]
++    return s[:s.index('void hv_jit_finish(')]+'''void hv_jit_finish(HvJitRegion *r,uint32_t *p,size_t words) {
++    if(!p || !words)return;
++    clear((uint8_t *)p+r->rw_diff,words*4);
++    clear((uint8_t *)p,words*4);
++}
++void hv_jit_finish2(HvJitRegion *r,uint32_t *a,size_t na,uint32_t *b,size_t nb) {
++    hv_jit_finish(r,a,na);
++    hv_jit_finish(r,b,nb);
++}
++void hv_jit_finish_branch(HvJitRegion *r,uint32_t *p) {
++    hv_jit_finish(r,p,1);
++}
++
++'''+s[s.index('/* Any thread: an even number'):]
++def commpage(s):
++    s=sub(s,'#define COMMPAGE_TIMEBASE_OFFSET 0xfffffc088ull', '''static const uint64_t clock_offset=0;
++#define COMMPAGE_TIMEBASE_OFFSET ((uintptr_t)&clock_offset)''')
++    return sub(s,'if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;', 'if (type < 0) type = 1;')
++def scene(s):
++    s=sub(s,'PERIOD=200000, N=8,','N=8,')
++    s=sub(s,'static HvMachine m;', 'static unsigned PERIOD;\nstatic HvMachine m;')
++    s=sub(s,'CHECK(mach_timebase_info(&tb)==KERN_SUCCESS && 24*tb.numer==1000*tb.denom && ID_CAN_PARK);','''CHECK(mach_timebase_info(&tb)==KERN_SUCCESS && !ID_CAN_PARK && tb.denom>=1000000);
++    PERIOD=tb.denom/120;''')
++    s=sub(s,'v->x[7]=i*21000ull;', 'v->x[7]=i*(uint64_t)PERIOD*21/200;')
++    s=sub(s,'CHECK(waits>0);','CHECK(!waits && !extra);')
++    s=sub(s,'CHECK(stamp[done]>=24*latency[scene]);','CHECK(stamp[done]>=ticks_per_second()*latency[scene]/1000000);')
++    s=sub(s,'trial(round,scene,mode,round<0?60:720);','''trial(round,scene,mode,round<0?60:240);''')
++    # Guest event counts and readbacks only. No host-dependent timing data.
++    a=s.index('#define U(v)')
++    b=s.index('    fflush(stdout);',a)
++    s=s[:a]+'''    CHECK(events==frames*(8+send) && fast.max>=fast.min);
++    printf("BOX round=%d pattern=%s mode=%d frames=%u done=%u events=%u ack=%llu irq=%llu forward=%llu moved=%llu adjacent=%llu hz=%llu\\n",
++        round,names[scene],mode,frames,done,events,(unsigned long long)cpus[0].x[29],
++        (unsigned long long)cpus[0].x[30],id_forwards,id_moves,id_adjacent,(unsigned long long)ticks_per_second());
++'''+s[b:]
++    return s
++def device(s):
++    s=sub(s,'delay_us*24ull','delay_us*ticks_per_second()/1000000')
++    s=sub(s,'    delay_us=delay;', '''    const char *override=getenv("ID_GRAPHICS_DELAY");
++    delay_us=override?(unsigned)atoi(override):delay;
++    CHECK(delay_us>=delay && delay_us<=16000);''')
++    return s
++def build():
++    root=Path('tests/native')
++    for name in ('mach/mach_time.h','mach/mach.h','pthread/qos.h','CoreFoundation/CoreFoundation.h','os/lock.h','dispatch/dispatch.h'):
++        p=root/name
++        p.parent.mkdir(parents=True,exist_ok=True)
++        p.write_text('#include "../'+('queue.h' if 'dispatch' in name else 'platform.h')+'"\n')
++    f('host/jit_region.c',jit)
++    f('core/translate.c',commpage)
++    f('host/enter.S',label)
++    f('tests/cadence/cadence.S',label)
++    f('tests/cadence/scene.c',scene)
++    f('tests/cadence/device.inc',device)
++    f('core/dispatch.c',lambda s:sub(s,'(long)(ticks * 1000 / 24)','(long)(ticks * 1000000000ull / ticks_per_second())'))
++    f('core/idream_deadline.h',lambda s:'#include <mach/mach_time.h>\n'+sub(sub(s,'UINT64_C(24000)','(ticks_per_second()/1000)'),'UINT64_C(2400)','(ticks_per_second()/10000)'))
++if __name__=='__main__':build()
+--- /dev/null
++++ b/tests/native/region.inc
+@@ -0,0 +1,43 @@
++/* The same split cache interface as the Mac test. The file is anonymous,
++   its descriptor closes here and no individual mapping has both W and X. */
++#include "jit_region.h"
++#include <sys/mman.h>
++#include <unistd.h>
++#include <stdint.h>
++#include <string.h>
++#include <stdlib.h>
++#include <linux/memfd.h>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <limits.h>
++#define TARGET_OS_OSX 0
++int __ulock_wait(uint32_t op,void *word,uint64_t value,uint32_t us) {
++    (void)op;
++    struct timespec span={us/1000000u,(us%1000000u)*1000L};
++    return syscall(SYS_futex,word,FUTEX_WAIT_PRIVATE,(uint32_t)value,&span,NULL,0);
++}
++int __ulock_wake(uint32_t op,void *word,uint64_t value) {
++    (void)op;(void)value;
++    return syscall(SYS_futex,word,FUTEX_WAKE_PRIVATE,INT_MAX,NULL,NULL,0);
++}
++static void clear(uint8_t *at,size_t n) {
++    __builtin___clear_cache((char *)at,(char *)at+n);
++}
++int hv_jit_region_open(HvJitRegion *r,size_t bytes) {
++    size_t n=bytes<4096?4096:bytes;
++    int fd=memfd_create("test-jit",MFD_CLOEXEC);
++    if(fd<0)return -1;
++    if(ftruncate(fd,n)!=0){close(fd);return -1;}
++    void *code=mmap(NULL,n,PROT_READ|PROT_EXEC,MAP_SHARED,fd,0);
++    void *write=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
++    close(fd);
++    if(code==MAP_FAILED || write==MAP_FAILED || hv_jit_region_attach(r,code,write,n)) {
++        if(code!=MAP_FAILED)munmap(code,n);
++        if(write!=MAP_FAILED)munmap(write,n);
++        return -1;
++    }
++    r->owned=1;
++    r->capacity=bytes/4;
++    return 0;
++}
+--- /dev/null
++++ b/tests/native/queue.h
+@@ -0,0 +1,67 @@
++/* Linux functional test only. A dedicated FIFO, with a final join that
++   guarantees every packet and interrupt completed before reading results. */
++#include "platform.h"
++#include <errno.h>
++#include <stdlib.h>
++typedef struct TestActions {
++    pthread_mutex_t mu;
++    pthread_cond_t cv;
++    pthread_t worker;
++    unsigned first,last;
++    int stopping,joined;
++    struct { void (*f)(void *); void *p; } item[64];
++} *dispatch_queue_t;
++#define DISPATCH_QUEUE_SERIAL 0
++static void *service(void *ctx) {
++    dispatch_queue_t q=ctx;
++    CHECK(!pthread_mutex_lock(&q->mu));
++    for(;;) {
++        while(q->first==q->last && !q->stopping)CHECK(!pthread_cond_wait(&q->cv,&q->mu));
++        if(q->first==q->last)break;
++        unsigned i=q->first++%64;
++        void *p=q->item[i].p;
++        void (*f)(void *)=q->item[i].f;
++        CHECK(!pthread_mutex_unlock(&q->mu));
++        f(p);
++        CHECK(!pthread_mutex_lock(&q->mu));
++    }
++    CHECK(!pthread_mutex_unlock(&q->mu));
++    return NULL;
++}
++static int dispatch_queue_attr_make_with_qos_class(int a,int b,int c){return 0;}
++static dispatch_queue_t dispatch_queue_create(const char *name,int flags){
++    dispatch_queue_t q=calloc(1,sizeof *q);
++    CHECK(q && !pthread_mutex_init(&q->mu,NULL) && !pthread_cond_init(&q->cv,NULL));
++    CHECK(!pthread_create(&q->worker,NULL,service,q));
++    return q;
++}
++static void dispatch_async_f(dispatch_queue_t q,void *p,void (*f)(void *)) {
++    CHECK(!pthread_mutex_lock(&q->mu));
++    CHECK(!q->stopping && q->last-q->first<64);
++    unsigned i=q->last++%64;
++    q->item[i].p=p;
++    q->item[i].f=f;
++    pthread_cond_signal(&q->cv);
++    CHECK(!pthread_mutex_unlock(&q->mu));
++}
++static void dispatch_sync_f(dispatch_queue_t q,void *p,void (*f)(void *)) {
++    CHECK(!pthread_mutex_lock(&q->mu));
++    CHECK(!q->stopping);
++    q->stopping=1;
++    pthread_cond_signal(&q->cv);
++    CHECK(!pthread_mutex_unlock(&q->mu));
++    CHECK(!pthread_join(q->worker,NULL));
++    CHECK(q->first==q->last);
++    q->joined=1;
++    f(p);
++}
++static void dispatch_release(dispatch_queue_t q) {
++    CHECK(q->joined && !pthread_cond_destroy(&q->cv) && !pthread_mutex_destroy(&q->mu));
++    free(q);
++}
++#define OS_SYNC_WAIT_ON_ADDRESS_NONE 0
++#define OS_CLOCK_MACH_ABSOLUTE_TIME 0
++static int os_sync_wait_on_address_with_timeout(int *word,int expected,int bytes,int flags,int epoch,uint64_t ns) {
++    struct timespec span={0,(long)ns};
++    return nanosleep(&span,NULL);
++}
+--- /dev/null
++++ b/tests/native/validate.py
+@@ -0,0 +1,29 @@
++"""Verify the moving-rectangle guest at all sizes, including blocking graphics."""
++import os,subprocess
++total=events=swaps=skips=0
++for r in (0,-1):
++    for s,count in enumerate((0,32,256,1024,256,256)):
++        for mode in range(5):
++            env=dict(os.environ,ID_GRAPHICS_DELAY=str(10400 if r==0 else 3500))
++            turns=0 if not count else (32768//count)
++            p=subprocess.run(['build/test_ring',str(r),str(s),str(mode),str(turns)],timeout=45,capture_output=True,text=True,env=env)
++            if p.returncode:
++                print('FAIL',r,s,mode,p.stdout[-300:],p.stderr[-600:],flush=True)
++                p.check_returncode()
++            out=[x for x in p.stdout.splitlines() if x.startswith('BOX ')]
++            assert len(out)==1
++            row=dict(x.split('=') for x in out[0].split()[1:])
++            v={k:int(n) for k,n in row.items() if k!='pattern'}
++            assert v['frames']==(60 if r<0 else 240) and v['events']==v['frames']*(8+(s==4))
++            assert v['done']==v['ack'] and v['irq']>=v['done']>0
++            assert mode==v['mode'] and v['hz']>1000000
++            if s:
++                assert bool(v['forward'])==bool(mode&1),v
++                assert bool(v['moved'])==bool(mode&2),v
++            total+=1
++            events+=v['events']
++            swaps+=v['done']
++            skips+=v['frames']-v['done']
++            print(out[0],flush=True)
++assert total==60 and events==73500 and skips>0
++print('PASS',total,'trials,',events,'timers,',swaps,'checked rectangles and swaps,',skips,'intentionally delayed or coalesced updates')
+--- /dev/null
++++ b/tests/native/platform.h
+@@ -0,0 +1,80 @@
++/* Functional ARM64 guest checks. No host latency comparison. */
++#ifndef ID_NATIVE_HOST_TEST
++#define ID_NATIVE_HOST_TEST
++#include <stdint.h>
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <linux/futex.h>
++#define KERN_SUCCESS 0
++#define QOS_CLASS_USER_INITIATED 0
++#define THREAD_BASIC_INFO_COUNT 0
++#define THREAD_BASIC_INFO 0
++#define TH_STATE_RUNNING 1
++typedef int mach_port_t;
++typedef int mach_msg_type_number_t;
++typedef void *thread_info_t;
++typedef struct {int seconds,microseconds;} TestTime;
++typedef struct {int run_state;TestTime user_time,system_time;} thread_basic_info_data_t;
++typedef struct {unsigned numer,denom;} mach_timebase_info_data_t;
++static inline int thread_info(int a,int b,void *p,int *n) {
++    (void)a;(void)b;(void)p;(void)n;return -1;
++}
++static inline int pthread_set_qos_class_self_np(int a,int b) {(void)a;(void)b;return -1;}
++static inline uint64_t clock_gettime_nsec_np(clockid_t clk) {
++    struct timespec t;
++    if(clock_gettime(clk,&t)) __builtin_trap();
++    return t.tv_sec*UINT64_C(1000000000)+t.tv_nsec;
++}
++static inline uint64_t mach_absolute_time(void) {
++    uint64_t v;
++    __asm__ volatile("isb; mrs %0, cntvct_el0":"=r"(v));
++    return v;
++}
++static inline int mach_timebase_info(mach_timebase_info_data_t *t) {
++    uint64_t v;
++    __asm__ volatile("mrs %0, cntfrq_el0":"=r"(v));
++    if(!v || v>UINT32_MAX)return -1;
++    t->denom=(unsigned)v;t->numer=1000000000u;
++    return 0;
++}
++static inline int mach_thread_self(void) {return 0;}
++static inline int mach_task_self(void) {return 0;}
++static inline int mach_port_deallocate(int x,int y) {(void)x;(void)y;return 0;}
++static inline int pthread_cond_timedwait_relative_np(pthread_cond_t *cv,pthread_mutex_t *mu,const struct timespec *span) {
++    struct timespec t;
++    clock_gettime(CLOCK_REALTIME,&t);
++    t.tv_sec+=span->tv_sec;
++    t.tv_nsec+=span->tv_nsec;
++    if(t.tv_nsec>=1000000000L){t.tv_sec++;t.tv_nsec-=1000000000L;}
++    return pthread_cond_timedwait(cv,mu,&t);
++}
++#endif
++/* Additional test-only definitions for the synthetic graphics workload. */
++#ifndef RING_HOST_INCLUDED
++#define RING_HOST_INCLUDED
++#include <errno.h>
++#include <stdlib.h>
++static inline uint64_t ticks_per_second(void) {
++    uint64_t hz;
++    __asm__ volatile("mrs %0, cntfrq_el0":"=r"(hz));
++    return hz;
++}
++static inline void mach_wait_until(uint64_t deadline) {
++    for (;;) {
++        uint64_t at=mach_absolute_time();
++        if(at>=deadline)return;
++        uint64_t ns=(deadline-at)*1000000000ull/ticks_per_second();
++        struct timespec span={(time_t)(ns/1000000000),ns%1000000000};
++        if(nanosleep(&span,NULL)!=0 && errno!=EINTR)abort();
++    }
++}
++typedef const void *CFTypeRef;
++static inline CFTypeRef CFRetain(const void *p) {abort();}
++static inline void CFRelease(CFTypeRef p) {abort();}
++typedef pthread_mutex_t os_unfair_lock;
++#define OS_UNFAIR_LOCK_INIT ((pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER)
++#define os_unfair_lock_lock pthread_mutex_lock
++#define os_unfair_lock_unlock pthread_mutex_unlock
++#endif
