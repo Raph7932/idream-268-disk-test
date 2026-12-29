@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-284-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-285-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -113,6 +113,12 @@ jobs:
           git apply --whitespace=error ../Recipe/feedback-timing.patch
           echo '6261e5e131331fd46533ad5ea684525a42ef4a36297b91060092f5a05a9e7c72  ../Recipe/sync-completion.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/sync-completion.patch
+          echo '0040a73ab6332cc6bd8d5d15cd3f88a0f42e27d8ec284467409472ad6d8c3182  ../Recipe/accessories.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/accessories.patch
+          grep -Fq 'if (!id_may_contain(' core/mmu.c
+          grep -Fq 'int joined=id_fence_share(' devices/pvg_metal.m
+          grep -Fq 'MIDIInputPortCreateWithProtocol' ios/Henge/Native/USBMIDIBridge.m
+          grep -Fq 'case 0x122c: v = p->monitor_mode ? 2 : 1;' devices/pvg_lite.c
           grep -Fq 'update_cpu(g, target_of(g, intid));' devices/gicv3.c
           grep -Fq 'gpu_completes = [r synchronize:args length:n channel:ch stamp:cmd[2]];' devices/pvg_metal.m
           grep -Fq 'hv_pvg_probe_sync(r->lite' devices/pvg_metal.m
@@ -138,7 +144,7 @@ jobs:
           PY
             plutil -insert IDreamCompatibilitySDK -bool true ios/Henge/Info.plist
           fi
-          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{HengeApp,MacSessionPresenter,SessionView,Input,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine,ExternalMacDisplay,LegacyExternalDisplay}.swift
+          xcrun --sdk iphoneos swiftc -frontend -parse ios/Henge/{HengeApp,MacSessionPresenter,SessionView,Input,SettingsView,Hardware,PanelContacts,Trackpad,BootDisplay,EngineTuning,SillTouchEngine,ExternalMacDisplay,LegacyExternalDisplay,DisplayRouter,DisplayTargetSelection,Accessories}.swift
           # The pinned app lacks the Zhuyin layout API still referenced by three upstream checks.
           # Exclude those only from the temporary test copy, with no changes to the product.
           if grep -q 'zhuyinMap' ios/Henge/SillKeyboardModel.swift; then
@@ -390,6 +396,14 @@ jobs:
               precondition(graphics.contains(label), graphics)
           }
           precondition(!probeEnd.summary(since: aStart).contains("Metal "))
+          var extendedStart = probeBegin
+          var extendedEnd = probeEnd
+          extendedStart.engine.append(12)
+          extendedEnd.engine.append(272)
+          let dualSummary = extendedEnd.summary(since: extendedStart)
+          precondition(dualSummary.contains("Shared completions 26/s") && dualSummary.contains("Sync buffers 6/s"),dualSummary)
+          precondition(!probeEnd.summary(since: extendedStart).contains("Shared completions"))
+          print("PASS 285 shared completions and compatibility with older samples")
           probeBegin.engine[13] = 41
           precondition(!probeEnd.summary(since: probeBegin).contains("Sync buffers"))
           print("PASS 284 graphics measurement, old samples and counter reset")
@@ -455,8 +469,11 @@ jobs:
           static int cursor_sharp(void) { return sharp; }
           static int cursor_scale(void) { return scale; }
           static const uint8_t *hv_pvg_lite_display_page(void *p) { return p; }
+          static const uint8_t *hv_pvg_lite_monitor_page(void *p) { return p; }
           @interface HvReplay : NSObject {
           @public
+              HvReplay *otherDisplay;
+              BOOL secondary;
               void *lite;
               BOOL screen_tex, screen_dirty, cursor_tex, cursor_shown, plane_active, sampled_cursor;
               uint32_t screen_w,screen_h,cursor_w,cursor_h,sampled_where;
@@ -700,9 +717,10 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 284' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 285' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
+          plutil -insert IDreamAccessoryPatch -string "0040a73ab6332cc6bd8d5d15cd3f88a0f42e27d8ec284467409472ad6d8c3182" ios/Henge/Info.plist
           plutil -insert IDreamGraphicsPatch -string "7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1" ios/Henge/Info.plist
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -714,7 +732,9 @@ jobs:
           mkdir Baseline Checked
           git -C Henge archive HEAD | tar -xf - -C Checked
           cd Checked
+          echo '4cd6748998b25ba193f675495b8f73566f5603feb6f21fb3ddc7541f45d1d66b  ../Recipe/disk.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/disk.patch
+          echo '455490693c92ef869bb63810bb8b69a9e0c2e1cbbd073dd1e2fe4def9bbeb476  ../Recipe/input.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/input.patch
           echo 'cb1dfb1919f02e330beedc8b470e01503fdcfae7d89ff37d8030a373cab64aeb  ../Recipe/memory.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/memory.patch
@@ -752,6 +772,12 @@ jobs:
           git apply --whitespace=error ../Recipe/feedback-timing.patch
           echo '6261e5e131331fd46533ad5ea684525a42ef4a36297b91060092f5a05a9e7c72  ../Recipe/sync-completion.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/sync-completion.patch
+          echo '0040a73ab6332cc6bd8d5d15cd3f88a0f42e27d8ec284467409472ad6d8c3182  ../Recipe/accessories.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/accessories.patch
+          grep -Fq 'if (!id_may_contain(' core/mmu.c
+          grep -Fq 'int joined=id_fence_share(' devices/pvg_metal.m
+          grep -Fq 'MIDIInputPortCreateWithProtocol' ios/Henge/Native/USBMIDIBridge.m
+          grep -Fq 'case 0x122c: v = p->monitor_mode ? 2 : 1;' devices/pvg_lite.c
           grep -Fq 'update_cpu(g, target_of(g, intid));' devices/gicv3.c
           grep -Fq 'gpu_completes = [r synchronize:args length:n channel:ch stamp:cmd[2]];' devices/pvg_metal.m
           grep -Fq 'hv_pvg_probe_sync(r->lite' devices/pvg_metal.m
@@ -972,6 +998,17 @@ jobs:
           make -s -j3 build/test_devices
           build/test_devices
           echo "PASS ARM64 device checks"
+      - name: Check MIDI, routing, wait order and invalidations
+        working-directory: Checked
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          python3 tests/accessory_probe.py build/devices-under-test.inc
+          xcrun clang -std=c11 -O2 -Idevices -Ibuild tests/test_accessory.c -o build/test_accessory
+          HV_HZ=120 build/test_accessory
+          make -s -j3 test-input-delivery test-display-routing
+          xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios17.0 -fblocks -fobjc-arc -Idevices -Icore -Ihost ios/Henge/Native/USBMIDIBridge.m
+          echo "PASS 285 USB controller, extended display routing, timing and Apple SDK"
       - name: Set up XcodeGen and build tools
         run: |
           set -euo pipefail
@@ -1030,11 +1067,16 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 284
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 285
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
-          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 284
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 285
+          test "$(plutil -extract IDreamAccessoryPatch raw "$APP/Info.plist")" = 0040a73ab6332cc6bd8d5d15cd3f88a0f42e27d8ec284467409472ad6d8c3182
+          test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$APP/Info.plist")" = true
+          xcrun otool -L "$APP/Henge" > "$RUNNER_TEMP/linked-libraries"
+          grep -Fq 'CoreMIDI.framework/CoreMIDI' "$RUNNER_TEMP/linked-libraries"
+          echo "PASS 285 device package, CoreMIDI, monitor scene and source identity"
           test "$(plutil -extract IDreamGraphicsPatch raw "$APP/Info.plist")" = 7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1

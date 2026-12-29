@@ -1,0 +1,2419 @@
+diff --git a/core/machine.h b/core/machine.h
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -168,6 +168,10 @@
+     uint64_t used;       /* for replacing the least recently saved */
+     uint16_t *slot;      /* slot << 2 | table, as user_fills */
+     HvTlbEntry *ent;
++    /* Owner-published summary of the pages stored at a switch. A set bit
++       is only a hint. No tag can be added while the stash is saved. */
++    uint32_t indexed;
++    uint64_t pages[32];
+ } HvTlbStash;
+ 
+ typedef struct HvPerCpu {
+diff --git a/core/mmu.c b/core/mmu.c
+--- a/core/mmu.c
++++ b/core/mmu.c
+@@ -1089,6 +1089,41 @@
+     }
+ }
+ 
++/* An invalidation normally inspects every entry on every matching CPU.
++   At the existing walk_seq-protected switch, collect page numbers modulo
++   2048. A zero bit rules out all tags, including aliases with a top byte.
++   Never remove bits on an invalidation. A collision, range too large, or
++   unpublished index always goes through the original complete tag checks.
++   The enclosing walk_seq validation still handles a concurrent switch. */
++static inline void id_index_page(uint64_t *bits, uint64_t tag) {
++    unsigned i = (unsigned)(tag >> HV_TLB_PAGE_BITS) & 2047u;
++    bits[i >> 6] |= 1ull << (i & 63);
++}
++static inline void id_publish_pages(HvTlbStash *s, const uint64_t *bits, uint32_t count) {
++    if (count >= 16) {
++        for (unsigned i = 0; i < 32; ++i)
++            __atomic_store_n(&s->pages[i], bits[i], __ATOMIC_RELAXED);
++        __atomic_store_n(&s->indexed, count, __ATOMIC_RELEASE);
++    }
++    __atomic_store_n(&s->n, count, __ATOMIC_RELEASE);
++}
++static inline int id_may_contain(HvTlbStash *s, uint32_t n, uint64_t va, uint64_t pages) {
++    if (n < 16 || !pages || pages > 128 ||
++        __atomic_load_n(&s->indexed, __ATOMIC_ACQUIRE) != n) return 1;
++    unsigned i = (unsigned)(va >> HV_TLB_PAGE_BITS) & 2047u;
++    if (pages == 1)
++        return (__atomic_load_n(&s->pages[i >> 6], __ATOMIC_RELAXED) >> (i & 63)) & 1;
++    do {
++        unsigned off = i & 63;
++        unsigned take = pages < 64u - off ? (unsigned)pages : 64u - off;
++        uint64_t mask = (~0ull >> (64 - take)) << off;
++        if (__atomic_load_n(&s->pages[i >> 6], __ATOMIC_RELAXED) & mask) return 1;
++        pages -= take;
++        i = (i + take) & 2047u;
++    } while (pages);
++    return 0;
++}
++
+ /* Forget the stashed entries for va's page in address space asid (-1: all). Other CPUs do this to
+    the target's stashes too, under the same walk_seq check as stash_drop; they only ever write tags
+    (never an addend), so a restore racing it reads each entry whole or with a tag gone. */
+@@ -1098,8 +1133,9 @@
+         HvTlbStash *s = &p->stash[i];
+         uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
+         if (!t || (asid >= 0 && (int)(t >> 48) != asid)) continue;
+-        uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
++        uint32_t n = __atomic_load_n(&s->n, __ATOMIC_ACQUIRE);
+         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
++        if (!id_may_contain(s, n, va, 1)) continue;
+         for (uint32_t k = 0; k < n; k++) {
+             HvTlbEntry *e = &s->ent[k];
+             uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
+@@ -1121,8 +1157,9 @@
+         HvTlbStash *s = &p->stash[i];
+         uint64_t t = __atomic_load_n(&s->ttbr0, __ATOMIC_SEQ_CST);
+         if (!t || (asid >= 0 && (int)(t >> 48) != asid)) continue;
+-        uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
++        uint32_t n = __atomic_load_n(&s->n, __ATOMIC_ACQUIRE);
+         if (n > HV_STASH_CAP) n = HV_STASH_CAP;
++        if (!id_may_contain(s, n, va, npages)) continue;
+         for (uint32_t k = 0; k < n; k++) {
+             HvTlbEntry *e = &s->ent[k];
+             uint64_t rt = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wt = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED),
+@@ -1141,11 +1178,13 @@
+     if (cpu->pc_state) stash_drop(cpu->pc_state, asid);
+ }
+ 
+-static int user_entry(const HvTlbEntry *e) {
++static inline int id_user_page(const HvTlbEntry *e, uint64_t *page) {
+     if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) return 0;
+     uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
++    if (page) *page = tag;
+     return !((tag >> 55) & 1);
+ }
++static int user_entry(const HvTlbEntry *e) { return id_user_page(e, NULL); }
+ 
+ static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {
+     for (int i = 0; i < m->nram; i++)
+@@ -1247,18 +1286,23 @@
+             for (int i = 1; i < HV_STASHES; i++)
+                 if (p->stash[i].used < s->used) s = &p->stash[i];
+         }
++        __atomic_store_n(&s->indexed, 0, __ATOMIC_RELEASE);
+         __atomic_store_n(&s->ttbr0, old, __ATOMIC_SEQ_CST);
+         s->saved_gen = __atomic_load_n(&s->gen, __ATOMIC_SEQ_CST);
+         s->used = ++p->stash_clock;
+         if (m->stats_interval) m->stats.stash_saves++;
+     }
+     uint32_t k = 0;
++    uint64_t bits[32];
++    if (s && n >= 16) memset(bits, 0, sizeof bits);
+     if (n <= HV_USER_FILLS) {
+         for (uint32_t i = 0; i < n; i++) {
+             uint16_t code = cpu->user_fills[i];
+             HvTlbEntry *e = &cpu->tlb[0] + code;
+-            if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
++            uint64_t tag;
++            if (!id_user_page(e, &tag)) continue; /* it may be a kernel page now */
+             if (s) {
++                if (n >= 16) id_index_page(bits, tag);
+                 s->slot[k] = code;
+                 s->ent[k++] = *e;
+             }
+@@ -1269,7 +1313,7 @@
+             for (int t = 0; t < 3; t++)
+                 if (user_entry(hv_tlb_ent(cpu, i, t))) memset(hv_tlb_ent(cpu, i, t), 0x80, sizeof(HvTlbEntry));
+     }
+-    if (s) s->n = k;
++    if (s) id_publish_pages(s, bits, k);
+ 
+     for (int i = 0; i < HV_STASHES; i++) {
+         HvTlbStash *r = &p->stash[i];
+diff --git a/devices/idream_fence.h b/devices/idream_fence.h
+new file mode 100644
+--- /dev/null
++++ b/devices/idream_fence.h
+@@ -0,0 +1,50 @@
++#ifndef IDREAM_FENCE_H
++#define IDREAM_FENCE_H
++#include <stdint.h>
++#include <string.h>
++
++/* A completed Metal buffer already orders the work committed before it.
++   Attach a bounded number of wait-only stamps to its completion. Access to
++   this structure is serialized. Never call back into the VM under that lock. */
++enum { ID_FENCE_LANES=64, ID_FENCE_LIMIT=32 };
++typedef struct { uint32_t channel, stamp; } IDStamp;
++typedef struct {
++    uint64_t screen, monitor;
++    unsigned active, count;
++    IDStamp after[ID_FENCE_LIMIT];
++} IDFenceLane;
++typedef struct {
++    unsigned next;
++    IDFenceLane *tail;
++    IDFenceLane lanes[ID_FENCE_LANES];
++} IDFenceBook;
++
++static inline IDFenceLane *id_fence_open(IDFenceBook *b, uint64_t screen, uint64_t monitor) {
++    IDFenceLane *slot=&b->lanes[b->next++ % ID_FENCE_LANES];
++    b->tail=NULL;
++    /* A presenter in the act of committing makes ordering ambiguous. */
++    if (slot->active || ((screen|monitor)&1)) return NULL;
++    slot->active=1;
++    slot->screen=screen;
++    slot->monitor=monitor;
++    slot->count=0;
++    return b->tail=slot;
++}
++static inline int id_fence_share(IDFenceBook *b, uint64_t screen, uint64_t monitor,
++                                 uint32_t channel, uint32_t stamp) {
++    IDFenceLane *slot=b->tail;
++    if (!slot || !slot->active || slot->count>=ID_FENCE_LIMIT ||
++        screen!=slot->screen || monitor!=slot->monitor) return 0;
++    IDStamp entry={channel,stamp};
++    slot->after[slot->count++]=entry;
++    return 1;
++}
++static inline unsigned id_fence_close(IDFenceBook *b, IDFenceLane *slot, IDStamp *out) {
++    if (!slot) return 0;
++    if (slot==b->tail) b->tail=NULL;
++    unsigned n=slot->count;
++    if (n) memcpy(out,slot->after,n*sizeof *out);
++    slot->active=0;
++    return n;
++}
++#endif
+diff --git a/devices/idream_midi.h b/devices/idream_midi.h
+new file mode 100644
+--- /dev/null
++++ b/devices/idream_midi.h
+@@ -0,0 +1,88 @@
++#ifndef IDREAM_MIDI_H
++#define IDREAM_MIDI_H
++#include <stdint.h>
++#include <string.h>
++
++/* One virtual cable. Messages are serialized as bytes, independent of host endian. */
++typedef struct { uint8_t cin, status, data1, data2; } IDMidiEvent;
++enum { ID_MIDI_CAPACITY = 1024 };
++typedef struct {
++    IDMidiEvent events[ID_MIDI_CAPACITY];
++    unsigned head, count;
++    unsigned overflow;
++} IDMidiQueue;
++typedef struct { uint8_t data[3], used, active; } IDMidiSysex;
++
++static inline void id_midi_panic(IDMidiQueue *q) {
++    q->count = q->head = 0;
++    for (int i=0;i<16;i++) {
++        const uint8_t ch = (uint8_t)(0xb0+i);
++        q->events[q->count++] = (IDMidiEvent){11,ch,64,0};  /* pedal */
++        q->events[q->count++] = (IDMidiEvent){11,ch,120,0}; /* all sound off */
++        q->events[q->count++] = (IDMidiEvent){11,ch,123,0}; /* all notes off */
++    }
++}
++static inline void id_midi_push(IDMidiQueue *q, IDMidiEvent ev) {
++    if (q->count == ID_MIDI_CAPACITY) {
++        ++q->overflow;
++        id_midi_panic(q);
++    }
++    q->events[(q->head + q->count++) % ID_MIDI_CAPACITY] = ev;
++}
++static inline unsigned id_midi_take(IDMidiQueue *q, IDMidiEvent *events, unsigned limit) {
++    unsigned n = limit < q->count ? limit : q->count;
++    for (unsigned i=0;i<n;i++) events[i]=q->events[(q->head+i)%ID_MIDI_CAPACITY];
++    q->head=(q->head+n)%ID_MIDI_CAPACITY;
++    q->count-=n;
++    return n;
++}
++static inline unsigned id_midi_usb(IDMidiQueue *q, IDMidiEvent *events, unsigned bytes) {
++    /* End a longer host read with a short packet. Never split an event. */
++    return id_midi_take(q,events,bytes>64 ? 15 : bytes/4)*4;
++}
++
++/* CoreMIDI supplies MIDI 1.0 UMP words in host order. Skip complete unsupported
++   types (including their continuation words), even in mixed lists. */
++static inline unsigned id_midi_words(uint32_t word) {
++    static const uint8_t sizes[16] = {1,1,1,2,2,4,1,1,2,2,2,3,3,4,4,4};
++    return sizes[word>>28];
++}
++static inline void id_midi_ump(IDMidiQueue *q, IDMidiSysex *sx, const uint32_t *words, unsigned count) {
++    for (unsigned i=0;i<count;) {
++        const uint32_t w = words[i];
++        unsigned n = id_midi_words(w);
++        if (n>count-i) { sx->active=0; break; }
++        uint8_t status=(w>>16)&255, a=(w>>8)&127, b=w&127;
++        if (w>>28 == 2 && status>=128 && status<240) {
++            uint8_t cin=status>>4;
++            id_midi_push(q,(IDMidiEvent){cin,status,a,(cin==12 || cin==13) ? 0 : b});
++        } else if (w>>28 == 1) {
++            if (status>=248) id_midi_push(q,(IDMidiEvent){15,status,0,0});
++            else if (status==241 || status==243) id_midi_push(q,(IDMidiEvent){2,status,a,0});
++            else if (status==242) id_midi_push(q,(IDMidiEvent){3,status,a,b});
++            else if (status==246) id_midi_push(q,(IDMidiEvent){5,status,0,0});
++        } else if (w>>28 == 3) {
++            unsigned form=status>>4,len=status&15;
++            if (form>3 || len>6) { sx->active=0; i+=n; continue; }
++            if (form<2) { sx->used=1; sx->data[0]=240; sx->active=1; }
++            if (sx->active) {
++                uint32_t v=words[i+1];
++                for (unsigned j=0;j<len;j++) {
++                    sx->data[sx->used++]=j<2 ? (j==0?a:b) : (v>>(8*(5-j)))&127;
++                    if (sx->used==3) {
++                        id_midi_push(q,(IDMidiEvent){4,sx->data[0],sx->data[1],sx->data[2]});
++                        sx->used=0;
++                    }
++                }
++                if (form==0 || form==3) {
++                    sx->data[sx->used++]=247;
++                    id_midi_push(q,(IDMidiEvent){4+sx->used,sx->data[0],
++                        sx->used>=2?sx->data[1]:0,sx->used==3?sx->data[2]:0});
++                    sx->active=0;
++                }
++            }
++        }
++        i+=n;
++    }
++}
++#endif
+diff --git a/devices/pvg_lite.c b/devices/pvg_lite.c
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -72,6 +72,9 @@
+     int root_pending, iosfc_pending;
+     uint64_t display_pa;
+     uint64_t swaps;
++    uint64_t monitor_pa, monitor_swaps;
++    int monitor_mode, monitor_status;
++    CFTypeRef monitor;
+     /* The last stamp handed to the worker per channel, and who is being drained. */
+     uint32_t submitted[MAX_CHANNELS];
+     uint32_t draining;
+@@ -91,7 +94,7 @@
+     _Atomic(HvPvgMetal *) metal; /* release-published after the cached layer is applied */
+     int metal_tried;
+     /* Host-only cumulative counters. The serialized PVG state is separate. */
+-    uint64_t probe_since, probe[9];
++    uint64_t probe_since, probe[10];
+     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
+ };
+ 
+@@ -175,15 +178,39 @@
+     display_h = height;
+ }
+ 
+-static void display_set_page(HvPvgLite *p, uint64_t pa) {
++/* Main display follows the Mac configuration. A second display is an
++   explicit boot choice; no device is added to an existing session. */
++static int monitor_mode;
++void hv_pvg_lite_monitor_mode(int mode) {
++    monitor_mode=(mode>=1 && mode<=4)?mode:0;
++}
++int hv_pvg_lite_monitor_enabled(HvPvgLite *p) { return p && p->monitor_mode!=0; }
++int hv_pvg_lite_monitor_mode_active(HvPvgLite *p) { return p ? p->monitor_mode : -1; }
++int hv_pvg_lite_monitor_status(HvPvgLite *p) {
++    return p ? __atomic_load_n(&p->monitor_status,__ATOMIC_ACQUIRE) : 0;
++}
++static uint8_t *pipe_page(HvPvgLite *p, uint32_t id) {
++    if (id>1 || (id && !p->monitor_mode)) return NULL;
++    uint64_t pa=__atomic_load_n(id ? &p->monitor_pa : &p->display_pa,__ATOMIC_ACQUIRE);
++    return pa ? hv_phys_ptr(p->m,pa,0x4000) : NULL;
++}
++uint8_t *hv_pvg_lite_monitor_page(HvPvgLite *p) { return pipe_page(p,1); }
++static void display_set_page(HvPvgLite *p, uint32_t id, uint64_t pa) {
++    if (id>1 || (id && !p->monitor_mode) || !pa) return;
+     uint8_t *d = hv_phys_ptr(p->m, pa, 0x4000);
+-    if (!d) return;
+-    p->display_pa = pa;
++    if (!d || (p->monitor_mode && d==pipe_page(p,1-id))) return;
++    uint32_t width=display_w, height=display_h;
++    if (id) {
++        width=p->monitor_mode==3?3840:(p->monitor_mode==2?2560:1920);
++        height=width*9/16;
++    }
++    *(uint16_t *)(d+0x12)=(uint16_t)id; /* shared state must identify this pipe */
+ #define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
+ #define PUTF(off, v) (*(float *)(d + (off)) = (v))
+     PUT32(0x00, 1);
+     uint32_t width_mm = 400, height_mm = 400 * display_h / display_w; /* the same pixel density at any shape */
+-    if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
++    if (id) width_mm=530, height_mm=298;
++    else if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
+     PUT32(0x14, height_mm << 16 | width_mm);
+     PUT32(0x18, 0x01000100);
+     PUT32(0x1c, 0x400);
+@@ -191,10 +218,11 @@
+     PUTF(0x24, (float)width_mm);
+     PUTF(0x28, (float)height_mm);
+     PUT32(0x208, 1); /* one mode: */
+-    PUT32(0x210, display_h << 16 | display_w);
++    PUT32(0x210, height << 16 | width);
+     {   /* m4 fork: 120 Hz on ProMotion (HV_HZ), so WindowServer animates at the panel's rate */
+         const char *hz = getenv("HV_HZ");
+         uint32_t r = hz && atoi(hz) > 0 ? (uint32_t)atoi(hz) : 60;
++        if (id) r=p->monitor_mode==4?120:60;
+         PUT32(0x214, r << 16);
+     }
+     PUTF(0xa10, 1.0f); /* identity colour matrix */
+@@ -205,22 +233,31 @@
+     d[0xfa9] = 1;    /* ack pending */
+     PUT32(0xfc0, 1); /* state: told the guest, waiting for the ack */
+     __atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE); /* mode change: read when the guest sets its mask */
++    __atomic_store_n(id ? &p->monitor_pa : &p->display_pa,pa,__ATOMIC_RELEASE);
++    if (id) __atomic_store_n(&p->monitor_status,1,__ATOMIC_RELEASE);
+ #undef PUT32
+ #undef PUTF
+ }
+ 
+-static void display_ack(HvPvgLite *p, uint32_t seq) {
+-    uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
++static void display_ack(HvPvgLite *p, uint32_t id, uint32_t seq) {
++    uint8_t *d=pipe_page(p,id);
+     if (!d) return;
+     *(uint32_t *)(d + 0xfbc) = seq;
+     d[0xfa9] = 0;
+     *(uint32_t *)(d + 0xfc0) = 2;
++    if (id) __atomic_store_n(&p->monitor_status,2,__ATOMIC_RELEASE);
+ }
+ 
+ static int task_read(HvPvgLite *p, uint32_t task, uint64_t off, void *to, uint32_t n);
+-static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
+-    uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
++static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args, uint32_t n) {
++    uint32_t id=args[0];
++    uint8_t *d=pipe_page(p,id);
+     if (!d) return;
++    uint32_t short_args[10]={0};
++    if (n<40) {
++        memcpy(short_args,args,n);
++        args=short_args;
++    }
+     memcpy(d + 0xf80, args + 4, 16); /* gamma table offset, length */
+     memcpy(d + 0xf90, args + 8, 8);  /* gamma entries, sum */
+     if (p->log || getenv("HV_COLOR_PROBE")) { /* m4 fork: say what the gamma table is whenever it changes (colour is washed out without it) */
+@@ -268,8 +305,10 @@
+             fprintf(stderr, "\n");
+         }
+     }
+-    p->swaps++;
+-    *(uint32_t *)(d + 0xf98) = (uint32_t)p->swaps;
++    uint64_t serial=id ? ++p->monitor_swaps : ++p->swaps;
++    *(uint32_t *)(d + 0xf98) = (uint32_t)serial;
++    if (id && hv_pvg_lite_monitor_status(p)!=3)
++        __atomic_store_n(&p->monitor_status,3,__ATOMIC_RELEASE);
+     *(uint32_t *)(d + 0xfb0) = (uint32_t)mapping;
+     __atomic_fetch_or((uint32_t *)(d + 0x100), 2, __ATOMIC_RELEASE);
+     if (p->log) fprintf(stderr, "hengevm: pvg-lite: swap %llu: mapping %llu\n", (unsigned long long)p->swaps, (unsigned long long)mapping);
+@@ -425,6 +464,12 @@
+ void hv_pvg_probe_fence(HvPvgLite *p) {
+     if (p && __atomic_load_n(&p->probe_since, __ATOMIC_RELAXED)) probe_add(p, 3, 1);
+ }
++void hv_pvg_probe_shared(HvPvgLite *p) {
++    if (p && __atomic_load_n(&p->probe_since,__ATOMIC_RELAXED)) probe_add(p,9,1);
++}
++uint64_t hv_pvg_probe_shared_count(HvPvgLite *p) {
++    return p ? __atomic_load_n(&p->probe[9],__ATOMIC_RELAXED) : 0;
++}
+ void hv_pvg_probe_sync(HvPvgLite *p, int pending) {
+     if (!p || !__atomic_load_n(&p->probe_since, __ATOMIC_RELAXED)) return;
+     probe_add(p, 7, 1);
+@@ -463,6 +508,18 @@
+     p->layer_set = 1;
+     HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
+     if (metal) hv_pvg_metal_set_layer(metal, layer);
++    os_unfair_lock_unlock(&p->layer_lock);
++    if (previous) CFRelease(previous);
++}
++
++void hv_pvg_lite_set_monitor(HvPvgLite *p, void *layer) {
++    if (!p) return;
++    CFTypeRef retained = layer ? CFRetain(layer) : NULL;
++    os_unfair_lock_lock(&p->layer_lock);
++    CFTypeRef previous = p->monitor;
++    p->monitor = retained;
++    HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
++    if (metal) hv_pvg_metal_set_monitor(metal, layer);
+     os_unfair_lock_unlock(&p->layer_lock);
+     if (previous) CFRelease(previous);
+ }
+@@ -625,9 +682,9 @@
+     if (op != 1 && op != 2 && op != 8) return;
+     memset(args, 0, sizeof args);
+     ring_read(p, table, size, rd + 12 + skip, args, n);
+-    if (op == 1) display_set_page(p, (uint64_t)args[1] << 14);
+-    else if (op == 2) display_ack(p, args[1]);
+-    else display_swap(p, (uint64_t)args[3] << 32 | args[2], args);
++    if (op == 1) display_set_page(p, args[0], (uint64_t)args[1] << 14);
++    else if (op == 2) display_ack(p, args[0], args[1]);
++    else display_swap(p, (uint64_t)args[3] << 32 | args[2], args, n);
+ }
+ 
+ /* The mapper's table: a u32 per 16 KB of descriptors, physical address >> 12 with bit 0 meaning present. */
+@@ -642,16 +699,16 @@
+ }
+ 
+ uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) {
+-    return p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
++    return pipe_page(p,0);
+ }
+ 
+ void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
+     uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8;
+     uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
+     const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+-    if (op == 1 && n >= 8) display_set_page(p, (uint64_t)args[1] << 14);
+-    else if (op == 2 && n >= 8) display_ack(p, args[1]);
+-    else if (op == 8 && n >= 16) display_swap(p, (uint64_t)args[3] << 32 | args[2], args);
++    if (op == 1 && n >= 8) display_set_page(p, args[0], (uint64_t)args[1] << 14);
++    else if (op == 2 && n >= 8) display_ack(p, args[0], args[1]);
++    else if (op == 8 && n >= 16) display_swap(p, (uint64_t)args[3] << 32 | args[2], args, n);
+ }
+ 
+ /* The Metal side, made the first time the guest's GPU work needs it. */
+@@ -661,6 +718,7 @@
+         p->metal_tried = 1;
+         HvPvgMetal *metal = getenv("HV_PVG_NO_METAL") ? NULL : hv_pvg_metal_create(p);
+         if (metal && p->layer_set) hv_pvg_metal_set_layer(metal, (void *)p->layer);
++        if (metal && p->monitor_mode) hv_pvg_metal_set_monitor(metal,(void *)p->monitor);
+         atomic_store_explicit(&p->metal, metal, memory_order_release);
+     }
+     os_unfair_lock_unlock(&p->layer_lock);
+@@ -806,7 +864,7 @@
+     case 0x1018:
+         v = __atomic_exchange_n(&p->status, 0, __ATOMIC_ACQ_REL);
+         break;
+-    case 0x122c: v = 1; break;
++    case 0x122c: v = p->monitor_mode ? 2 : 1; break;
+     default:
+         if (off >= 0x1000 && off < 0x2000) v = p->regs[(off - 0x1000) / 4];
+         break;
+@@ -849,6 +907,7 @@
+ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
+     HvPvgLite *p = calloc(1, sizeof *p);
+     p->layer_lock = OS_UNFAIR_LOCK_INIT;
++    p->monitor_mode=monitor_mode;
+     atomic_init(&p->metal, NULL);
+     p->m = m;
+     p->gic = gic;
+@@ -865,6 +924,7 @@
+     if (!p) return;
+     hv_pvg_metal_destroy(atomic_exchange(&p->metal, NULL));
+     if (p->layer) CFRelease(p->layer);
++    if (p->monitor) CFRelease(p->monitor);
+     free(p);
+ }
+ 
+@@ -876,6 +936,8 @@
+     uint32_t root_rp, status, chan_pending, draining, stamps_pending;
+     int root_pending, iosfc_pending, old_driver;
+     uint64_t display_pa, swaps;
++    uint64_t monitor_pa, monitor_swaps;
++    int monitor_mode, monitor_status;
+     uint32_t submitted[MAX_CHANNELS], barrier_waits[MAX_CHANNELS];
+     uint32_t task_root[512];
+     uint64_t task_objects[512], task_placement[512];
+@@ -891,6 +953,8 @@
+     s->draining = p->draining, s->stamps_pending = p->stamps_pending;
+     s->root_pending = p->root_pending, s->iosfc_pending = p->iosfc_pending, s->old_driver = p->old_driver;
+     s->display_pa = p->display_pa, s->swaps = p->swaps;
++    s->monitor_pa=p->monitor_pa; s->monitor_swaps=p->monitor_swaps;
++    s->monitor_mode=p->monitor_mode; s->monitor_status=p->monitor_status;
+     memcpy(s->submitted, p->submitted, sizeof s->submitted);
+     memcpy(s->barrier_waits, p->barrier_waits, sizeof s->barrier_waits);
+     memcpy(s->task_root, p->task_root, sizeof s->task_root);
+@@ -902,6 +966,11 @@
+ int hv_pvg_lite_set_state(HvPvgLite *p, const void *in, size_t len) {
+     if (len != sizeof(PvgState)) return -1;
+     const PvgState *s = in;
++    if (s->monitor_mode<0 || s->monitor_mode>4 || s->monitor_status<0 || s->monitor_status>3 ||
++        (s->monitor_pa && (!s->monitor_mode || s->monitor_pa==s->display_pa ||
++         (s->monitor_pa&0x3fff) || !hv_phys_ptr(p->m,s->monitor_pa,0x4000)))) return -1;
++    p->monitor_pa=s->monitor_pa; p->monitor_swaps=s->monitor_swaps;
++    p->monitor_mode=s->monitor_mode; p->monitor_status=s->monitor_status;
+     memcpy(p->regs, s->regs, sizeof s->regs);
+     memcpy(p->io_regs, s->io_regs, sizeof s->io_regs);
+     p->root_rp = s->root_rp, p->status = s->status, p->chan_pending = s->chan_pending;
+diff --git a/devices/pvg_lite.h b/devices/pvg_lite.h
+--- a/devices/pvg_lite.h
++++ b/devices/pvg_lite.h
+@@ -39,12 +39,20 @@
+ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping);
+ void hv_pvg_metal_cursor_moved(HvPvgMetal *m);
+ void hv_pvg_metal_set_cursor_style(HvPvgMetal *m, int scale, int sharp);
++void hv_pvg_metal_share_waits(int on);
+ void hv_pvg_lite_set_cursor_style(HvPvgLite *p, int scale, int sharp);
+ /* Frames go to this CAMetalLayer from now on, drawn by the GPU. Any thread. */
+ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer);
+ uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m);
+ void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, uint32_t *out);
+ int hv_pvg_lite_pages_match(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, const uint32_t *saved);
++void hv_pvg_lite_monitor_mode(int mode);
++int hv_pvg_lite_monitor_enabled(HvPvgLite *p);
++int hv_pvg_lite_monitor_status(HvPvgLite *p);
++int hv_pvg_lite_monitor_mode_active(HvPvgLite *p);
++uint8_t *hv_pvg_lite_monitor_page(HvPvgLite *p);
++void hv_pvg_lite_set_monitor(HvPvgLite *p, void *layer);
++void hv_pvg_metal_set_monitor(HvPvgMetal *m, void *layer);
+ void hv_pvg_lite_set_layer(HvPvgLite *p, void *layer);
+ uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p);
+ void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]);
+@@ -55,6 +63,8 @@
+ uint64_t hv_pvg_probe_start(HvPvgLite *p);
+ void hv_pvg_probe_done(HvPvgLite *p, uint64_t start);
+ void hv_pvg_probe_fence(HvPvgLite *p);
++void hv_pvg_probe_shared(HvPvgLite *p);
++uint64_t hv_pvg_probe_shared_count(HvPvgLite *p);
+ void hv_pvg_probe_sync(HvPvgLite *p, int pending);
+ void hv_pvg_probe_sample(HvPvgLite *p, uint64_t out[9], int enable);
+ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
+diff --git a/devices/pvg_metal.m b/devices/pvg_metal.m
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -143,6 +143,9 @@
+ #include <string.h>
+ 
+ #include "pvg_lite.h"
++#include "idream_fence.h"
++static _Atomic int share_waits=1;
++void hv_pvg_metal_share_waits(int on) { atomic_store(&share_waits,!!on); }
+ #include "pvg_page_runs.h"
+ #include "pvg_command_copy.h"
+ #define HV_PVG_DEFINE_OBJECT_TABLE
+@@ -369,6 +372,12 @@
+ 
+ @interface HvReplay : NSObject {
+ @public
++    /* Only the primary owns the replay resources. Each output has its own
++       presentation state, queue, cursor plane and drawable generation. */
++    HvReplay *otherDisplay;
++    __weak HvReplay *surfaceOwner;
++    BOOL secondary;
++
+     HvPvgLite *lite;
+     id<MTLDevice> device;
+     id<MTLCommandQueue> queue;
+@@ -388,6 +397,9 @@
+     /* Work the GPU has not finished. Stamps are given back in the order they came: the
+        GPU's completion handlers run in the order of commit. */
+     _Atomic int inflight;
++    _Atomic uint64_t presenting_epoch;
++    os_unfair_lock completion_lock;
++    IDFenceBook stamps;
+     _Atomic int stopping;
+     dispatch_group_t completions;
+     id<MTLCommandBuffer> last_cb;
+@@ -2426,6 +2438,10 @@
+     atomic_fetch_add(&inflight, 1);
+     dispatch_group_enter(completions);
+     const uint64_t probe_start = hv_pvg_probe_start(l);
++    os_unfair_lock_lock(&completion_lock);
++    IDFenceLane *batch=id_fence_open(&stamps,atomic_load(&presenting_epoch),
++        otherDisplay ? atomic_load(&otherDisplay->presenting_epoch) : 0);
++    os_unfair_lock_unlock(&completion_lock);
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+         if (probe_start) hv_pvg_probe_done(l, probe_start);
+         /* Read timestamps after completion, with no additional GPU waits. */
+@@ -2438,6 +2454,14 @@
+         }
+         for (NSArray *pair in readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
+         if (complete) hv_pvg_lite_complete(l, ch, stamp);
++        if (batch) {
++            IDStamp following[ID_FENCE_LIMIT];
++            os_unfair_lock_lock(&self->completion_lock);
++            unsigned count=id_fence_close(&self->stamps,batch,following);
++            os_unfair_lock_unlock(&self->completion_lock);
++            for (unsigned i=0;i<count;i++)
++                hv_pvg_lite_complete(l,following[i].channel,following[i].stamp);
++        }
+         atomic_fetch_sub(&self->inflight, 1);
+         dispatch_group_leave(self->completions);
+     }];
+@@ -2451,6 +2475,17 @@
+     if (atomic_load(&inflight) == 0) {
+         hv_pvg_lite_complete(lite, ch, stamp);
+         return;
++    }
++    /* Only this worker submits guest work. Readbacks and the original stamp
++       finish first, then every waiting stamp in order. The presenter shares
++       the queue and can submit independently, so retain a real fence whenever
++       either output may have added work since the most recent guest buffer. */
++    if (atomic_load_explicit(&share_waits,memory_order_relaxed)) {
++        os_unfair_lock_lock(&completion_lock);
++        int joined=id_fence_share(&stamps,atomic_load(&presenting_epoch),
++            otherDisplay ? atomic_load(&otherDisplay->presenting_epoch) : 0,ch,stamp);
++        os_unfair_lock_unlock(&completion_lock);
++        if (joined) { hv_pvg_probe_shared(lite); return; }
+     }
+     hv_pvg_probe_fence(lite);
+     [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES];
+@@ -2682,7 +2717,7 @@
+     uint32_t w = frame_w, h = frame_h;
+     for (int y = drawn_y; y < drawn_y + drawn_h; y++) memcpy(frame + (size_t)y * w * 4 + (size_t)drawn_x * 4, base + (size_t)y * w * 4 + (size_t)drawn_x * 4, (size_t)drawn_w * 4);
+     drawn_w = drawn_h = 0;
+-    const uint8_t *page = hv_pvg_lite_display_page(lite);
++    const uint8_t *page = (secondary ? hv_pvg_lite_monitor_page(lite) : hv_pvg_lite_display_page(lite));
+     if (!page || !cursor || !(cursor_shown || page[0xe04])) return;
+     uint32_t where = __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE);
+     if (getenv("HV_PVG_CURSOR_LOG")) {
+@@ -2805,7 +2840,9 @@
+ }
+ 
+ - (void)showOnLayer:(uint64_t)mapping {
+-    HvObject *surface = hv_pvg_lite_old_driver(lite) ? [self currentSurface:mapping] : (surfaces[@(mapping)] ?: [self newSurface:mapping]); /* not met yet: a resumed machine's screen */
++    HvReplay *owner=secondary ? surfaceOwner : self;
++    if (!owner) return;
++    HvObject *surface = hv_pvg_lite_old_driver(lite) ? [owner currentSurface:mapping] : (owner->surfaces[@(mapping)] ?: [owner newSurface:mapping]); /* also after resume */
+     if (!surface) { [self complain:[NSString stringWithFormat:@"swap to unknown surface %llu", mapping]]; return; }
+     on_screen = mapping;
+     BOOL half = surface->fourcc == 'RGhA';
+@@ -2850,7 +2887,7 @@
+ - (void)screenChanged {
+     os_unfair_lock_lock(&screen_lock);
+     BOOL before = plane_active;
+-    const uint8_t *page = pointer_plane ? hv_pvg_lite_display_page(lite) : NULL;
++    const uint8_t *page = pointer_plane ? (secondary ? hv_pvg_lite_monitor_page(lite) : hv_pvg_lite_display_page(lite)) : NULL;
+     uint32_t xy = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : UINT32_MAX;
+     uint8_t flag = page ? __atomic_load_n(page + 0xe04, __ATOMIC_ACQUIRE) : 0;
+     BOOL separate = [self updatePointerLocked:xy flag:flag];
+@@ -2895,7 +2932,7 @@
+         double wait_start = now_seconds();
+         id<CAMetalDrawable> drawable = [target nextDrawable]; /* the wait is here */
+         double wait_elapsed = now_seconds() - wait_start;
+-        if (wait_elapsed > 0)
++        if (!secondary && wait_elapsed > 0)
+             atomic_fetch_add_explicit(&drawable_wait_us, (uint64_t)(wait_elapsed * 1e6), memory_order_relaxed);
+         if (!drawable) {
+             os_unfair_lock_lock(&screen_lock);
+@@ -2933,7 +2970,7 @@
+         os_unfair_lock_lock(&screen_lock);
+         tex = screen_tex, half = screen_half, ctex = cursor_tex, shown = cursor_shown;
+         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
+-        const uint8_t *cursor_page = hv_pvg_lite_display_page(lite);
++        const uint8_t *cursor_page = (secondary ? hv_pvg_lite_monitor_page(lite) : hv_pvg_lite_display_page(lite));
+         uint32_t cursor_xy = cursor_page ? __atomic_load_n((const uint32_t *)(cursor_page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
+         uint8_t cursor_flag = cursor_page ? __atomic_load_n(cursor_page + 0xe04, __ATOMIC_ACQUIRE) : 0;
+         BOOL same_target = layer_generation == generation && layer == target;
+@@ -3010,7 +3047,7 @@
+         // returned must not be followed by a commit to its old target.
+         os_unfair_lock_lock(&screen_lock);
+         if (layer_generation == generation && layer == target && plane_active == separate) {
+-            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++            if (!secondary) [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+                 double time = shown.presentedTime;
+                 if (time > 0) {
+                     atomic_fetch_add_explicit(&hv_shown,1,memory_order_relaxed);
+@@ -3018,7 +3055,9 @@
+                 }
+             }];
+             [cb presentDrawable:drawable];
++            atomic_fetch_add(&presenting_epoch,1);
+             [cb commit];
++            atomic_fetch_add(&presenting_epoch,1);
+             gpu_frames++;
+         } else {
+             screen_dirty = YES;
+@@ -3037,6 +3076,9 @@
+         [self showOnLayer:mapping];
+         return;
+     }
++    /* No screen attached. Keep the latest mapping for reconnect, without
++       turning a disconnected monitor into a full-frame CPU readback loop. */
++    if (secondary || otherDisplay) return;
+     if (now - last_capture < 0.066) { /* 15 a second is plenty until this is GPU work */
+         late_mapping = mapping, late = YES;
+         if (!late_queued) {
+@@ -3049,7 +3091,9 @@
+         return;
+     }
+     late = NO;
+-    HvObject *surface = hv_pvg_lite_old_driver(lite) ? [self currentSurface:mapping] : (surfaces[@(mapping)] ?: [self newSurface:mapping]); /* not met yet: a resumed machine's screen */
++    HvReplay *owner=secondary ? surfaceOwner : self;
++    if (!owner) return;
++    HvObject *surface = hv_pvg_lite_old_driver(lite) ? [owner currentSurface:mapping] : (owner->surfaces[@(mapping)] ?: [owner newSurface:mapping]); /* also after resume */
+     if (!surface) { [self complain:[NSString stringWithFormat:@"swap to unknown surface %llu", mapping]]; return; }
+     last_capture = now;
+     [last_cb waitUntilCompleted]; /* the CPU copies the pixels here, so the GPU must be done with them */
+@@ -3123,6 +3167,7 @@
+         HvReplay *r = [HvReplay new];
+         r->lite = lite;
+         r->completions = dispatch_group_create();
++        r->completion_lock=OS_UNFAIR_LOCK_INIT;
+         r->device = dev;
+         r->queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
+         r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+@@ -3135,6 +3180,20 @@
+         r->planar_uses = [NSMutableDictionary new];
+         r->planar_hashes = [NSMutableDictionary new];
+         r->complaints = [NSMutableSet new];
++        if (hv_pvg_lite_monitor_enabled(lite)) {
++            HvReplay *out=[HvReplay new];
++            out->secondary=YES;
++            out->surfaceOwner=r;
++            out->lite=lite;
++            out->device=dev;
++            out->queue=r->queue;
++            out->worker=r->worker;
++            out->complaints=r->complaints;
++            out->screen_lock=OS_UNFAIR_LOCK_INIT;
++            out->presenter=dispatch_queue_create("hengevm.monitor",dispatch_queue_attr_make_with_qos_class(
++                DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
++            r->otherDisplay=out;
++        }
+         r->shot = getenv("HV_PVG_SHOT");
+         cp_start(r);
+ #if !TARGET_OS_IPHONE
+@@ -3156,25 +3215,32 @@
+     }
+ }
+ 
++static void stop_output(HvReplay *r) {
++    atomic_store(&r->stopping, 1);
++    os_unfair_lock_lock(&r->screen_lock);
++    publish_pointer(r->pointer_plane, (HvPointerState){0}, nil);
++    r->pointer_plane = nil;
++    r->plane_active = NO;
++    r->layer = nil;
++    r->layer_generation++;
++    r->screen_dirty = NO;
++    os_unfair_lock_unlock(&r->screen_lock);
++}
++
+ void hv_pvg_metal_destroy(HvPvgMetal *m) {
+     if (!m) return;
+     @autoreleasepool {
+         HvReplay *r = CFBridgingRelease(m);
+-        atomic_store(&r->stopping, 1);
++        stop_output(r);
++        HvReplay *monitor=r->otherDisplay;
++        if (monitor) stop_output(monitor);
+         if (r->shot_timer) { dispatch_source_cancel(r->shot_timer); r->shot_timer = nil; }
+         if (cp.timer) { dispatch_source_cancel(cp.timer); cp.timer = nil; }
+-        os_unfair_lock_lock(&r->screen_lock);
+-        publish_pointer(r->pointer_plane, (HvPointerState){0}, nil);
+-        r->pointer_plane = nil;
+-        r->plane_active = NO;
+-        r->layer = nil;
+-        r->layer_generation++;
+-        r->screen_dirty = NO;
+-        os_unfair_lock_unlock(&r->screen_lock);
+         /* No CPU can enqueue more work. Delayed presentation blocks see
+            stopping before touching guest memory; already queued work drains. */
+         dispatch_sync(r->worker, ^{ r->late = NO; });
+         dispatch_sync(r->presenter, ^{});
++        if (monitor) dispatch_sync(monitor->presenter,^{});
+         id<MTLCommandBuffer> fence = [r->queue commandBuffer];
+         [fence commit];
+         [fence waitUntilCompleted];
+@@ -3182,6 +3248,12 @@
+         /* GPU completions may have enqueued a final readback on the worker. */
+         dispatch_sync(r->worker, ^{
+             r->lite = NULL;
++            if (monitor) {
++                monitor->lite=NULL;
++                free(monitor->cursor); monitor->cursor=NULL;
++                monitor->screen_tex=nil; monitor->cursor_tex=nil;
++                r->otherDisplay=nil;
++            }
+             for (int i = 0; i < 512; i++) {
+                 [r->task_tables[i] removeAllObjects];
+                 r->task_tables[i] = nil;
+@@ -3215,7 +3287,7 @@
+             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
+-            if (submitted && n >= 16) {
++            if (submitted && n >= 16 && args[0]==0) {
+                 double queued = now_seconds() - submitted;
+                 if (queued > 0 && queued < 60)
+                     atomic_fetch_add_explicit(&swap_queue_us, (uint64_t)(queued * 1e6 + 0.5), memory_order_relaxed);
+@@ -3253,20 +3325,23 @@
+                     [r removeTask:args[0] >> 1];
+                 } else {
+                     hv_pvg_lite_command(lite, cmd, len);
+-                    if (op == 8 && n >= 16) {
++                    HvReplay *output=n<4 || args[0]==0 ? r : (args[0]==1 ? r->otherDisplay : nil);
++                    if (output && op == 8 && n >= 16) {
+                         uint64_t shown = (uint64_t)args[3] << 32 | args[2];
+-                        if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
+-                        count_submitted_swap(submitted);
+-                        cp_note_swap(r, shown, args, n);
+-                        [r present:shown];
++                        if (output==r) {
++                            if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
++                            count_submitted_swap(submitted);
++                            cp_note_swap(r, shown, args, n);
++                        }
++                        [output present:shown];
+                     }
+-                    if (op == 4) [r cursorGlyph:args length:n];
+-                    if (op == 5 && n >= 8) {
+-                        os_unfair_lock_lock(&r->screen_lock);
+-                        r->cursor_shown = args[1] & 1;
+-                        os_unfair_lock_unlock(&r->screen_lock);
++                    if (output && op == 4) [output cursorGlyph:args length:n];
++                    if (output && op == 5 && n >= 8) {
++                        os_unfair_lock_lock(&output->screen_lock);
++                        output->cursor_shown = args[1] & 1;
++                        os_unfair_lock_unlock(&output->screen_lock);
+                         if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor show %u\n", args[1]);
+-                        [r drawCursor];
++                        [output drawCursor];
+                     }
+                 }
+             } @catch (NSException *x) {
+@@ -3305,6 +3380,12 @@
+     });
+ }
+ 
++void hv_pvg_metal_set_monitor(HvPvgMetal *m, void *layer) {
++    if (!m) return;
++    HvReplay *monitor=((__bridge HvReplay *)m)->otherDisplay;
++    if (monitor) hv_pvg_metal_set_layer((__bridge HvPvgMetal *)monitor,layer);
++}
++
+ uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m) {
+     return m ? ((__bridge HvReplay *)m)->gpu_frames : 0;
+ }
+@@ -3312,9 +3393,10 @@
+ void hv_pvg_metal_cursor_moved(HvPvgMetal *m) {
+     if (!m) return;
+     HvReplay *r = (__bridge HvReplay *)m;
++    if (r->otherDisplay) hv_pvg_metal_cursor_moved((__bridge HvPvgMetal *)r->otherDisplay);
+     os_unfair_lock_lock(&r->screen_lock);
+     if (r->layer) {
+-        const uint8_t *page = hv_pvg_lite_display_page(r->lite);
++        const uint8_t *page = (r->secondary ? hv_pvg_lite_monitor_page(r->lite) : hv_pvg_lite_display_page(r->lite));
+         uint32_t xy = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : UINT32_MAX;
+         uint8_t flag = page ? __atomic_load_n(page + 0xe04, __ATOMIC_ACQUIRE) : 0;
+         BOOL duplicate = page && r->sampled_cursor && xy == r->sampled_where && flag == r->sampled_visible;
+@@ -3328,6 +3410,7 @@
+         return;
+     }
+     os_unfair_lock_unlock(&r->screen_lock);
++    if (r->secondary || r->otherDisplay) return;
+     static _Atomic int queued;
+     if (atomic_exchange(&queued, 1)) return; /* one is already on its way, and it will read the newest position */
+     dispatch_async(r->worker, ^{
+@@ -3342,6 +3425,7 @@
+     if (!m) return;
+     HvReplay *r = (__bridge HvReplay *)m;
+     if ([r hasDisplayLayer]) [r screenChanged];
++    if ([r->otherDisplay hasDisplayLayer]) [r->otherDisplay screenChanged];
+ }
+ 
+ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
+@@ -3480,7 +3564,37 @@
+     int32_t hot_x, hot_y;
+ } DisplayState;
+ 
++static size_t save_output(HvPvgMetal *m, void *out, size_t cap);
++static void load_output(HvPvgMetal *m, const void *in, size_t len);
+ size_t hv_pvg_metal_display_state(HvPvgMetal *m, void *out, size_t cap) {
++    if (!m) return 0;
++    HvReplay *monitor=((__bridge HvReplay *)m)->otherDisplay;
++    if (!monitor) return save_output(m,out,cap);
++    HvPvgMetal *second=(__bridge HvPvgMetal *)monitor;
++    uint64_t first=save_output(m,NULL,0);
++    size_t need=sizeof first+first+save_output(second,NULL,0);
++    if (out && cap>=need) {
++        memcpy(out,&first,sizeof first);
++        uint8_t *dst=(uint8_t *)out+sizeof first;
++        save_output(m,dst,first);
++        save_output(second,dst+first,need-first-sizeof first);
++    }
++    return need;
++}
++void hv_pvg_metal_set_display_state(HvPvgMetal *m, const void *in, size_t len) {
++    if (!m || !in) return;
++    HvReplay *monitor=((__bridge HvReplay *)m)->otherDisplay;
++    if (!monitor) { load_output(m,in,len); return; }
++    uint64_t first=0;
++    if (len<sizeof first+2*sizeof(DisplayState)) return;
++    memcpy(&first,in,sizeof first);
++    if (first<sizeof(DisplayState) || first>len-sizeof first-sizeof(DisplayState)) return;
++    const uint8_t *src=(const uint8_t *)in+sizeof first;
++    load_output(m,src,first);
++    load_output((__bridge HvPvgMetal *)monitor,src+first,len-sizeof first-first);
++}
++
++static size_t save_output(HvPvgMetal *m, void *out, size_t cap) {
+     HvReplay *r = (__bridge HvReplay *)m;
+     __block size_t need = 0;
+     dispatch_sync(r->worker, ^{
+@@ -3499,13 +3613,13 @@
+     return need;
+ }
+ 
+-void hv_pvg_metal_set_display_state(HvPvgMetal *m, const void *in, size_t len) {
++static void load_output(HvPvgMetal *m, const void *in, size_t len) {
+     if (!m || len < sizeof(DisplayState)) return;
+     HvReplay *r = (__bridge HvReplay *)m;
+     DisplayState d;
+     memcpy(&d, in, sizeof d);
+     size_t bits = (size_t)d.cursor_stride * d.cursor_h;
+-    if (len < sizeof d + bits || d.cursor_w > 512 || d.cursor_h > 512 || (bits && d.cursor_stride < d.cursor_w * 4)) bits = 0;
++    if (d.cursor_stride>8192 || bits>len-sizeof d || d.cursor_w > 512 || d.cursor_h > 512 || (bits && d.cursor_stride < d.cursor_w * 4)) bits = 0;
+     uint8_t *copy = bits ? malloc(bits) : NULL;
+     if (copy) memcpy(copy, (const uint8_t *)in + sizeof d, bits);
+     dispatch_sync(r->worker, ^{
+diff --git a/devices/xhci.c b/devices/xhci.c
+--- a/devices/xhci.c
++++ b/devices/xhci.c
+@@ -301,12 +301,29 @@
+     7,5,0x81,3,64,0,1
+ };
+ static const char *const panel_names[] = {NULL,"iDream","iDream Touch Panel","TouchPanel01"};
++/* USB MIDI 1.0, full speed, one bulk IN pipe. External jack 1 feeds
++   embedded jack 2. The endpoint's association names the embedded OUT jack. */
++static const char *const midi_names[] = {NULL,"iDream","iDream MIDI","MidiInput01"};
++static const uint8_t midi_device[] = {18,1,0,2,0,0,0,64,9,18,1,0,0,1,1,2,3,1};
++static const uint8_t midi_config[] = {
++    9,2,72,0,2,1,0,0x80,1,
++    9,4,0,0,0,1,1,0,0,
++    9,0x24,1,0,1,9,0,1,1,
++    9,4,1,0,1,1,3,0,0,
++    7,0x24,1,0,1,36,0,
++    6,0x24,2,2,1,0,
++    9,0x24,3,1,2,1,1,1,0,
++    9,5,0x81,2,64,0,0,0,0,
++    5,0x25,1,1,2
++};
++_Static_assert(sizeof midi_config==72 && sizeof(IDMidiEvent)==4,"USB MIDI layout");
+ static const struct HvXhciDev devs[HV_XHCI_DEVICES] = {
+     {kbd_strings, kbd_device_desc, kbd_config_desc, sizeof kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc},
+     {tp_strings, tp_device_desc, tp_config_desc, sizeof tp_config_desc, tp_report_desc, sizeof tp_report_desc},
+     {abs_strings, abs_device_desc, abs_config_desc, sizeof abs_config_desc, abs_report_desc, sizeof abs_report_desc},
+     {cam_strings, cam_device_desc, cam_config_desc, sizeof cam_config_desc, NULL, 0},
+     {panel_names,panel_device,panel_config,sizeof panel_config,panel_hid,sizeof panel_hid},
++    {midi_names,midi_device,midi_config,sizeof midi_config,NULL,0},
+ };
+ 
+ static int xlog(void) {
+@@ -521,6 +538,7 @@
+         } else
+             return -1; /* no device qualifier: full speed only */
+     } else if (type == 0x81 && req == 6) { /* GET_DESCRIPTOR (interface): HID, report */
++        if (x->slots[slot].dev == 5) return -1;
+         if ((value >> 8) == 0x22) src = d->report_desc, len = (int)d->report_desc_len;
+         else if ((value >> 8) == 0x21) src = d->config_desc + 18, len = 9;
+         else return -1;
+@@ -666,7 +684,7 @@
+                 return;
+             }
+             if (ioc) transfer_event(x, at, CC_SUCCESS, 0, slot, 1);
+-        } else if (type == TRB_DATA || (type == TRB_NORMAL && x->slots[slot].dev == 4 && (setup[0] & 0x80))) {
++        } else if (type == TRB_DATA || (type == TRB_NORMAL && x->slots[slot].dev >= 4 && (setup[0] & 0x80))) {
+             uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
+             uint32_t want = trb[2] & 0x1ffff;
+             int in = type == TRB_NORMAL || ((trb[3] >> 16) & 1);
+@@ -735,6 +753,7 @@
+     struct HvXhciSlot *s = &x->slots[slot];
+     int dci = -1;
+     for (int d = 2; d < HV_XHCI_EPS; d++) if (s->ep_running[d]) { dci = d; break; }
++    if (s->dev == 5) dci = s->ep_running[3] ? 3 : -1;
+     if (s->dev < 0 || dci < 0) return;
+     HvXhciRing *r = &s->ep[dci];
+     uint32_t trb[4];
+@@ -767,6 +786,36 @@
+             x->abs_head++;
+             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
+         }
++    } else if (s->dev == 5 && dci == 3) {
++        /* Consume only whole USB-MIDI events and never hold mu indefinitely
++           if a guest ring is malformed. An empty pipe leaves its read posted. */
++        for (unsigned left=128; left && x->midi.count && ring_peek(x,r,trb,&at); left--) {
++            int type=(trb[3]>>10)&63, ioc=(trb[3]>>5)&1;
++            ring_advance(r);
++            if (type!=TRB_NORMAL) {
++                if (ioc) transfer_event(x,at,CC_SUCCESS,0,slot,dci);
++                continue;
++            }
++            uint32_t want=trb[2]&0x1ffff;
++            IDMidiEvent packet[16];
++            unsigned n=id_midi_usb(&x->midi,packet,want);
++            if (n) wr(x,((uint64_t)trb[1]<<32)|trb[0],packet,n);
++            x->midi_delivered+=n/4;
++            int chain=!!(trb[3]&16);
++            int isp=!!(trb[3]&4);
++            uint64_t start=at;
++            /* Short transfer terminates the TD, not the following read. */
++            if (n<want) {
++                for (int guard=64; guard && chain && ring_peek(x,r,trb,&at); guard--) {
++                    ioc|=!!(trb[3]&32);
++                    chain=!!(trb[3]&16);
++                    ring_advance(r);
++                }
++            }
++            if (ioc || (isp && n<want))
++                transfer_event(x,start,n<want?CC_SHORT_PACKET:CC_SUCCESS,want-n,slot,dci);
++        }
++        __atomic_store_n(&x->midi_ready,x->midi.count!=0,__ATOMIC_RELEASE);
+     } else if (s->dev == 4) {
+         while (x->panel_head != x->panel_tail && ring_peek(x,r,trb,&at)) {
+             ring_advance(r);
+@@ -1109,6 +1158,9 @@
+     x->portsc[4] = PORT_PP | (5u << PORT_PLS_SHIFT);
+     pthread_mutex_lock(&x->mu);
+     x->panel_head = x->panel_tail = 0;
++    x->portsc[5] = PORT_PP | (5u << PORT_PLS_SHIFT);
++    memset(&x->midi,0,sizeof x->midi);
++    __atomic_store_n(&x->midi_ready,0,__ATOMIC_RELEASE);
+     memset(x->panel_last,0,sizeof x->panel_last);
+     pthread_mutex_unlock(&x->mu);
+     for (int p = 0; p < 4; p++)
+@@ -1671,8 +1723,35 @@
+     if (x->m) hv_machine_wake(x->m);
+ }
+ 
++unsigned hv_xhci_midi(HvXhci *x, int enabled, const IDMidiEvent *events, unsigned n, int panic) {
++    pthread_mutex_lock(&x->mu);
++    unsigned old=__atomic_load_n(&x->midi_enable,__ATOMIC_RELAXED);
++    if (panic && (old || enabled)) id_midi_panic(&x->midi);
++    if (enabled && events)
++        for (unsigned i=0;i<n;i++) id_midi_push(&x->midi,events[i]);
++    __atomic_store_n(&x->midi_ready,x->midi.count!=0,__ATOMIC_RELEASE);
++    __atomic_store_n(&x->midi_enable,!!enabled,__ATOMIC_RELEASE);
++    unsigned sent=x->midi_delivered;
++    pthread_mutex_unlock(&x->mu);
++    if (x->m && (n || panic || !!enabled != old)) hv_machine_wake(x->m);
++    return sent;
++}
++
+ void hv_xhci_poll(HvXhci *x) {
+     if (!x) return;
++    unsigned want_midi=__atomic_load_n(&x->midi_enable,__ATOMIC_ACQUIRE);
++    unsigned have_midi=__atomic_load_n(&x->midi_ready,__ATOMIC_ACQUIRE);
++    if (want_midi) x->midi_closing=0;
++    if ((x->usbcmd&1) && want_midi!=!!(x->portsc[5]&PORT_CCS)) {
++        /* Give posted reads a chance to collect the final pedal/note releases. */
++        if (want_midi || !have_midi || ++x->midi_closing>64) {
++            x->portsc[5]=PORT_PP|PORT_CSC|(want_midi
++                ? (PORT_CCS|(SPEED_FULL<<PORT_SPEED_SHIFT)|(7u<<PORT_PLS_SHIFT))
++                : (5u<<PORT_PLS_SHIFT));
++            port_event(x,5);
++        }
++    }
++    have_midi=have_midi && (x->portsc[5]&PORT_CCS);
+     int want_panel = __atomic_load_n(&x->panel_requested,__ATOMIC_ACQUIRE);
+     if ((x->usbcmd & 1) && want_panel != !!(x->portsc[4] & PORT_CCS)) {
+         x->portsc[4] = PORT_PP | PORT_CSC | (want_panel
+@@ -1686,7 +1765,7 @@
+     int have_tp = __atomic_load_n(&x->tp_rhead, __ATOMIC_RELAXED) != __atomic_load_n(&x->tp_rtail, __ATOMIC_ACQUIRE);
+     int have_abs = __atomic_load_n(&x->abs_head, __ATOMIC_RELAXED) != __atomic_load_n(&x->abs_tail, __ATOMIC_ACQUIRE);
+     int have_cam = x->uvc_streaming && (x->cam_off < x->cam_len);
+-    if (!have_kbd && !have_tp && !have_abs && !have_cam && !have_panel) return;
++    if (!have_kbd && !have_tp && !have_abs && !have_cam && !have_panel && !have_midi) return;
+     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
+         int dev = x->slots[slot].dev;
+         if (dev == 0 && have_kbd) run_ep_in(x, slot);
+@@ -1694,6 +1773,7 @@
+         else if (dev == 2 && have_abs) run_ep_in(x, slot);
+         else if (dev == 3 && have_cam) run_ep_in(x, slot);
+         else if (dev == 4 && have_panel) run_ep_in(x, slot);
++        else if (dev == 5 && have_midi) run_ep_in(x, slot);
+     }
+ }
+ 
+diff --git a/devices/xhci.h b/devices/xhci.h
+--- a/devices/xhci.h
++++ b/devices/xhci.h
+@@ -4,6 +4,7 @@
+ #include <pthread.h>
+ 
+ #include "pcie.h"
++#include "idream_midi.h"
+ 
+ /* An xHCI USB host controller (xHCI 1.0, one interrupter, 32-byte contexts,
+    INTx) with two USB HID devices: a boot keyboard on port 1 and a Magic
+@@ -13,8 +14,8 @@
+    any thread (hv_xhci_key, hv_xhci_touch); the CPU thread delivers them
+    (hv_xhci_poll). */
+ #define HV_XHCI_SLOTS 8
+-#define HV_XHCI_PORTS 5
+-#define HV_XHCI_DEVICES 5
++#define HV_XHCI_PORTS 6
++#define HV_XHCI_DEVICES 6
+ #define HV_XHCI_INTRS 4
+ #define HV_XHCI_EPS 32 /* device context index 1..31 */
+ #define HV_XHCI_REPORTS 256
+@@ -59,6 +60,10 @@
+     } slots[HV_XHCI_SLOTS + 1];
+     /* keyboard reports waiting for an IN transfer (8 bytes each) */
+     pthread_mutex_t mu;
++    /* Live host input. Excluded from both serialized xHCI sections. */
++    IDMidiQueue midi;
++    unsigned midi_enable, midi_ready, midi_delivered, midi_closing;
++
+     uint8_t reports[HV_XHCI_REPORTS][8];
+     uint32_t rhead, rtail;
+     uint8_t state[8];      /* modifiers, reserved, six keys: the current report */
+@@ -111,6 +116,7 @@
+ /* Validate the saved input payload before publishing it to the live controller. */
+ int hv_xhci_input_state_valid(const HvXhci *x);
+ /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
++unsigned hv_xhci_midi(HvXhci *x, int enabled, const IDMidiEvent *events, unsigned n, int panic);
+ void hv_xhci_panel(HvXhci *x, int enabled, const uint8_t *frame);
+ void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
+ /* The same, by Linux input key code (what the host UI produces). */
+diff --git a/host/vm.c b/host/vm.c
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -38,6 +38,7 @@
+ /* UI display changes may arrive before or during the background machine creation. */
+ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
+ static CFTypeRef display_layer;
++static CFTypeRef monitor_layer;
+ static int display_layer_set;
+ static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
+ static HvDisk disk = {.fd = -1, .wfd = -1}, aux = {.fd = -1, .wfd = -1};
+@@ -247,6 +248,17 @@
+     display_layer_set = 1;
+     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+     if (pvg) hv_pvg_lite_set_layer(pvg, layer);
++    os_unfair_lock_unlock(&display_lock);
++    if (previous) CFRelease(previous);
++}
++
++void hv_vm_set_monitor_layer(void *layer) {
++    CFTypeRef retained = layer ? CFRetain(layer) : NULL;
++    os_unfair_lock_lock(&display_lock);
++    CFTypeRef previous = monitor_layer;
++    monitor_layer = retained;
++    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
++    if (pvg) hv_pvg_lite_set_monitor(pvg, layer);
+     os_unfair_lock_unlock(&display_lock);
+     if (previous) CFRelease(previous);
+ }
+@@ -336,6 +348,7 @@
+     // never overwrite a monitor change made while the board was being built.
+     os_unfair_lock_lock(&display_lock);
+     if (display_layer_set && board.pvg) hv_pvg_lite_set_layer(board.pvg, (void *)display_layer);
++    if (board.pvg && monitor_layer) hv_pvg_lite_set_monitor(board.pvg,(void *)monitor_layer);
+     atomic_store_explicit(&display_pvg, board.pvg, memory_order_release);
+     os_unfair_lock_unlock(&display_lock);
+     atomic_store(&input_stopping, 0);
+diff --git a/host/vm.h b/host/vm.h
+--- a/host/vm.h
++++ b/host/vm.h
+@@ -44,6 +44,7 @@
+ extern void (*hv_prof_register)(void); /* debugging: each thread that will run guest code calls this */
+ /* Frames go to this CAMetalLayer, drawn by the GPU, instead of hv_vm_boot_display. */
+ void hv_vm_set_display_layer(void *layer);
++void hv_vm_set_monitor_layer(void *layer);
+ uint64_t hv_vm_gpu_frames(void);
+ int hv_vm_ncpus(void);
+ 
+diff --git a/ios/Henge/Accessories.swift b/ios/Henge/Accessories.swift
+new file mode 100644
+--- /dev/null
++++ b/ios/Henge/Accessories.swift
+@@ -0,0 +1,155 @@
++import SwiftUI
++
++enum AccessoryKey {
++    static let mode = "henge.extendedMacDisplay"
++    static let midi = "henge.usbMIDIInput"
++    static var chosenMode: Int { Device.isPad ? UserDefaults.standard.integer(forKey: mode) : 0 }
++}
++
++struct AccessorySettings: View {
++    @AppStorage(AccessoryKey.mode) private var mode = 0
++    @AppStorage(AccessoryKey.midi) private var midi = false
++    var body: some View {
++        Section("Monitor & MIDI") {
++            if Device.isPad {
++                Picker("External display", selection: $mode) {
++                    Text("Move Mac to monitor").tag(0)
++                    Text("Extend · 1080p 60 Hz").tag(1)
++                    Text("Extend · 1440p 60 Hz").tag(2)
++                    Text("Extend · 4K 60 Hz").tag(3)
++                    Text("Extend · 1080p 120 Hz").tag(4)
++                }
++                .pickerStyle(.menu)
++                Text("Extend adds a second Mac screen at the next full boot. The iPad keeps its resolution. Start at 1080p. Use Details to check the monitor or recover a window after unplugging.")
++                    .font(.footnote).foregroundStyle(.secondary)
++            }
++            Toggle("USB MIDI input", isOn: $midi)
++            Text("Connect a USB MIDI keyboard to the iPad. Logic receives the keyboard through iDream MIDI. Input only. Casio takes priority.")
++                .font(.footnote).foregroundStyle(.secondary)
++        }
++        .listRowBackground(Desk.card)
++    }
++}
++
++@MainActor
++final class MonitorSession: ObservableObject {
++    static let shared = MonitorSession()
++    @Published private(set) var current: MacPresentation?
++    func begin(_ p: MacPresentation) {
++        if p.display.extended { current = p }
++    }
++    func end(_ p: MacPresentation) {
++        if current?.id == p.id { current = nil }
++    }
++}
++
++/// Only one application scene may create a machine. Other scenes are viewers,
++/// including a second window opened from iPadOS instead of from Details.
++@MainActor
++private final class MainSceneLease: ObservableObject {
++    private static weak var primary: MainSceneLease?
++    var ownsSession: Bool { Self.primary === self }
++    init() {
++        if Self.primary == nil { Self.primary = self }
++    }
++}
++struct SessionOwnerView: View {
++    @StateObject private var lease = MainSceneLease()
++    var body: some View {
++        if lease.ownsSession { RootView() } else { MonitorWindow() }
++    }
++}
++
++struct MonitorWindow: View {
++    @ObservedObject private var session = MonitorSession.shared
++    @State private var surface = UUID()
++    @Environment(\.scenePhase) private var phase
++    var body: some View {
++        ZStack {
++            Color.black.ignoresSafeArea()
++            if let current = session.current, phase != .background {
++                ExternalMacDisplay(presentation: current, surface: surface)
++                    .id(current.id)
++                    .onDisappear { current.release(surface) }
++            } else {
++                Label("Start the Mac with Extend enabled in iDream Settings.", systemImage: "display.2")
++                    .foregroundStyle(.white).padding()
++            }
++        }
++    }
++}
++
++/// Periodic sampling is scoped to the open Details sheet. MIDI input runs
++/// separately for the whole session, including while the toolbar is hidden.
++struct AccessoryDetails: View {
++    @ObservedObject var display: DisplayRouter
++    @Binding var presented: Bool
++    @AppStorage(AccessoryKey.midi) private var midi = false
++    @Environment(\.supportsMultipleWindows) private var canOpen
++    @Environment(\.openWindow) private var openWindow
++    @State private var monitorState: Int32 = 0
++    @State private var keyboardState: Int32 = 0
++    @State private var sent: UInt32 = 0
++
++    private var monitorText: String {
++        switch monitorState {
++        case 1: return "Port detected"
++        case 2: return "Mode accepted"
++        case 3: return "Receiving frames"
++        default: return "Waiting for macOS"
++        }
++    }
++    private var keyboardText: String {
++        switch keyboardState {
++        case 1: return "Waiting for keyboard"
++        case 2: return "Keyboard connected"
++        case -1: return "CoreMIDI unavailable"
++        case -2: return "Reconnect keyboard"
++        default: return "Waiting for session"
++        }
++    }
++    var body: some View {
++        Section("Monitor & MIDI") {
++            if display.extended {
++                LabeledContent("Second Mac screen", value: monitorText)
++                LabeledContent("iPad display route", value: display.connected ? "Connected" : "No external view")
++                if !display.connected {
++                    if canOpen {
++                        Button("Open monitor window") {
++                            presented = false
++                            openWindow(id: "mac-monitor")
++                        }
++                        Text("If the monitor shows an iPad desktop, move this extra window onto it.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
++                    Button(display.preview ? "Return to main screen" : "Show second screen on iPad") {
++                        display.showPreview(!display.preview)
++                        presented = false
++                    }
++                    .disabled(!display.preview && monitorState < 2)
++                }
++                Text("Arrange the screens in Mac System Settings → Displays. The first hand moves the pointer across both screens. The preview uses trackpad mode until you return.")
++                    .font(.footnote).foregroundStyle(.secondary)
++            } else if Device.isPad {
++                Text("For a second Mac desktop, shut down the Mac and choose Extend in iDream Settings.")
++                    .font(.footnote).foregroundStyle(.secondary)
++            }
++            Toggle("USB MIDI input", isOn: $midi)
++            if midi {
++                LabeledContent("iDream MIDI", value: keyboardText)
++                LabeledContent("USB events delivered", value: String(sent))
++                Button("Release held notes") { id_midi_host_release() }
++                Text("Select a software instrument in Logic. The count includes controls and release messages.")
++                    .font(.footnote).foregroundStyle(.secondary)
++            }
++        }
++        .task {
++            while !Task.isCancelled {
++                monitorState = henge_vm_monitor_status()
++                keyboardState = id_midi_host_status()
++                sent = id_midi_host_count()
++                try? await Task.sleep(nanoseconds: 500_000_000)
++            }
++        }
++    }
++}
+diff --git a/ios/Henge/BootDisplay.swift b/ios/Henge/BootDisplay.swift
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -102,7 +102,7 @@
+     var engine: [UInt64] = []
+ 
+     private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
+-        guard (engine.count == 5 || engine.count == 14), start.engine.count == engine.count,
++        guard (engine.count == 5 || engine.count == 14 || engine.count == 15), start.engine.count == engine.count,
+               engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
+         func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
+         func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
+@@ -110,13 +110,14 @@
+         let duplicates = Int((Double(diff(4)) / dt).rounded())
+         var report = "\nJIT \(built) blocks/s · \(duplicates) duplicate/s" +
+             "\nBuild \(ms(0)) · Lock \(ms(1)) · TLBI \(ms(2)) ms/s"
+-        guard engine.count == 14 else { return report }
++        guard engine.count >= 14 else { return report }
+         func rate(_ i: Int) -> Int { Int((Double(diff(i)) / dt).rounded()) }
+         if diff(5) > 0 {
+             let mean = Double(diff(6)) / Double(diff(5)) / 1e6
+             report += String(format: "\nMetal %d/s · %.2f ms avg · %d/s over 8.3 ms", rate(5), mean, rate(7))
+         }
+         report += "\nEmpty buffers \(rate(8))/s · Retries \(rate(11))/s"
++        if engine.count == 15 { report += "\nShared completions \(rate(14))/s" }
+         report += "\nSync buffers \(rate(12))/s · Pending at return \(rate(13))/s"
+         report += String(format: "\nGraphics IRQ %d/s · %.2f ms/s", rate(9), Double(diff(10)) / dt / 1e6)
+         return report
+@@ -264,6 +265,7 @@
+     static private(set) var ticks: UInt64 = 0
+     private var link: CADisplayLink?
+     private weak var cursorTarget: CAMetalLayer?
++    private weak var routes: DisplayRouter?
+     private static weak var primary: GuestRefresh?
+     private var budget = DisplayBudget(maximum: 60, adaptive: true, heat: .nominal)
+     private var lastShown: UInt64 = 0
+@@ -299,9 +301,10 @@
+     }
+ 
+ 
+-    func start(on screen: UIScreen, target: CAMetalLayer) {
++    func start(on screen: UIScreen, target: CAMetalLayer, routes: DisplayRouter) {
+         stop()
+         cursorTarget = target
++        self.routes = routes
+         let choice = UserDefaults.standard.integer(forKey: EngineTuning.refreshKey)
+         let wanted = [30,60,120].contains(choice) ? choice : Device.maxDisplayRefreshHz
+         let hz = min(wanted, screen.maximumFramesPerSecond)
+@@ -321,12 +324,16 @@
+         link = nil
+         if let cursorTarget { henge_vm_cursor_hide(Unmanaged.passUnretained(cursorTarget).toOpaque()) }
+         cursorTarget = nil
++        routes = nil
+     }
+     @objc private func fired() {
+         Self.ticks &+= 1
+         var pointerChanged = false
+         if let cursorTarget {
+             pointerChanged = henge_vm_cursor_tick(Unmanaged.passUnretained(cursorTarget).toOpaque()) != 0
++        }
++        if let other = routes?.activeExternalLayer {
++            if henge_vm_cursor_tick(Unmanaged.passUnretained(other).toOpaque()) != 0 { pointerChanged = true }
+         }
+         if budget.adaptive && budget.maximum > 30 {
+             let shown = henge_vm_presented_frames()
+@@ -390,7 +397,10 @@
+                 lastSize = bounds.size
+                 if role == .device, let screen = window?.windowScene?.screen {
+                     henge_vm_cursor_attach(Unmanaged.passUnretained(metal).toOpaque())
+-                    cadence.start(on: screen, target: metal)
++                    cadence.start(on: screen, target: metal, routes: display)
++                }
++                if role == .external && display.extended {
++                    henge_vm_cursor_attach(Unmanaged.passUnretained(metal).toOpaque())
+                 }
+                 display.connect(id, layer: metal, role: role)
+             } else if lastSize != bounds.size {
+@@ -403,6 +413,9 @@
+             guard attached else { return }
+             attached = false
+             cadence.stop()
++            if role == .external, let metal = layer as? CAMetalLayer {
++                henge_vm_cursor_hide(Unmanaged.passUnretained(metal).toOpaque())
++            }
+             display.disconnect(id)
+         }
+     }
+diff --git a/ios/Henge/DisplayRouter.swift b/ios/Henge/DisplayRouter.swift
+--- a/ios/Henge/DisplayRouter.swift
++++ b/ios/Henge/DisplayRouter.swift
+@@ -1,46 +1,76 @@
+ import SwiftUI
+ import QuartzCore
+ 
+-/// Owned by SessionView, and shared with its display accessory. Only one layer
+-/// receives frames; the phone's input views stay alive when the monitor takes over.
++/// Each VM session owns one router. In extended mode the iPad stays on port
++/// zero. In single-screen mode an accessory still takes over the Mac picture.
+ @MainActor
+ final class DisplayRouter: ObservableObject {
+     @Published private(set) var isExternal = false
++    @Published private(set) var connected = false
++    @Published private(set) var preview = false
++    @Published private(set) var monitorMode: Int
+ 
+     private var targets = DisplayTargetSelection()
+     private var layers: [UUID: CAMetalLayer] = [:]
+     private var selected: UUID?
++    private var second: UUID?
++    var extended: Bool { monitorMode != 0 }
++    var activeExternalLayer: CAMetalLayer? {
++        guard connected else { return nil }
++        return (extended ? second : selected).flatMap { layers[$0] }
++    }
+ 
++    init(monitorMode: Int = 0) {
++        self.monitorMode = (1...4).contains(monitorMode) ? monitorMode : 0
++    }
++    func adoptMode(_ mode: Int) {
++        guard (0...4).contains(mode), mode != monitorMode else { return }
++        monitorMode = mode
++        updateTarget()
++    }
++    func showPreview(_ on: Bool) {
++        let next = on && extended && !connected && targets.deviceID != nil
++        guard next != preview else { return }
++        preview = next
++        updateTarget()
++    }
+     func connect(_ id: UUID, layer: CAMetalLayer, role: DisplayTargetSelection.Role) {
++        let changed = layers[id] !== layer
+         layers[id] = layer
+         targets.connect(id, role: role)
+-        updateTarget()
++        updateTarget(refreshID: changed ? id : nil)
+     }
+-
+     func disconnect(_ id: UUID) {
+         targets.disconnect(id)
+         updateTarget()
+         layers.removeValue(forKey: id)
+     }
+-
+-    /// Re-present the latest frame after layout or a return from the background,
+-    /// even when macOS is idle and isn't submitting another frame.
+     func refresh(_ id: UUID? = nil) {
+-        guard id == nil || id == selected else { return }
+-        sendTarget()
++        if id == nil || id == selected { henge_vm_set_display_layer(pointer(selected)) }
++        if extended && (id == nil || id == second) { henge_vm_set_monitor_layer(pointer(second)) }
+     }
+-
+-    private func updateTarget() {
+-        let next = targets.selected
+-        if next != selected {
++    private func pointer(_ id: UUID?) -> UnsafeMutableRawPointer? {
++        id.flatMap { layers[$0] }.map { Unmanaged.passUnretained($0).toOpaque() }
++    }
++    private func updateTarget(refreshID: UUID? = nil) {
++        let device = targets.deviceID
++        let external = device == nil ? nil : targets.externalID
++        if connected != (external != nil) { connected = external != nil }
++        if preview && (!extended || connected || device == nil) { preview = false }
++        let next = extended ? (preview ? nil : device) : targets.selected
++        let other = extended ? (preview ? device : external) : nil
++        // Retire both old generations before reusing a layer on the other port.
++        if second != other && second != nil { henge_vm_set_monitor_layer(nil) }
++        if selected != next && selected != nil && selected == other { henge_vm_set_display_layer(nil) }
++        if selected != next || (refreshID != nil && refreshID == next) {
+             selected = next
+-            sendTarget()
++            henge_vm_set_display_layer(pointer(next))
+         }
+-        if isExternal != targets.isExternal { isExternal = targets.isExternal }
+-    }
+-
+-    private func sendTarget() {
+-        let layer = selected.flatMap { layers[$0] }
+-        henge_vm_set_display_layer(layer.map { Unmanaged.passUnretained($0).toOpaque() })
++        if second != other || (refreshID != nil && refreshID == other) {
++            second = other
++            if other != nil { henge_vm_set_monitor_layer(pointer(other)) }
++        }
++        let exclusive = !extended && external != nil
++        if isExternal != exclusive { isExternal = exclusive }
+     }
+ }
+diff --git a/ios/Henge/DisplayTargetSelection.swift b/ios/Henge/DisplayTargetSelection.swift
+--- a/ios/Henge/DisplayTargetSelection.swift
++++ b/ios/Henge/DisplayTargetSelection.swift
+@@ -11,6 +11,9 @@
+     }
+ 
+     private var targets: [Target] = []
++
++    var deviceID: UUID? { targets.last(where: { $0.role == .device })?.id }
++    var externalID: UUID? { targets.last(where: { $0.role == .external })?.id }
+ 
+     var selected: UUID? {
+         guard let device = targets.last(where: { $0.role == .device }) else { return nil }
+diff --git a/ios/Henge/ExternalMacDisplay.swift b/ios/Henge/ExternalMacDisplay.swift
+--- a/ios/Henge/ExternalMacDisplay.swift
++++ b/ios/Henge/ExternalMacDisplay.swift
+@@ -9,7 +9,7 @@
+ 
+     var body: some View {
+         GeometryReader { geometry in
+-            let aspect = presentation.aspect
++            let aspect: CGFloat = presentation.display.extended ? (16.0 / 9.0) : presentation.aspect
+             let width = min(geometry.size.width, geometry.size.height * aspect)
+             BootDisplay(display: presentation.display, role: .external, surface: surface)
+                 .frame(width: width, height: width / aspect)
+@@ -31,8 +31,14 @@
+     @ViewBuilder
+     func body(content: Content) -> some View {
+         let session = content
+-            .onAppear { LegacyExternalDisplay.shared.begin(presentation) }
+-            .onDisappear { LegacyExternalDisplay.shared.end(presentation) }
++            .onAppear {
++                LegacyExternalDisplay.shared.begin(presentation)
++                MonitorSession.shared.begin(presentation)
++            }
++            .onDisappear {
++                MonitorSession.shared.end(presentation)
++                LegacyExternalDisplay.shared.end(presentation)
++            }
+         if #available(iOS 27.0, *) { // the compiler requires this to call the iOS 27 sceneAccessory API
+             session.sceneAccessory {
+                 ExternalNonInteractiveAccessory {
+diff --git a/ios/Henge/HengeApp.swift b/ios/Henge/HengeApp.swift
+--- a/ios/Henge/HengeApp.swift
++++ b/ios/Henge/HengeApp.swift
+@@ -29,8 +29,11 @@
+ 
+     var body: some Scene {
+         WindowGroup {
+-            AppLanguageScope { RootView() }
++            AppLanguageScope { SessionOwnerView() }
+                 .onOpenURL { url in HengeLog.log("app", "opened with \(url.absoluteString)") } // henge:// back from LocalDevVPN
++        }
++        WindowGroup("Mac Monitor", id: "mac-monitor") {
++            AppLanguageScope { MonitorWindow() }
+         }
+     }
+ }
+diff --git a/ios/Henge/Info.plist b/ios/Henge/Info.plist
+--- a/ios/Henge/Info.plist
++++ b/ios/Henge/Info.plist
+@@ -78,7 +78,7 @@
+ 	<key>UIApplicationSceneManifest</key>
+ 	<dict>
+ 		<key>UIApplicationSupportsMultipleScenes</key>
+-		<false/>
++		<true/>
+ 		<key>UISceneConfigurations</key>
+ 		<dict>
+ 			<key>UIWindowSceneSessionRoleExternalDisplayNonInteractive</key>
+diff --git a/ios/Henge/Native/USBMIDIBridge.m b/ios/Henge/Native/USBMIDIBridge.m
+new file mode 100644
+--- /dev/null
++++ b/ios/Henge/Native/USBMIDIBridge.m
+@@ -0,0 +1,163 @@
++// Modified 2026-12-29. One local hardware input to the running Mac.
++// The MIDI callback never touches a VM, a USB ring, the UI, or the filesystem.
++#import <Foundation/Foundation.h>
++#import <CoreMIDI/CoreMIDI.h>
++#import <os/lock.h>
++#include "henge-vm.h"
++#include "idream_midi.h"
++
++static dispatch_queue_t io;
++static dispatch_source_t flush;
++static MIDIClientRef client;
++static MIDIPortRef port;
++static MIDIEndpointRef source;
++static BOOL enabled, active, attached;
++static os_unfair_lock gate = OS_UNFAIR_LOCK_INIT;
++static IDMidiQueue incoming;
++static IDMidiSysex sysex;
++static uintptr_t generation;
++static int status;
++static unsigned delivered, baseline;
++static void setStatus(int v) { __atomic_store_n(&status,v,__ATOMIC_RELEASE); }
++int id_midi_host_status(void) { return __atomic_load_n(&status,__ATOMIC_ACQUIRE); }
++unsigned id_midi_host_count(void) { return __atomic_load_n(&delivered,__ATOMIC_ACQUIRE); }
++
++static void releaseAll(void) {
++    os_unfair_lock_lock(&gate);
++    incoming.count=incoming.head=0;
++    sysex=(IDMidiSysex){0};
++    os_unfair_lock_unlock(&gate);
++    if (attached) henge_vm_midi(enabled,NULL,0,1,NULL);
++}
++
++static void receive(const MIDIEventList *list, void *token) {
++    if (!list || list->protocol!=kMIDIProtocol_1_0) return;
++    const MIDIEventPacket *p=&list->packet[0];
++    os_unfair_lock_lock(&gate);
++    if (token && (uintptr_t)token==generation) {
++        for (UInt32 i=0;i<list->numPackets;i++) {
++            id_midi_ump(&incoming,&sysex,p->words,p->wordCount);
++            p=MIDIEventPacketNext(p);
++        }
++    }
++    unsigned pending=incoming.count;
++    os_unfair_lock_unlock(&gate);
++    if (pending) dispatch_source_merge_data(flush,1);
++}
++
++static NSString *stringFor(MIDIObjectRef obj, CFStringRef key) {
++    CFStringRef value=NULL;
++    if (!obj || MIDIObjectGetStringProperty(obj,key,&value)!=noErr || !value) return @"";
++    return CFBridgingRelease(value);
++}
++static BOOL online(MIDIObjectRef obj) {
++    SInt32 offline=0;
++    return obj && (MIDIObjectGetIntegerProperty(obj,kMIDIPropertyOffline,&offline)!=noErr || !offline);
++}
++
++static MIDIEndpointRef findSource(void) {
++    MIDIEndpointRef best=0;
++    int score=0;
++    ItemCount count=MIDIGetNumberOfSources();
++    for (ItemCount i=0;i<count;i++) {
++        MIDIEndpointRef ep=MIDIGetSource(i);
++        MIDIEntityRef entity=0;
++        MIDIDeviceRef dev=0;
++        if (!ep || MIDIEndpointGetEntity(ep,&entity)!=noErr || !entity ||
++            MIDIEntityGetDevice(entity,&dev)!=noErr || !online(dev) || !online(ep)) continue;
++        NSString *driver=stringFor(dev,kMIDIPropertyDriverOwner).lowercaseString;
++        if ([driver containsString:@"network"] || [driver containsString:@"bluetooth"] ||
++            [driver containsString:@"rtpmidi"] || [driver containsString:@"virtual"]) continue;
++        NSString *name=[NSString stringWithFormat:@"%@ %@ %@",stringFor(dev,kMIDIPropertyManufacturer),
++            stringFor(dev,kMIDIPropertyName),stringFor(ep,kMIDIPropertyDisplayName)];
++        int rank=[name localizedCaseInsensitiveContainsString:@"casio"] ? 3 :
++            ([driver containsString:@"usb"] ? 2 : 1);
++        if (rank>score) { score=rank; best=ep; }
++    }
++    return best;
++}
++
++static void disconnectKeyboard(void) {
++    os_unfair_lock_lock(&gate);
++    ++generation;
++    os_unfair_lock_unlock(&gate);
++    if (source && port) MIDIPortDisconnectSource(port,source);
++    if (source) releaseAll();
++    source=0;
++}
++
++static void connectKeyboard(void) {
++    if (!enabled || !active || !attached || !port) return;
++    MIDIEndpointRef next=findSource();
++    if (source==next) { setStatus(source ? 2 : 1); return; }
++    disconnectKeyboard();
++    if (!next) { setStatus(1); return; }
++    if (MIDIPortConnectSource(port,next,(void *)generation)!=noErr) { setStatus(-2); return; }
++    source=next;
++    setStatus(2);
++}
++
++static BOOL prepare(void) {
++    if (!client && MIDIClientCreateWithBlock(CFSTR("iDream input"),&client,
++        ^(const MIDINotification *n) {
++            if (n->messageID==kMIDIMsgObjectAdded || n->messageID==kMIDIMsgObjectRemoved ||
++                n->messageID==kMIDIMsgSetupChanged || n->messageID==kMIDIMsgPropertyChanged)
++                dispatch_async(io,^{ connectKeyboard(); });
++        })!=noErr) return NO;
++    if (!port && MIDIInputPortCreateWithProtocol(client,CFSTR("Keyboard"),kMIDIProtocol_1_0,&port,
++        ^(const MIDIEventList *list, void *ref){ receive(list,ref); })!=noErr) return NO;
++    return YES;
++}
++
++static void startQueue(void) {
++    static dispatch_once_t once;
++    dispatch_once(&once,^{
++        io=dispatch_queue_create("idream.midi",dispatch_queue_attr_make_with_qos_class(
++            DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
++        flush=dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD,0,0,io);
++        dispatch_source_set_event_handler(flush,^{
++            if (!enabled || !active || !source || !attached) return;
++            IDMidiEvent events[128];
++            os_unfair_lock_lock(&gate);
++            unsigned n=id_midi_take(&incoming,events,128), left=incoming.count;
++            os_unfair_lock_unlock(&gate);
++            if (n) henge_vm_midi(1,events,n,0,NULL);
++            if (left) dispatch_source_merge_data(flush,1);
++        });
++        dispatch_resume(flush);
++    });
++}
++void id_midi_host_release(void) {
++    startQueue();
++    dispatch_async(io,^{ if (attached && enabled) releaseAll(); });
++}
++
++/* The Details meter calls this once per second while enabled. Also called at
++   mode, scene and session transitions, including boot and snapshot resume. */
++void id_midi_host_set(int on, int foreground) {
++    startQueue();
++    dispatch_async(io,^{
++        enabled=!!on;
++        active=!!foreground;
++        if (!enabled || !active) {
++            disconnectKeyboard();
++            if (port) { MIDIPortDispose(port); port=0; }
++            if (client) { MIDIClientDispose(client); client=0; }
++            if (!enabled) {
++                henge_vm_midi(0,NULL,0,0,NULL);
++                attached=NO;
++                __atomic_store_n(&delivered,0,__ATOMIC_RELEASE);
++            }
++            setStatus(0);
++            return;
++        }
++        unsigned count=0;
++        if (!henge_vm_midi(1,NULL,0,0,&count)) {
++            disconnectKeyboard(); attached=NO; setStatus(0); return;
++        }
++        if (!attached) { baseline=count; attached=YES; }
++        __atomic_store_n(&delivered,count-baseline,__ATOMIC_RELEASE);
++        if (!prepare()) { setStatus(-1); return; }
++        if (!source) connectKeyboard();
++    });
++}
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -423,6 +423,7 @@
+ /* No synchronous stops or guest addresses. The monotonic counters are
+    reset by machine initialization only. Counts are summed wall times
+    across workers, including any preemption, not thread CPU times. */
++void henge_vm_share_waits(int on) { hv_pvg_metal_share_waits(on); }
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable) {
+     if (!lock_running()) return 0;
+     HvMachine *m = hv_vm_machine();
+@@ -448,8 +449,9 @@
+     HvPvgLite *pvg = hv_vm_board()->pvg;
+     int extended = ok && capacity >= 14 && pvg;
+     hv_pvg_probe_sample(pvg, extended ? out + 5 : NULL, extended && enable);
+-    pthread_rwlock_unlock(&api_lock);
+-    return ok ? (extended ? 14 : 5) : 0;
++    if (extended && capacity>=15) out[14]=hv_pvg_probe_shared_count(pvg);
++    pthread_rwlock_unlock(&api_lock);
++    return ok ? (extended ? (capacity>=15?15:14) : 5) : 0;
+ }
+ 
+ /* Sample just twice during a measurement. Borrow only the existing CPU
+@@ -621,6 +623,17 @@
+     hv_vm_absolute_pointer(px, py, buttons);
+     pthread_rwlock_unlock(&api_lock);
+ }
++int henge_vm_midi(int enabled, const void *events, unsigned n, int panic, unsigned *sent) {
++    if (!lock_running()) return 0;
++    HvVmapple *b=hv_vm_board();
++    int ok=b && b->usb;
++    if (ok) {
++        unsigned count=hv_xhci_midi(b->usb,enabled,events,n,panic);
++        if (sent) *sent=count;
++    }
++    pthread_rwlock_unlock(&api_lock);
++    return ok;
++}
+ void henge_vm_touch_panel(int enabled, const uint8_t *frame) {
+     if (!lock_running()) return;
+     HvVmapple *b = hv_vm_board();
+@@ -631,6 +644,22 @@
+     if (!lock_running()) return;
+     hv_vm_absolute_cancel();
+     pthread_rwlock_unlock(&api_lock);
++}
++void henge_vm_set_monitor_mode(int mode) { hv_pvg_lite_monitor_mode(mode); }
++void henge_vm_set_monitor_layer(void *layer) { hv_vm_set_monitor_layer(layer); }
++int henge_vm_monitor_mode(void) {
++    if (!lock_running()) return -1;
++    HvVmapple *b=hv_vm_board();
++    int mode=b ? hv_pvg_lite_monitor_mode_active(b->pvg) : -1;
++    pthread_rwlock_unlock(&api_lock);
++    return mode;
++}
++int henge_vm_monitor_status(void) {
++    if (!lock_running()) return 0;
++    HvVmapple *b=hv_vm_board();
++    int s=b ? hv_pvg_lite_monitor_status(b->pvg) : 0;
++    pthread_rwlock_unlock(&api_lock);
++    return s;
+ }
+ void henge_vm_set_display_layer(void *layer) {
+     /* vm.c serializes this with unpublishing the old display before free.
+diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -125,6 +125,7 @@
+ uint64_t henge_vm_elapsed_timers(void);
+ int henge_vm_active_translation(void);
+ int henge_vm_vcpu_times(uint64_t *times, int capacity);
++void henge_vm_share_waits(int on);
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable);
+ uint64_t henge_vm_swap_stamp(uint64_t number);
+ /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
+@@ -135,6 +136,11 @@
+ void henge_vm_touch_button(int down); /* the pad's full press (a click) */
+ void henge_vm_absolute_pointer(int px, int py, int buttons); /* 0..32767 absolute touch pointer */
+ int henge_touch_link_take(void);
++int henge_vm_midi(int enabled, const void *events, unsigned n, int panic, unsigned *sent);
++void id_midi_host_set(int enabled, int active);
++int id_midi_host_status(void);
++unsigned id_midi_host_count(void);
++void id_midi_host_release(void);
+ void henge_vm_touch_panel(int enabled, const uint8_t *frame);
+ uint64_t henge_vm_jit_reserved_bytes(void);
+ uint32_t henge_vm_jit_generation(void);
+@@ -156,6 +162,10 @@
+    the kernel has not got that far. A successful call returns an owned copy;
+    release it with henge_vm_free_display after use. */
+ /// Where the Mac's GPU frames go: a CAMetalLayer. Keep it alive while the machine runs.
++void henge_vm_set_monitor_mode(int mode);
++void henge_vm_set_monitor_layer(void *layer);
++int henge_vm_monitor_status(void);
++int henge_vm_monitor_mode(void);
+ void henge_vm_set_display_layer(void *layer);
+ /// How many frames have gone to it.
+ uint64_t henge_vm_gpu_frames(void);
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -64,7 +64,9 @@
+     let mac: VirtualMac
+     let close: () -> Void
+ 
+-    @StateObject private var display = DisplayRouter()
++    @StateObject private var display = DisplayRouter(monitorMode: AccessoryKey.chosenMode)
++    @AppStorage(AccessoryKey.midi) private var midiEnabled = false
++    @AppStorage("henge.shareMetalWaits") private var shareWaits = true
+     @State private var error: String?
+     @State private var state: Int32 = 0
+     @State private var bootAttempt = 0
+@@ -143,6 +145,7 @@
+ 
+ 
+     private var touchMode: TrackpadTouchMode {
++        if display.preview { return .trackpad }
+         if nativeTouch { return .nativePanel }
+         if loginPointer { return .directPointer }
+         return TrackpadTouchMode(rawValue: touchModeRaw) ?? .trackpad
+@@ -194,7 +197,7 @@
+                 typing: keyboard == .systemIME,
+                 sillKeyboardOpen: false,
+                 centre: zoomCentre,
+-                aspect: mac.aspect,
++                aspect: display.preview ? (16.0 / 9.0) : mac.aspect,
+                 protect: Device.isPad && protectMenu,
+                 toolbar: Device.isPad && !controlsHidden
+             )
+@@ -365,7 +368,11 @@
+             PointerLock.set(!needsPointer)
+             if !needsPointer { KeyboardCatcher.restoreFocus() }
+         }
++        .onChange(of: midiEnabled) { on in
++            id_midi_host_set(on ? 1 : 0, scenePhase == .active ? 1 : 0)
++        }
+         .onChange(of: scenePhase) { phase in
++            if midiEnabled { id_midi_host_set(1, phase == .active ? 1 : 0) }
+             let currentMac = runningMac ?? mac
+             guard phase != .active else {
+                 display.refresh()
+@@ -397,6 +404,7 @@
+         }
+         .onAppear {
+             henge_vm_cursor_separate(separateCursor ? 1 : 0)
++            henge_vm_share_waits(shareWaits ? 1 : 0)
+             PointerLock.captureEnabled = lockMouse
+             UIApplication.shared.isIdleTimerDisabled = true
+             henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
+@@ -405,6 +413,7 @@
+         }
+         .onDisappear {
+             UIApplication.shared.isIdleTimerDisabled = false
++            if midiEnabled { id_midi_host_set(0, 0) }
+             henge_vm_touch_panel(0, nil)
+             zoomFollowing?.cancel()
+             StickyKeys.shared.releaseAll()
+@@ -820,6 +829,7 @@
+     private var details: some View {
+         NavigationStack {
+             List {
++                AccessoryDetails(display: display, presented: $showDetails)
+                 Section("Input & Display") {
+                     if Device.isPad {
+                         Toggle("Automatic native touch", isOn: $autoNativeTouch)
+@@ -842,6 +852,9 @@
+                     Text("With adaptive cooling, the link requests 30 Hz at rest and under high heat. At Fair, keep a selected 120 Hz while active or turn off the preference to cap it at 60 Hz. iPadOS may set a lower rate.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Show frame rate", isOn: $showFrameMeter)
++                    Toggle("Share Metal completions", isOn: $shareWaits)
++                        .disabled(sampleAfter != nil)
++                        .onChange(of: shareWaits) { flag in henge_vm_share_waits(flag ? 1 : 0) }
+                     Toggle("Separate Mac cursor", isOn: $separateCursor)
+                         .disabled(sampleAfter != nil)
+                     Button(sampleAfter == nil ? "Measure 10 seconds" : "Cancel measurement") {
+@@ -1130,6 +1143,7 @@
+         CameraForwarder.shared.register()
+         EngineTuning.apply()
+         applyHostHeat(ProcessInfo.processInfo.thermalState)
++        henge_vm_set_monitor_mode(Int32(display.monitorMode))
+         henge_vm_set_display(UInt32(liveMac.screen.width), UInt32(liveMac.screen.height))
+         if liveMac.isRetina {
+             henge_vm_set_display_mm(UInt32(Device.retinaMM.width), UInt32(Device.retinaMM.height))
+@@ -1284,6 +1298,16 @@
+             }
+             tick += 1
+             let report = tick % 10 == 0
++            if report && state == 1 {
++                if midiEnabled && scenePhase == .active { id_midi_host_set(1, 1) }
++                let mode = Int(henge_vm_monitor_mode())
++                if mode >= 0 && mode != display.monitorMode {
++                    display.adoptMode(mode)
++                    let p = MacPresentation(display: display, aspect: mac.aspect)
++                    if display.extended { MonitorSession.shared.begin(p) }
++                    else { MonitorSession.shared.end(p) }
++                }
++            }
+             let sampled = ProcessInfo.processInfo.systemUptime
+             if state == 1 && sampled >= nextHistory {
+                 activityHistory.take(time: sampled, cpu: henge_vm_app_cpu_us(),
+@@ -1311,7 +1335,7 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
+-                    var engine = [UInt64](repeating: 0, count: 14)
++                    var engine = [UInt64](repeating: 0, count: 15)
+                     let begin: Int32 = sampleStart == nil ? 1 : 0
+                     let valid = engine.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -153,6 +153,7 @@
+                     }
+                     .listRowBackground(Desk.card)
+                 }
++                AccessorySettings()
+                 Section(L10n.text("Performance & Engine Tuning")) {
+                     Picker(L10n.text("Display Refresh Rate"), selection: $refreshRate) {
+                         Text("30 Hz").tag(30)
+diff --git a/ios/project.yml b/ios/project.yml
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -73,6 +73,7 @@
+           - "$(inherited)"
+           # The engine (make ios-lib) and what its network needs (scripts/fetch_deps.sh).
+           - "-lhengevm"
++          - "-framework CoreMIDI"
+           # The installer (tools/build_ios_restore.sh): libirecovery, usbmuxd, idevicerestore and their libraries.
+           - "-lhengerestore"
+           - "-lz"
+diff --git a/tests/accessory_probe.py b/tests/accessory_probe.py
+new file mode 100644
+--- /dev/null
++++ b/tests/accessory_probe.py
+@@ -0,0 +1,19 @@
++from pathlib import Path
++import sys
++def between(name,a,b):
++    s=Path(name).read_text(encoding='utf-8')
++    return s[s.index(a):s.index(b,s.index(a))]
++src=between('devices/pvg_lite.c','static uint32_t display_w =','/* Task memory:') + between('devices/xhci.c','static const char *const midi_names','static const struct HvXhciDev devs')
++src+=between('core/cpu.h','typedef struct HvTlbEntry {','#define HV_TLB_BITS')
++src+=between('core/machine.h','#define HV_STASHES','typedef struct HvPerCpu {')
++src+="""
++typedef struct { HvTlbStash stash[HV_STASHES]; } HvPerCpu;
++#define PAGE_MASK ((1ull<<HV_TLB_PAGE_BITS)-1)
++"""
++src+=between('core/mmu.c','/* An invalidation normally inspects','/* Forget the stashed entries for va')
++scans=between('core/mmu.c','/* Forget the stashed entries for va','void hv_tlb_stash_drop(HvCpu *cpu')
++assert scans.count('if (!id_may_contain(')==2
++reference=''.join(line for line in scans.splitlines(True) if 'if (!id_may_contain(' not in line)
++src+=scans+reference.replace('static void stash_drop_','static void old_drop_')
++src+=between('core/mmu.c','static inline int id_user_page(','static int user_entry(')
++Path(sys.argv[1]).write_text(src,encoding='utf-8')
+diff --git a/tests/display_engine_stub.h b/tests/display_engine_stub.h
+--- a/tests/display_engine_stub.h
++++ b/tests/display_engine_stub.h
+@@ -1,2 +1,3 @@
+ /* The one engine call DisplayRouter makes, so the router can be tested on a Mac without the engine. */
+ void henge_vm_set_display_layer(void *layer);
++void henge_vm_set_monitor_layer(void *layer);
+diff --git a/tests/test_accessory.c b/tests/test_accessory.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_accessory.c
+@@ -0,0 +1,243 @@
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++#include "idream_midi.h"
++
++/* Only physical memory and diagnostics are mocked. The runner includes the
++   production device descriptors, display mode, ack and swap functions below. */
++typedef struct {
++    void *m;
++    uint64_t display_pa, swaps, monitor_pa, monitor_swaps;
++    int monitor_mode, monitor_status, log;
++} HvPvgLite;
++static uint32_t ram[0xc000 / 4];
++static uint8_t *hv_phys_ptr(void *m, uint64_t pa,unsigned len) {
++    (void)m;
++    return pa && pa<=sizeof ram && len<=sizeof ram-pa ? (uint8_t *)ram+pa : NULL;
++}
++static int task_read(HvPvgLite *p, uint32_t task, uint64_t off, void *to, uint32_t n) {
++    (void)p; (void)task; (void)off; (void)to; (void)n;
++    return -1;
++}
++#ifdef _MSC_VER
++/* Single-threaded harness only. Clang exercises the real atomics. */
++#define __atomic_load_n(p,mo) (*(p))
++#define __atomic_store_n(p,v,mo) (*(p)=(v))
++#define __atomic_fetch_or(p,v,mo) (*(p)|=(v))
++#endif
++#include "devices-under-test.inc"
++static void check_displays(void) {
++    for (int mode=0;mode<=4;mode++) {
++        memset(ram,0,sizeof ram);
++        HvPvgLite dev={0};
++        hv_pvg_lite_set_mode(2752,2064);
++        hv_pvg_lite_set_size_mm(265,199);
++        hv_pvg_lite_monitor_mode(mode);
++        dev.monitor_mode=monitor_mode;
++        display_set_page(&dev,1,0x8000);
++        display_set_page(&dev,0,0x4000);
++        display_set_page(&dev,1,0x4000); /* must reject alias */
++        display_set_page(&dev,3,0x4000);
++        display_set_page(&dev,1,0xc000);
++        uint32_t *a=(uint32_t *)pipe_page(&dev,0),*b=(uint32_t *)pipe_page(&dev,1);
++        assert(a && a[0x210/4]==((2064u<<16)|2752u));
++        assert(a[0x14/4]==((199u<<16)|265u));
++        assert(a[0x214/4]==(120u<<16) && a[0x100/4]==4);
++        assert(((uint16_t *)a)[9]==0 && !pipe_page(&dev,42));
++        if (!mode) { assert(!b && !dev.monitor_status); continue; }
++        unsigned width=mode==2?2560:mode==3?3840:1920;
++        assert(b && b!=a && ((uint16_t *)b)[9]==1 && dev.monitor_status==1);
++        assert(b[0x210/4]==((width*9/16)<<16|width));
++        assert(b[0x214/4]==((mode==4?120u:60u)<<16));
++        display_ack(&dev,1,123);
++        assert(dev.monitor_status==2 && b[0xfbc/4]==123 && !a[0xfbc/4]);
++        display_ack(&dev,0,234);
++        assert(a[0xfbc/4]==234 && b[0xfbc/4]==123);
++        for (uint32_t k=1;k<=10000;k++) {
++            uint32_t args[]={0,0,0,0,5,6,7,8,9,10};
++            uint32_t short_args[]={1,0,0,0};
++            display_swap(&dev,k,args,sizeof args);
++            if (k%2==0) display_swap(&dev,10000+k,short_args,sizeof short_args);
++            assert(a[0xf98/4]==k && b[0xf98/4]==k/2);
++            assert(a[0xfb0/4]==k && (k<2 || b[0xfb0/4]==10000+(k&~1u)));
++            assert(a[0xf80/4]==5 && b[0xf80/4]==0);
++        }
++        assert(dev.monitor_status==3 && dev.swaps==10000 && dev.monitor_swaps==5000);
++        assert(b[0x100/4]==6 && a[0x100/4]==6);
++    }
++    puts("PASS 285 dual displays: all modes, port IDs, page isolation, acks, 60000 interleaved swaps");
++}
++static void check_midi(void) {
++    assert(sizeof midi_device==18 && sizeof midi_config==midi_config[2]);
++    assert(midi_names[2] && midi_config[4]==2 && midi_config[41]==36 && !midi_config[42]);
++    unsigned i=0,ds=0;
++    while (i<sizeof midi_config) {
++        assert(midi_config[i]>=2 && midi_config[i]<=sizeof midi_config-i);
++        ++ds; i+=midi_config[i];
++    }
++    assert(ds==9 && i==72);
++    IDMidiQueue q={0};
++    IDMidiSysex sysex={0};
++    IDMidiEvent out[128];
++    for (unsigned chan=0;chan<16;chan++) {
++        for (unsigned pitch=0;pitch<128;pitch++) {
++            uint32_t input[]={0x20900060u|(chan<<16)|(pitch<<8),0x20b0407fu|(chan<<16),
++                              0x20800000u|(chan<<16)|(pitch<<8),0x20b04000u|(chan<<16)};
++            id_midi_ump(&q,&sysex,input,4);
++            assert(id_midi_usb(&q,out,3)==0);
++            assert(id_midi_usb(&q,out,4)==4 && out[0].cin==9);
++            assert(out[0].data1==pitch && out[0].status==144+chan && out[0].data2==96);
++            assert(id_midi_usb(&q,out,512)==12 && out[0].cin==11 && out[0].data2==127);
++            assert(out[1].cin==8 && out[1].data1==pitch && out[2].data2==0);
++        }
++    }
++    const uint32_t mix[]={0x40ffffff,0x20903040,0x20C1067F,0x20D2007F,0x20E30040,
++                          0x10f80000,0x10f27f01,0x10f1017f,0x10f60000,0x30160102,0x03040506};
++    id_midi_ump(&q,&sysex,mix,sizeof mix/4);
++    assert(id_midi_take(&q,out,128)==9);
++    assert(out[0].cin==12 && out[0].data2==0 && out[1].cin==13 && !out[1].data2);
++    assert(out[2].cin==14 && out[2].data2==64 && out[3].cin==15 && out[4].cin==3);
++    assert(out[5].cin==2 && out[6].cin==5 && out[7].cin==4 && out[7].status==240);
++    const uint32_t end[]={0x30310700,0,0x30ff0000,0,0x30000000};
++    id_midi_ump(&q,&sysex,end,5);
++    assert(id_midi_take(&q,out,128)==1 && out[0].cin==7 && out[0].data2==247);
++    for (i=0;i<=ID_MIDI_CAPACITY;i++) id_midi_push(&q,(IDMidiEvent){9,144,48,100});
++    assert(q.overflow==1 && q.count==49);
++    assert(id_midi_usb(&q,out,1024)==60);
++    assert(id_midi_usb(&q,out,64)==64);
++    id_midi_panic(&q);
++    assert(id_midi_take(&q,out,128)==48 && q.count==0);
++    for (i=0;i<16;i++) {
++        assert(out[i*3].status==176+i && out[i*3].data1==64);
++        assert(out[i*3+1].data1==120 && out[i*3+2].data1==123);
++    }
++    puts("PASS 285 USB MIDI: descriptor walk, all channels, releases, CC, pitch, SysEx, mixed and truncated UMP, overflow");
++}
++#include "idream_fence.h"
++static void check_fences(void) {
++    static IDFenceBook book;
++    static IDFenceLane *pending[256];
++    static uint32_t seed, head, tail, retired, sent;
++    static IDStamp log[200128];
++    IDStamp after[ID_FENCE_LIMIT];
++    uint64_t a=0,b=0;
++    assert(!id_fence_open(&book,1,0) && !id_fence_open(&book,2,1));
++    IDFenceLane *f=id_fence_open(&book,4,6);
++    assert(f && !id_fence_share(&book,4,8,1,1) && !id_fence_share(&book,5,6,1,1));
++    for(unsigned i=0;i<ID_FENCE_LIMIT;i++) assert(id_fence_share(&book,4,6,1,i));
++    assert(!id_fence_share(&book,4,6,1,100));
++    assert(id_fence_close(&book,f,after)==ID_FENCE_LIMIT);
++    assert(!id_fence_share(&book,4,6,1,100));
++    for(unsigned i=0;i<ID_FENCE_LIMIT;i++) assert(after[i].channel==1 && after[i].stamp==i);
++    unsigned joined=0, fallback=0;
++    for(unsigned i=0;i<200000 || head!=tail;i++) {
++        seed=seed*1664525u+1013904223u;
++        unsigned choice=seed>>24;
++        if ((head<tail && (choice<81 || i>=200000)) || tail-head>=224) {
++            IDFenceLane *p=pending[head++%256];
++            assert(log[retired].stamp==head);
++            retired++;
++            unsigned n=id_fence_close(&book,p,after);
++            for(unsigned j=0;j<n;j++,retired++) {
++                assert(retired<sent);
++                assert(log[retired].stamp==after[j].stamp && log[retired].channel==after[j].channel);
++            }
++        } else if (choice<101) {
++            if (choice&1) a++; else b++;
++        } else {
++            unsigned channel=seed&15;
++            if (choice>=174 && id_fence_share(&book,a,b,channel,i)) {
++                log[sent++]=(IDStamp){channel,i};
++                joined++;
++            } else {
++                IDFenceLane *p=id_fence_open(&book,a,b);
++                if (!p) fallback++;
++                pending[tail%256]=p;
++                tail++;
++                log[sent++]=(IDStamp){channel,tail};
++            }
++        }
++    }
++    assert(!book.tail && retired==sent && joined>1000 && fallback>1000);
++    for(unsigned i=0;i<ID_FENCE_LANES;i++) assert(!book.lanes[i].active);
++    printf("PASS 285 ordered completions, %u stamps, %u shares, %u busy/overlap fallbacks\n",sent,joined,fallback);
++}
++#include <time.h>
++static uint64_t rng=2193;
++static uint64_t nextval(void) { rng=rng*6364136223846793005ull+1442695040888963407ull; return rng; }
++static HvPerCpu refcpu, testcpu;
++static HvTlbEntry refslots[HV_STASHES][HV_STASH_CAP], testslots[HV_STASHES][HV_STASH_CAP];
++static void prepare(unsigned count, int tagged) {
++    for(unsigned j=0;j<HV_STASHES;j++) {
++        HvTlbStash *s=&testcpu.stash[j];
++        s->ent=testslots[j];
++        s->ttbr0=(uint64_t)(j%4)<<48 | 1;
++        s->indexed=0;
++        uint64_t bits[32]={0};
++        for(unsigned k=0;k<count;k++) {
++            HvTlbEntry *e=&s->ent[k];
++            uint64_t page=(tagged ? nextval() & 0xff7fffffffffc000ull : (uint64_t)(k+j)<<14);
++            if (tagged && k<4) page=(uint64_t[]){0,63ull<<14,64ull<<14,2047ull<<14}[k];
++            memset(e,0x80,sizeof *e);
++            e->addend=(int64_t)nextval();
++            e->read_tag=page-HV_TLB_ADJ;
++            if (k%3==1) { e->write_tag=e->read_tag; e->read_tag=HV_TLB_INVALID; }
++            if (k%3==2) { e->exec_tag=hv_exec_key(page,e->addend); e->read_tag=HV_TLB_INVALID; }
++            uint64_t tag=0;
++            assert(id_user_page(e,&tag) && tag==page);
++            id_index_page(bits,tag);
++        }
++        id_publish_pages(s,bits,count);
++        refcpu.stash[j]=*s;
++        refcpu.stash[j].ent=refslots[j];
++        memcpy(refslots[j],testslots[j],sizeof testslots[j]);
++    }
++}
++static void check_stash(void) {
++    unsigned counts[]={0,1,15,16,17,33,255,1024};
++    unsigned spans[]={1,2,63,64,65,127,128,129,2049};
++    for(unsigned round=0;round<128;round++) {
++        unsigned count=counts[round%8];
++        prepare(count,1);
++        if (round>=96) testcpu.stash[3].indexed=0;
++        for(unsigned k=0;k<192;k++) {
++            uint64_t va=nextval();
++            int asid=(int)((nextval()>>32)%6)-1;
++            uint64_t span=spans[(nextval()>>32)%9];
++            if (k==0) { va=0xffffffffffffc000ull;span=2;asid=-1; }
++            if (k==1) { va=2046ull<<14;span=2;asid=-1; }
++            if (k==2) { va=0x71000000000fc011ull;span=2;asid=-1; }
++            if (count && k>2 && (k%3)) {
++                unsigned j=(unsigned)(nextval()>>32)%HV_STASHES;
++                HvTlbEntry *e=&refslots[j][(unsigned)(nextval()>>32)%count];
++                uint64_t page;
++                if (id_user_page(e,&page)) {
++                    va=page^(nextval()&0xff00000000003fffull);
++                    asid=k%2?(int)(j%4):-1;
++                    if (k%4==2) va-=(span-1)<<14;
++                }
++            }
++            if (k>2 && (k&1)) {
++                old_drop_va(&refcpu,va,asid); stash_drop_va(&testcpu,va,asid);
++            } else {
++                old_drop_range(&refcpu,va,span,asid); stash_drop_range(&testcpu,va,span,asid);
++            }
++            for(unsigned j=0;j<HV_STASHES;j++) assert(!memcmp(refslots[j],testslots[j],count*sizeof(HvTlbEntry)));
++        }
++    }
++    prepare(256,0);
++    assert(!id_may_contain(&testcpu.stash[0],256,1000ull<<14,1));
++    assert(id_may_contain(&testcpu.stash[0],255,1000ull<<14,1));
++    assert(id_may_contain(&testcpu.stash[0],256,2048ull<<14,1));
++    clock_t t=clock();
++    for(unsigned k=0;k<32768;k++) old_drop_va(&refcpu,(uint64_t)(500+k%1200)<<14,-1);
++    clock_t mid=clock();
++    for(unsigned k=0;k<32768;k++) stash_drop_va(&testcpu,(uint64_t)(500+k%1200)<<14,-1);
++    clock_t end=clock();
++    assert(!memcmp(refslots,testslots,sizeof refslots));
++    printf("PASS 285 page invalidation: 24576 comparisons, isolated misses (full/indexed) %.3f / %.3f ms\n",
++            1000.0*(mid-t)/CLOCKS_PER_SEC,1000.0*(end-mid)/CLOCKS_PER_SEC);
++}
++int main(void) { check_displays(); check_midi(); check_fences(); check_stash(); return 0; }
+diff --git a/tests/test_display_router.swift b/tests/test_display_router.swift
+--- a/tests/test_display_router.swift
++++ b/tests/test_display_router.swift
+@@ -6,6 +6,10 @@
+ 
+ @_cdecl("henge_vm_set_display_layer")
+ func recordDisplayLayer(_ layer: UnsafeMutableRawPointer?) { engineLayer = layer }
++
++nonisolated(unsafe) var secondLayer: UnsafeMutableRawPointer?
++@_cdecl("henge_vm_set_monitor_layer")
++func recordMonitorLayer(_ layer: UnsafeMutableRawPointer?) { secondLayer = layer }
+ 
+ @main
+ struct DisplayRouterTests {
+@@ -32,6 +36,28 @@
+         precondition(engineShows(phoneLayer) && !router.isExternal)
+         router.disconnect(monitor)
+         precondition(engineShows(phoneLayer) && !router.isExternal)
++        let dual = DisplayRouter(monitorMode: 1)
++        let ptr = Unmanaged.passUnretained(monitorLayer).toOpaque()
++        let padPtr = Unmanaged.passUnretained(phoneLayer).toOpaque()
++        dual.connect(monitor, layer: monitorLayer, role: .external)
++        precondition(secondLayer == nil)
++        dual.connect(phone, layer: phoneLayer, role: .device)
++        precondition(engineShows(phoneLayer) && secondLayer == ptr && dual.connected && !dual.isExternal)
++        dual.showPreview(true)
++        precondition(!dual.preview)
++        dual.disconnect(monitor)
++        precondition(engineShows(phoneLayer) && !dual.connected && secondLayer == nil)
++        dual.showPreview(true)
++        precondition(dual.preview && engineLayer == nil && secondLayer == padPtr)
++        dual.connect(monitor, layer: monitorLayer, role: .external)
++        precondition(!dual.preview && engineShows(phoneLayer) && secondLayer == ptr)
++        dual.adoptMode(0)
++        precondition(dual.isExternal && engineShows(monitorLayer) && secondLayer == nil)
++        dual.adoptMode(3)
++        precondition(engineShows(phoneLayer) && secondLayer == ptr)
++        dual.disconnect(phone)
++        precondition(engineLayer == nil && secondLayer == nil)
++        print("PASS 285 extended desktop routes, preview, reconnect, resume, shutdown")
+         print("Display router: all checks passed")
+     }
+ }
+diff --git a/tests/test_input_delivery.c b/tests/test_input_delivery.c
+--- a/tests/test_input_delivery.c
++++ b/tests/test_input_delivery.c
+@@ -223,6 +223,50 @@
+     pthread_mutex_destroy(&x.mu);
+ }
+ 
++static void midi_reports(void) {
++    memset(guest,0,sizeof guest);
++    HvXhci x={.m=&machine};
++    pthread_mutex_init(&x.mu,NULL);
++    x.usbcmd=1;
++    x.intr[0].erstsz=1;
++    x.intr[0].seg_base=0x3000;
++    x.intr[0].seg_size=16;
++    x.intr[0].pcs=1;
++    x.slots[1].dev=5;
++    x.slots[1].ep_running[3]=1;
++    x.slots[1].ep[3].dequeue=0x1000;
++    x.slots[1].ep[3].ccs=1;
++    for (unsigned i=0;i<8;i++) {
++        uint32_t trb[4]={0x2000+i*64,0,64,(1u<<10)|33u};
++        memcpy((uint8_t *)guest+16*i,trb,sizeof trb);
++    }
++    hv_xhci_midi(&x,1,NULL,0,0);
++    hv_xhci_poll(&x);
++    assert((x.portsc[5]&1) && x.slots[1].ep[3].dequeue==0x1000);
++    IDMidiEvent events[]={{9,0x90,60,112},{11,0xb0,64,127},{8,0x80,60,0}};
++    hv_xhci_midi(&x,1,events,3,0);
++    hv_xhci_poll(&x);
++    uint8_t *buf=(uint8_t *)guest+0x1000;
++    assert(!memcmp(buf,events,sizeof events) && x.midi_delivered==3 && !x.midi.count);
++    assert(x.slots[1].ep[3].dequeue==0x1010);
++    uint32_t *ring=&guest[0x2000/4];
++    assert(x.intr[0].index==2 && ring[0]==(6u<<24));
++    assert(ring[4]==0x1000 && ring[6]==((13u<<24)|52u));
++    assert(ring[7]==((1u<<24)|(3u<<16)|(32u<<10)|1u));
++    hv_xhci_midi(&x,0,NULL,0,1);
++    hv_xhci_poll(&x);
++    hv_xhci_poll(&x);
++    assert(!(x.portsc[5]&1) && x.midi_delivered==51 && !x.midi.count);
++    assert(!memcmp(buf+64,(uint8_t[]){11,176,64,0},4));
++    assert(!memcmp(buf+252,(uint8_t[]){11,191,123,0},4));
++    hv_xhci_midi(&x,1,events,3,0);
++    hv_xhci_poll(&x);
++    assert(!memcmp(buf+256,events,sizeof events) && x.midi_delivered==54);
++    assert(x.panel_head==x.panel_tail && x.tp_rhead==x.tp_rtail && x.rhead==x.rtail);
++    pthread_mutex_destroy(&x.mu);
++    puts("PASS 285 real xHCI posted transfers, unplug, release, reconnect and HID isolation");
++}
++
+ int main(void) {
+     assert(!hv_machine_add_ram(&machine, 0x1000, sizeof(guest), guest, 0));
+     machine.stats_interval = 1;
+@@ -231,6 +275,7 @@
+     stalled_input();
+     saved_input_validation();
+     absolute_pointer_reports();
++    midi_reports();
+     hv_machine_free(&machine);
+     puts("input delivery: identical mouse events, 3 -> 1 wakes; two-finger movement: one wake, all seven USB reports delivered");
+     return 0;
+diff --git a/tests/test_legacy_external_display.swift b/tests/test_legacy_external_display.swift
+--- a/tests/test_legacy_external_display.swift
++++ b/tests/test_legacy_external_display.swift
+@@ -6,6 +6,10 @@
+ 
+ @_cdecl("henge_vm_set_display_layer")
+ func recordDisplayLayer(_ layer: UnsafeMutableRawPointer?) { engineLayer = layer }
++
++nonisolated(unsafe) var secondLayer: UnsafeMutableRawPointer?
++@_cdecl("henge_vm_set_monitor_layer")
++func recordMonitorLayer(_ layer: UnsafeMutableRawPointer?) { secondLayer = layer }
+ 
+ /// An external display scene as the app has it: records what it was told. Showing the Mac
+ /// attaches a layer the way the real screen view does; stopping it never detaches, because
