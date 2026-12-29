@@ -1,0 +1,313 @@
+--- /dev/null
++++ b/tests/cadence/cadence.S
+@@ -0,0 +1,84 @@
++// Synthetic EL1 guest. Runs through Henge only. One IRQ every 200,000 ticks.
++// x0 pixels, x1 64-byte blocks/update, x2 IRQ times, x3 finished times,
++// x4 period, x5 sample count, x8 strips, x13 active loop or WFI.
++    .text
++    .p2align 14
++    .globl _cadence_begin
++    .globl _cadence_exit
++    .globl _cadence_fault
++    .globl _cadence_vectors
++    .globl _cadence_end
++_cadence_begin:
++    mov x11, #0
++    mov x21, #0
++    mov x17, #0
++    mrs x20, cntvct_el0
++    add x20, x20, x4
++    mov x26, x20
++    msr cntv_cval_el0, x20
++    mov x19, #1
++    msr cntv_ctl_el0, x19
++    msr daifclr, #2
++1:  cmp x11, x21
++    b.ne 4f
++    cbz x13, 2f
++    // Active scene update between timer interrupts.
++    add x17, x17, #1
++    add v1.4s, v1.4s, v0.4s
++    eor v2.16b, v1.16b, v2.16b
++    b 1b
++2:  msr daifset, #2
++    cmp x11, x21
++    b.ne 3f
++    wfi
++3:  msr daifclr, #2
++    b 1b
++4:  mov x9, x21
++    sub x16, x9, #1
++    udiv x10, x16, x8
++    msub x10, x10, x8, x16
++    mul x10, x10, x1
++    add x10, x0, x10, lsl #6
++    dup v0.4s, w9
++    mov x12, x1
++5:  stp q0, q0, [x10]
++    stp q0, q0, [x10, #32]
++    add x10, x10, #64
++    subs x12, x12, #1
++    b.ne 5b
++    mrs x10, cntvct_el0
++    str x10, [x3, x16, lsl #3]
++    mov x11, x9
++    cmp x11, x5
++    b.ne 1b
++    b _cadence_exit
++_cadence_fault:
++    mov x5, #0
++    b _cadence_exit
++_cadence_exit:
++    nop
++    .p2align 11
++_cadence_vectors:
++    b _cadence_fault
++    .space 0x1fc
++    b _cadence_fault
++    .space 0x7c
++    // IRQ taken at EL1 using SP_EL1. Preserve the progress of any current fill.
++    mrs x22, cntvct_el0
++    mrs x23, S3_0_C12_C12_0
++    cmp x23, #27
++    b.ne _cadence_fault
++    cmp x21, x5
++    b.hs _cadence_fault
++    str x22, [x2, x21, lsl #3]
++    add x21, x21, #1
++    cmp x21, x5
++    b.hs 6f
++    add x20, x20, x4
++    msr cntv_cval_el0, x20
++    b 7f
++6:  msr cntv_ctl_el0, xzr
++7:  msr S3_0_C12_C12_1, x23
++    eret
++    .p2align 14
++_cadence_end:
+--- /dev/null
++++ b/tests/cadence/scene.c
+@@ -0,0 +1,155 @@
++/* A software ARM64 EL1 fixture with real translated timer writes, exception
++   entry, acknowledgement, WFI, guest stores and eret. No desktop or GPU. */
++#include "dispatch.h"
++#include "machine.h"
++#include "timer.h"
++#include "clock_wait.h"
++#include <pthread/qos.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#define CHECK(v) do {if (!(v)) {fprintf(stderr,"FAIL scene line %d\n",__LINE__); abort();}} while(0)
++enum { WIDTH=2752, HEIGHT=2064, SZ=WIDTH*HEIGHT*4, PAGE=16384, MAX=1200, PERIOD=200000 };
++enum { DIST=0x10000000, RD=0x11000000 };
++static HvMachine m;
++static HvCpu cpu;
++static _Atomic int kicker_stopped;
++static uint64_t horizon, polls, sleeps, extras, kickCPU;
++static inline uint64_t clock_cpu(void) {
++    return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++}
++#include "controller.inc"
++extern const unsigned char cadence_begin[],cadence_exit[],cadence_fault[],cadence_vectors[],cadence_end[];
++static const char *names[]={"active","parked","screen"};
++static uint64_t timer(HvMachine *vm,HvCpu *v) {
++    return hv_timer_update(vm->gic,v);
++}
++static void write32(uint64_t addr,uint32_t value) {
++    CHECK(hv_phys_write(&m,addr,&value,sizeof value)==0);
++}
++static void configure(void) {
++    CHECK(!hv_machine_init(&m,8<<20));
++    hv_knob[HV_K_GROUPS]=HV_GROUPS_REUSE_STARTUP;
++    hv_knob[HV_K_SYNCWAIT]=2;
++    hv_knob[HV_K_SUPERBLOCKS]=1;
++    hv_cpu_reset(&cpu,&m);
++    CHECK(m.jump_mode==2 && m.share_miss_code && m.chain && !m.big_lock_on);
++    cpu.cpacr_el1=3u<<20;
++    cpu.vbar_el1=(uintptr_t)cadence_vectors;
++    cpu.pc=(uintptr_t)cadence_begin;
++    m.stop_pc=(uintptr_t)cadence_exit;
++    m.stop_pc2=(uintptr_t)cadence_fault;
++    HvGic *g=hv_gicv3_create(&m,DIST,RD);
++    CHECK(g);
++    write32(DIST,3);
++    write32(RD+0x14,0);
++    write32(RD+0x10080,1u<<HV_PPI_VTIMER);
++    write32(RD+0x10100,1u<<HV_PPI_VTIMER);
++    write32(RD+0x10418,0x80000000u);
++    m.icc_write(&m,&cpu,(3<<14)|(4<<7)|(6<<3),0xff);
++    m.icc_write(&m,&cpu,(3<<14)|(12<<7)|(12<<3)|7,1);
++    CHECK(g->cpu[0].enabled[27] && g->cpu[0].group[27] && g->cpu[0].igrpen1);
++    m.tick=timer;
++    m.timing_active=1;
++    hv_vm_set_precise_timers(1);
++}
++static int cmp(const void *a,const void *b) {
++    uint64_t x=*(const uint64_t *)a,y=*(const uint64_t *)b;
++    return (x>y)-(x<y);
++}
++static void trial(int round,int scene,int mode,unsigned frames) {
++    CHECK(frames>0 && frames<=MAX);
++    const unsigned windows[]={0,1,3,10};
++    horizon=windows[mode]*ID_POLL_TICKS;
++    polls=sleeps=extras=kickCPU=0;
++    configure();
++    const unsigned bytes=(SZ+PAGE-1)&~(PAGE-1);
++    unsigned char *data=aligned_alloc(PAGE,bytes+3*PAGE);
++    CHECK(data && (uintptr_t)cadence_vectors%2048==0);
++    memset(data,0,bytes+3*PAGE);
++    CHECK(hv_machine_add_ram(&m,(uintptr_t)cadence_begin,cadence_end-cadence_begin,(void *)cadence_begin,1)==0);
++    CHECK(hv_machine_add_ram(&m,(uintptr_t)data,bytes+3*PAGE,data,0)==0);
++    uint64_t *irq=(void *)(data+bytes), *shown=(void *)(data+bytes+PAGE);
++    unsigned strips=scene==2?1:HEIGHT/16;
++    cpu.x[0]=(uintptr_t)data;
++    cpu.x[1]=SZ/64/strips;
++    cpu.x[2]=(uintptr_t)irq;
++    cpu.x[3]=(uintptr_t)shown;
++    cpu.x[4]=PERIOD;
++    cpu.x[5]=frames;
++    cpu.x[8]=strips;
++    cpu.x[13]=scene==0;
++    cpu.sp=(uintptr_t)data+bytes+3*PAGE-256;
++    pthread_t thread;
++    atomic_store(&kicker_stopped,0);
++    uint64_t start=mach_absolute_time();
++    CHECK(pthread_create(&thread,NULL,kicker_thread,NULL)==0);
++    uint64_t initial=clock_cpu();
++    int result=hv_run(&cpu);
++    uint64_t core=clock_cpu()-initial;
++    atomic_store(&kicker_stopped,1);
++    CHECK(!pthread_join(thread,NULL));
++    double wall=(mach_absolute_time()-start)/24000000.0;
++    if (result!=HV_EXIT_HALT || cpu.pc!=m.stop_pc || cpu.x[21]!=frames || cpu.x[11]!=frames) {
++        fprintf(stderr,"FAIL guest exit=%d pc_delta=%lld esr=%llx intid=%llu irq=%llu completed=%llu\n",
++                result,(long long)(cpu.pc-(uintptr_t)cadence_begin),(unsigned long long)cpu.esr_el1,
++                (unsigned long long)cpu.x[23],(unsigned long long)cpu.x[21],(unsigned long long)cpu.x[11]);
++        abort();
++    }
++    CHECK(!cpu.cntv_ctl && !m.percpu[0].irq_line && cpu.x[5]==frames);
++    CHECK((scene!=0 || cpu.x[17]) && !m.percpu[0].wake_pending && !m.stats.block_flushes);
++    CHECK(polls && (mode || sleeps==0));
++    uint64_t late[MAX],sum=0;
++    uint32_t expected[HEIGHT/16]={0};
++    unsigned done=0,onTime=0,over=0,one=0;
++    for (unsigned f=0;f<frames;f++) {
++        uint64_t ideal=cpu.x[26]+(uint64_t)PERIOD*f;
++        CHECK(irq[f]>=ideal && (!f || irq[f]>=irq[f-1]));
++        late[f]=irq[f]-ideal;
++        sum+=late[f];
++        one+=late[f]>=24000;
++        over+=late[f]>=PERIOD;
++        if (shown[f]) {
++            CHECK(shown[f]>=irq[f]);
++            expected[f%strips]=f+1;
++            done++;
++            onTime+=shown[f]<ideal+PERIOD;
++        }
++    }
++    CHECK(done && done<=frames && onTime<=done && shown[frames-1] && !shown[frames] && !irq[frames]);
++    uint32_t *pixels=(void *)data;
++    for (unsigned i=0;i<SZ/4;i++)
++        CHECK(pixels[i]==expected[i/(SZ/4/strips)]);
++    qsort(late,frames,sizeof *late,cmp);
++    printf("SCENE round=%d pattern=%s horizon=%u n=%u mean=%.2f p50=%.2f p95=%.2f p99=%.2f over1=%u over8=%u done=%u fit=%u wall=%.4f poll=%llu extra=%llu kernel=%llu cpu=%.3f guest=%.3f wfi=%llu\n",
++        round,names[scene],windows[mode],frames,(double)sum/frames/24,late[(frames-1)/2]/24.,
++        late[(95*frames+99)/100-1]/24.,late[(99*frames+99)/100-1]/24.,
++        one,over,done,onTime,wall,(unsigned long long)polls,(unsigned long long)extras,
++        (unsigned long long)sleeps,kickCPU/wall/1e6,core/wall/1e6,(unsigned long long)m.stats.wfi);
++    fflush(stdout);
++    HvGic *g=m.gic;
++    pthread_mutex_destroy(&g->mu);
++    free(g);
++    hv_machine_free(&m);
++    free(data);
++}
++int main(void) {
++    mach_timebase_info_data_t tb;
++    CHECK(mach_timebase_info(&tb)==KERN_SUCCESS && 24*tb.numer==1000*tb.denom);
++    CHECK(ID_CAN_PARK);
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    const int order[4][4]={{0,1,3,2},{1,2,0,3},{2,3,1,0},{3,0,2,1}};
++    for (int s=0;s<3;s++) trial(-1,s,3,36);
++    puts("PASS 108 live EL1 timer interrupts and full-buffer checks");
++    for (int i=0;i<8;i++) for (int stage=0;stage<3;stage++) {
++        int s=(stage+i)%3;
++        for (int slot=0;slot<4;slot++) {
++            trial(i,s,order[(i+s)%4][slot],720);
++        }
++    }
++    puts("PASS 69120 EL1 interrupts, 96 balanced trials and 96 complete pixel checks");
++    return 0;
++}
+--- /dev/null
++++ b/tests/cadence/clock_wait.h
+@@ -0,0 +1,33 @@
++/* Same time base as the guest. Use the kernel only inside a selected
++   horizon. Spurious returns or unsupported platforms use the old wait. */
++#ifndef ID_CLOCK_WAIT_H
++#define ID_CLOCK_WAIT_H
++#include "idream_park.h"
++#include "idream_deadline.h"
++#include <mach/mach_time.h>
++static inline int id_poll_near(uint64_t start,uint64_t due,uint64_t horizon) {
++    return horizon && due && (due <= start || due-start <= horizon);
++}
++static inline int id_poll_sleep(uint64_t target,int near) {
++#if ID_CAN_PARK
++    if (near) {
++        if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
++            uint64_t at=mach_absolute_time();
++            if (at>=target) return 0;
++            uint64_t span=target-at;
++            if (span<=ID_POLL_TICKS) {
++                int word=0;
++                (void)os_sync_wait_on_address_with_timeout(&word,0,sizeof word,
++                    OS_SYNC_WAIT_ON_ADDRESS_NONE,OS_CLOCK_MACH_ABSOLUTE_TIME,span*1000/24);
++                if (mach_absolute_time()<target) mach_wait_until(target);
++                return 1;
++            }
++        }
++    }
++#else
++    (void)near;
++#endif
++    mach_wait_until(target);
++    return 0;
++}
++#endif
+--- /dev/null
++++ b/tests/cadence/controller.py
+@@ -0,0 +1,29 @@
++"""Use the real active-vCPU polling loop with instrumented wait calls."""
++from pathlib import Path
++def emit(src):
++    a=src.index('static _Atomic int precise_timers;')
++    k=src.index('static void *kicker_thread(',a)
++    end=src.index('\n}',k)+2
++    data=src[a:end]
++    def change(old,new):
++        nonlocal data
++        assert data.count(old)==1,old
++        data=data.replace(old,new)
++    scan='''            for (int i = 0; i < m.ncpus; ++i)
++                target = id_deadline_pick(start, poll, target, id_active_due(i));'''
++    change(scan,'''            int near=0;
++            for (int i = 0; i < m.ncpus; ++i) {
++                uint64_t due=id_active_due(i);
++                near |= id_poll_near(start,due,horizon);
++                target = id_deadline_pick(start, poll, target, due);
++            }''')
++    change('    uint32_t tick = 0;', '    uint64_t initial=clock_cpu();\n    uint32_t tick = 0;')
++    change('mach_wait_until(target);', 'extras++; sleeps+=id_poll_sleep(target,near);')
++    change('mach_wait_until(poll);', 'polls++; sleeps+=id_poll_sleep(poll,near);')
++    change('    return NULL;', '    kickCPU=clock_cpu()-initial;\n    return NULL;')
++    return data+'\n'
++if __name__=='__main__':
++    Path('tests/cadence/controller.inc').write_text(emit(Path('host/vm.c').read_text()))
++    with Path('Makefile').open('a') as f:
++        f.write('\n$(B)/test_scene: tests/cadence/scene.c tests/cadence/cadence.S $(ENGINE) $(B)/gicv3.o $(B)/timer.o | $(B)\n')
++        f.write('\t$(CC) $(CFLAGS) -mmacosx-version-min=15.0 $^ -o $@\n')
