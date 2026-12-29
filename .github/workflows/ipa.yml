@@ -1806,10 +1806,10 @@ jobs:
           echo '2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9  ../Recipe/deadline.patch' | shasum -a 256 -c -
           git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/deadline.patch
           echo '6f8be34ada09bd21ab25e3875a28683ed74a7f937e57d5e3a11af230309174d7  devices/pvg_metal.m' | shasum -a 256 -c -
-          echo '3bdc87794e2f7eb17a97e32c479414acb5168deedc3b59ce72ef96d627f0d001  ../Recipe/bindings.patch' | shasum -a 256 -c -
+          echo '5754df1b0758b2954804d6020e1bdbd3c7fdde39b32d12fc9d3f81408b852f9a  ../Recipe/bindings.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/bindings.patch
           python3 tests/bindings/generate.py --check
-          echo '65bc523087e267dd6dc87f73a70a94fc304cd1b78598e4180a2451754983fcc0  replay-bindings.m' | shasum -a 256 -c -
+          echo 'd73a8752fd30fa2c4120ecdd92339ddc9ee4f151fb3676e295d5d45d249128ab  replay-bindings.m' | shasum -a 256 -c -
           clang -fobjc-arc -std=gnu11 -Wall -Werror -mmacosx-version-min=15.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all replay-bindings.m -framework Foundation -framework Metal -o ownership
           ./ownership
           clang -fobjc-arc -std=gnu11 -Wall -Werror -mmacosx-version-min=15.0 -O3 replay-bindings.m -framework Foundation -framework Metal -o timed

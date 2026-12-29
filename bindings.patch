@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/tests/bindings/bindings.m
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,224 @@
 +/* ARM64 replay cost before the driver. No GPU, guest, display or real user data. */
 +#import <Foundation/Foundation.h>
 +#import <Metal/Metal.h>
@@ -72,9 +72,9 @@
 +    return p==@protocol(MTLHeap) ? self.key==16 : [super conformsToProtocol:p];
 +}
 +@end
-+static void receive(uint32_t tag, const void *p, NSRange range, const NSUInteger *offs,
++typedef id __unsafe_unretained const *BindingList;
++static void receive(uint32_t tag, BindingList a, NSRange range, const NSUInteger *offs,
 +                    const NSUInteger *strides,const float *lo,const float *hi) {
-+    const __unsafe_unretained id *a=p;
 +    uint32_t n=(uint32_t)range.length;
 +    if (!test) {
 +        digest+=tag*33+n+((n && a[n-1])?17:0);
@@ -99,7 +99,7 @@
 +@interface Sink : NSObject
 +@end
 +@implementation Sink
-+#define BIND(name,t) - (void)name:(const void *)p withRange:(NSRange)r { receive(t,p,r,NULL,NULL,NULL,NULL); }
++#define BIND(name,t) - (void)name:(BindingList)p withRange:(NSRange)r { receive(t,p,r,NULL,NULL,NULL,NULL); }
 +BIND(setFragmentTextures,114)
 +BIND(setVertexTextures,129)
 +BIND(setTileTextures,161)
@@ -107,22 +107,22 @@
 +BIND(setFragmentSamplerStates,112)
 +BIND(setVertexSamplerStates,127)
 +BIND(setSamplerStates,204)
-+#define BUFF(name,t) - (void)name:(const void *)p offsets:(const NSUInteger *)o withRange:(NSRange)r { receive(t,p,r,o,NULL,NULL,NULL); }
++#define BUFF(name,t) - (void)name:(BindingList)p offsets:(const NSUInteger *)o withRange:(NSRange)r { receive(t,p,r,o,NULL,NULL,NULL); }
 +BUFF(setVertexBuffers,125)
 +BUFF(setFragmentBuffers,110)
 +BUFF(setTileBuffers,157)
 +BUFF(setBuffers,203)
-+- (void)setVertexBuffers:(const void *)p offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s withRange:(NSRange)r {
++- (void)setVertexBuffers:(BindingList)p offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s withRange:(NSRange)r {
 +    receive(165,p,r,o,s,NULL,NULL);
 +}
-+#define CLAMP(name,t) - (void)name:(const void *)p lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r { receive(t,p,r,NULL,NULL,lo,hi); }
++#define CLAMP(name,t) - (void)name:(BindingList)p lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r { receive(t,p,r,NULL,NULL,lo,hi); }
 +CLAMP(setVertexSamplerStates,128)
 +CLAMP(setFragmentSamplerStates,113)
-+- (void)useResources:(const void *)p count:(NSUInteger)n usage:(MTLResourceUsage)u {
++- (void)useResources:(BindingList)p count:(NSUInteger)n usage:(MTLResourceUsage)u {
 +    if (test) CHECK(u==0x30001);
 +    receive(135,p,NSMakeRange(0,n),NULL,NULL,NULL,NULL);
 +}
-+- (void)useResources:(const void *)p count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
++- (void)useResources:(BindingList)p count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
 +    if (test) CHECK(u==1 && s==3);
 +    receive(137,p,NSMakeRange(0,n),NULL,NULL,NULL,NULL);
 +}
@@ -148,7 +148,11 @@
 +        objects[i].key=i;
 +    }
 +}
++/* Preserve the renderer's existing legacy useResources selector. */
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 +/* INSERT BINDINGS */
++#pragma clang diagnostic pop
 +@end
 +static void issue(Replay *replay,Sink *sink,Rec r,int mode) {
 +    if (active>=200) {
