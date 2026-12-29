@@ -1,0 +1,284 @@
+--- /dev/null
++++ b/tests/bindings/bindings.m
+@@ -0,0 +1,220 @@
++/* ARM64 replay cost before the driver. No GPU, guest, display or real user data. */
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <time.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define CHECK(v) do { if (!(v)) { fprintf(stderr, "FAIL binding line %d\n", __LINE__); abort(); } } while (0)
++typedef struct { const uint8_t *p; uint32_t size; } Rec;
++#define U32(off) (*(const uint32_t *)(r.p + (off)))
++#define U16(off) (*(const uint16_t *)(r.p + (off)))
++#define U64(off) ({ uint64_t _v; memcpy(&_v, r.p + (off), 8); _v; })
++typedef struct { uint32_t entry[1]; int surface,host_valid; } HvObject;
++static volatile int tracing;
++static uint32_t active, reads, calls, live, peak;
++static BOOL test;
++static uint64_t digest;
++static uint32_t data[320], slots, count, step;
++static uint32_t caps(uint32_t t) {
++    switch (t) {
++        case 114: case 161: case 129: case 206: return 128;
++        case 135: case 137: return 256;
++        case 125: case 110: case 157: case 165: case 203: return 31;
++        default: return 16;
++    }
++}
++static BOOL filtered(void) { return active==135 || active==137; }
++static uint32_t refAt(uint32_t i) { return data[2+step*i]; }
++static uint64_t offset(uint32_t i) { return 0x100000000ull+i*64; }
++static uint64_t stride(uint32_t i) { return 0x200000000ull+i*16; }
++static float lod(uint32_t i) { return (float)i*0.25f; }
++static Rec setup(uint32_t t,uint32_t n,uint32_t seed) {
++    active=t;
++    count=n;
++    step=t==165 ? 5 : caps(t)==31 ? 3 : 1;
++    data[0]=filtered()?n:4;
++    data[1]=filtered()?0x30001:n;
++    slots=reads=calls=peak=0;
++    if (n>caps(t)) return (Rec){(void *)data,8};
++    for (uint32_t i=0;i<n;i++) {
++        uint32_t *p=&data[2+i*step];
++        uint32_t k=seed==0 ? i%15+1 : seed==1 ? 0 : seed==2 ? (i*3+11)%17 : (i+seed)%7;
++        *p=k;
++        if (!filtered() || (k && k!=16)) slots++;
++        if (step>=3) {
++            uint64_t value=offset(i);
++            memcpy(p+1,&value,8);
++            if (step==5) { value=stride(i); memcpy(p+3,&value,8); }
++        }
++        if (t==113 || t==128) {
++            float lower=lod(i),upper=lower+8;
++            memcpy(data+2+n+i,&lower,4);
++            memcpy(data+2+2*n+i,&upper,4);
++        }
++    }
++    return (Rec){(void *)data,8+4*n*((t==113 || t==128)?3:step)};
++}
++@interface Resource : NSObject
++@property(nonatomic) uint32_t key;
++@end
++@implementation Resource
++- (instancetype)init {
++    if ((self=[super init])) { live++; if(live>peak)peak=live; }
++    return self;
++}
++- (void)dealloc { live--; }
++- (BOOL)conformsToProtocol:(Protocol *)p {
++    return p==@protocol(MTLHeap) ? self.key==16 : [super conformsToProtocol:p];
++}
++@end
++static void receive(uint32_t tag, const void *p, NSRange range, const NSUInteger *offs,
++                    const NSUInteger *strides,const float *lo,const float *hi) {
++    const __unsafe_unretained id *a=p;
++    uint32_t n=(uint32_t)range.length;
++    if (!test) {
++        digest+=tag*33+n+((n && a[n-1])?17:0);
++        return;
++    }
++    CHECK(active==tag && n==slots && range.location==(filtered()?0:4));
++    CHECK(reads==count && calls==0);
++    calls++;
++    uint32_t j=0;
++    for (uint32_t i=0;i<count;i++) {
++        uint32_t k=refAt(i);
++        if (filtered() && (!k || k==16)) continue;
++        CHECK(j<n);
++        Resource *obj=a[j++];
++        CHECK((k==0)==(obj==nil) && obj.key==k);
++        if (step>=3) CHECK(offs && offs[i]==offset(i));
++        if (step==5) CHECK(strides && strides[i]==stride(i));
++        if (tag==113 || tag==128) CHECK(lo && hi && lo[i]==lod(i) && hi[i]==lod(i)+8);
++    }
++    CHECK(j==n);
++}
++@interface Sink : NSObject
++@end
++@implementation Sink
++#define BIND(name,t) - (void)name:(const void *)p withRange:(NSRange)r { receive(t,p,r,NULL,NULL,NULL,NULL); }
++BIND(setFragmentTextures,114)
++BIND(setVertexTextures,129)
++BIND(setTileTextures,161)
++BIND(setTextures,206)
++BIND(setFragmentSamplerStates,112)
++BIND(setVertexSamplerStates,127)
++BIND(setSamplerStates,204)
++#define BUFF(name,t) - (void)name:(const void *)p offsets:(const NSUInteger *)o withRange:(NSRange)r { receive(t,p,r,o,NULL,NULL,NULL); }
++BUFF(setVertexBuffers,125)
++BUFF(setFragmentBuffers,110)
++BUFF(setTileBuffers,157)
++BUFF(setBuffers,203)
++- (void)setVertexBuffers:(const void *)p offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s withRange:(NSRange)r {
++    receive(165,p,r,o,s,NULL,NULL);
++}
++#define CLAMP(name,t) - (void)name:(const void *)p lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r { receive(t,p,r,NULL,NULL,lo,hi); }
++CLAMP(setVertexSamplerStates,128)
++CLAMP(setFragmentSamplerStates,113)
++- (void)useResources:(const void *)p count:(NSUInteger)n usage:(MTLResourceUsage)u {
++    if (test) CHECK(u==0x30001);
++    receive(135,p,NSMakeRange(0,n),NULL,NULL,NULL,NULL);
++}
++- (void)useResources:(const void *)p count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
++    if (test) CHECK(u==1 && s==3);
++    receive(137,p,NSMakeRange(0,n),NULL,NULL,NULL,NULL);
++}
++@end
++@interface Replay : NSObject {
++    Resource *objects[17];
++}
++@end
++@implementation Replay
++- (HvObject *)object:(uint32_t)ref task:(uint32_t)task { return NULL; }
++- (id)get:(uint32_t)ref task:(uint32_t)task {
++    if (!test) return objects[ref];
++    CHECK(task==9 && reads<count && ref==refAt(reads) && ref<=16);
++    reads++;
++    if (!ref) return nil;
++    Resource *obj=[Resource new];
++    obj.key=ref;
++    return obj;
++}
++- (void)populate {
++    for (int i=1;i<17;i++) {
++        objects[i]=[Resource new];
++        objects[i].key=i;
++    }
++}
++/* INSERT BINDINGS */
++@end
++static void issue(Replay *replay,Sink *sink,Rec r,int mode) {
++    if (active>=200) {
++        if (mode) [replay compute1:(id)sink tag:active rec:r task:9];
++        else [replay compute0:(id)sink tag:active rec:r task:9];
++    } else {
++        if (mode) [replay render1:(id)sink tag:active rec:r task:9];
++        else [replay render0:(id)sink tag:active rec:r task:9];
++    }
++}
++static void validate(Replay *replay,Sink *sink) {
++    uint32_t tags[]={125,110,157,114,161,112,129,127,113,128,135,137,165,203,206,204};
++    int suites=0;
++    test=YES;
++    for (size_t k=0;k<sizeof tags/sizeof *tags;k++) {
++        uint32_t t=tags[k],max=caps(t);
++        for (uint32_t n=0;n<=max+2;n++) for (int mode=0;mode<2;mode++) for(uint32_t seed=0;seed<4;seed++) {
++            @autoreleasepool {
++                Rec r=setup(t,n,seed);
++                issue(replay,sink,r,mode);
++                CHECK(reads==(n>max?0:n));
++                CHECK(calls==(n<=max && (!filtered() || slots>0)));
++                if (n<=max && n>0 && seed==0) CHECK(peak>=slots);
++            }
++            CHECK(live==0);
++            suites++;
++        }
++        if (t==135 || t==137 || t==165 || t==113 || t==128) for (int mode=0;mode<2;mode++) {
++            Rec r=setup(t,max,0);
++            r.size--;
++            issue(replay,sink,r,mode);
++            CHECK(!reads && !calls && !live);
++            suites++;
++        }
++    }
++    printf("PASS ARC ownership, lifetimes, nil entries, headers, offsets, guards and order in %d cases\n",suites);
++}
++static double sample(Replay *replay,Sink *sink,Rec r,int mode,int iters) {
++    digest=0;
++    uint64_t a=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    for (int i=0;i<iters;i++) issue(replay,sink,r,mode);
++    uint64_t b=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    CHECK(digest==(uint64_t)iters*(active*33+slots+17));
++    return (double)(b-a)/iters;
++}
++static void bench(Replay *replay,Sink *sink) {
++    test=NO;
++    [replay populate];
++    uint32_t configs[][2]={{114,1},{114,4},{114,16},{114,128},{129,2},{206,3},{135,2},{137,8},{135,256},{125,1},{110,4},{203,3},{165,2},{112,1},{127,4},{113,2},{204,16}};
++    int n=sizeof configs/sizeof *configs;
++    for (int run=-1;run<20;run++) for (int x=0;x<n;x++) {
++        int i=(x+7*(run+1))%n;
++        uint32_t t=configs[i][0],c=configs[i][1];
++        Rec r=setup(t,c,0);
++        int iters=40000/(1+(int)c/4),first=(run+x)&1;
++        double a=sample(replay,sink,r,first,iters);
++        double b=sample(replay,sink,r,!first,iters);
++        double d=sample(replay,sink,r,!first,iters);
++        double e=sample(replay,sink,r,first,iters);
++        if (run>=0) printf("BIND %d %u %u %.4f %.4f\n",run,t,c,(first?b+d:a+e)/2,(first?a+e:b+d)/2);
++    }
++}
++int main(int argc,char **argv) {
++    @autoreleasepool {
++        Replay *r=[Replay new];
++        Sink *s=[Sink new];
++        validate(r,s);
++        if (argc==2 && strcmp(argv[1],"bench")==0) bench(r,s);
++    }
++    CHECK(live==0);
++    return 0;
++}
+--- /dev/null
++++ b/tests/bindings/generate.py
+@@ -0,0 +1,36 @@
++"""Extract binding cases from the pinned renderer. Only the receiver is a test double."""
++from pathlib import Path
++import re,sys
++root=Path(__file__).resolve().parent
++def build(text):
++    rows=[]
++    edited=text
++    stub=(root/'bindings.m').read_text()
++    for name,ids,enc in [('render',[125,114,112,129,127,113,135,165],'MTLRenderCommandEncoder'),
++                         ('compute',[203,206,204],'MTLComputeCommandEncoder')]:
++        section=text[text.index('- (void)'+name+':'):]
++        bodies=[]
++        for tag in ids:
++            start=section.index('    case '+str(tag)+':')
++            end=section.index('\n    }',start)+6
++            body=section[start:end]
++            assert text.count(body)==1 and body.count('id strong[')==1
++            cap=re.search(r'id strong\[(\d+)\];',body)[1]
++            assert body.index('count > '+cap)<body.index('id strong[')
++            bounded=body.replace('id strong['+cap+'];','id strong[count ? count : 1];')
++            edited=edited.replace(body,bounded)
++            bodies.append((body,bounded))
++        for mode in range(2):
++            rows.append('- (void)'+name+str(mode)+':(id<'+enc+'>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {\n    switch (tag) {')
++            rows.extend(b[mode] for b in bodies)
++            rows.append('    default: abort();\n    }\n}')
++    assert edited.count('id strong[count ? count : 1];')==11
++    assert edited.count('id strong[64];')==1
++    assert stub.count('/* INSERT BINDINGS */')==1
++    return edited,stub.replace('/* INSERT BINDINGS */','\n'.join(rows))
++if __name__=='__main__':
++    text=Path('devices/pvg_metal.m').read_text()
++    edited,source=build(text)
++    Path('replay-bindings.m').write_text(source)
++    if '--check' in sys.argv:
++        print('PASS all 11 bounded ownership arrays, unchanged Metal calls, guards and trace paths')
+--- /dev/null
++++ b/tests/bindings/results.py
+@@ -0,0 +1,19 @@
++import collections,sys,statistics
++d=collections.defaultdict(list)
++for l in sys.stdin:
++    if not l.startswith('BIND '):
++        print(l.strip())
++        continue
++    _,run,t,c,a,b=l.split()
++    left,right=float(a),float(b)
++    group=d[(int(t),int(c))]
++    assert left>0 and right>0 and int(run)==len(group)
++    group.append((left,right,100*(right/left-1),left-right))
++assert len(d)==17
++for (t,c),rows in d.items():
++    assert len(rows)==20
++    a,b,change,delta=zip(*rows)
++    med=statistics.median
++    print('METAL tag=%d n=%d base=%.2f ns bounded=%.2f ns saved=%.2f ns change=%+.1f%% wins=%d/20'%
++          (t,c,med(a),med(b),med(delta),med(change),sum(v>0 for v in delta)))
++print("PASS 340 paired quartets with replay checksums")

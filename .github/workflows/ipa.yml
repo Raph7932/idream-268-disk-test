@@ -24,6 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
+          - bindings
         default: both
 
 permissions:
@@ -1765,3 +1766,51 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  bindings:
+    if: github.event.repository.private == false && inputs.target == 'bindings'
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - name: Check out the pinned recipe
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - name: Check out original build 268
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: JacobSalih/iDream
+          ref: f5c983eb9fedd315c1d5ea63ffff998e7c37d4c6
+          persist-credentials: false
+          path: Henge
+      - name: Reproduce Metal binding cases on ARM64 without a GPU
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          echo '455490693c92ef869bb63810bb8b69a9e0c2e1cbbd073dd1e2fe4def9bbeb476  ../Recipe/input.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/input.patch
+          echo 'f9284849f35e47df00250550a287d02cc20862f9905071c82eb8b85b327f3a94  ../Recipe/meter.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/meter.patch
+          echo 'e1296ab182038894051a52565c82856ac185c97aa5ce047c8b2b6cf579311503  ../Recipe/motion.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/motion.patch
+          echo 'aea42e1e25454e1234be922f3405f9509acff4fc668d8131b6056b4e57552fb5  ../Recipe/timing.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/timing.patch
+          echo '9eeda1d38d0a6c5e91079132853bff6fbd0c953707fa6b1417ad6442fa7e3ebf  ../Recipe/feedback-timing.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/feedback-timing.patch
+          echo '6261e5e131331fd46533ad5ea684525a42ef4a36297b91060092f5a05a9e7c72  ../Recipe/sync-completion.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/sync-completion.patch
+          echo '535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969  ../Recipe/accessories.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/accessories.patch
+          echo '2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9  ../Recipe/deadline.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=devices/pvg_metal.m ../Recipe/deadline.patch
+          echo '6f8be34ada09bd21ab25e3875a28683ed74a7f937e57d5e3a11af230309174d7  devices/pvg_metal.m' | shasum -a 256 -c -
+          echo '3bdc87794e2f7eb17a97e32c479414acb5168deedc3b59ce72ef96d627f0d001  ../Recipe/bindings.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/bindings.patch
+          python3 tests/bindings/generate.py --check
+          echo '65bc523087e267dd6dc87f73a70a94fc304cd1b78598e4180a2451754983fcc0  replay-bindings.m' | shasum -a 256 -c -
+          clang -fobjc-arc -std=gnu11 -Wall -Werror -mmacosx-version-min=15.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all replay-bindings.m -framework Foundation -framework Metal -o ownership
+          ./ownership
+          clang -fobjc-arc -std=gnu11 -Wall -Werror -mmacosx-version-min=15.0 -O3 replay-bindings.m -framework Foundation -framework Metal -o timed
+          ./timed bench | python3 tests/bindings/results.py
