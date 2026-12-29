@@ -1,0 +1,243 @@
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Optional placement of group recovery paths, inspired by Henge #262. */
+ /* Modified 2026-12-30. Resolve safe short forward branches at emission. */
+ /* Modified 2026-12-30. Preserve guest x15 and EL0 timer permissions. */
+ /* Modified 2026-12-29. Direct local bit-test loops inspired by Henge #269. */
+@@ -99,7 +100,8 @@
+     int flat;           /* HV_K2: all in one, in the order written */
+     struct { uint32_t at, target; uint8_t from_cold; } rel[MAX_RELS]; /* a branch in one part to a word in the other */
+     uint32_t nrel;
+-    struct { uint32_t at, join; } back[MAX_OOL]; /* memory descriptor to hot return address */
++    struct { uint32_t at, join; uint8_t cold_join; } back[MAX_OOL];
++    uint32_t recovery_first; /* first slow site in relocated access copies, or UINT32_MAX */
+     uint32_t nback;
+     uint32_t nhot, ncold; /* the finished block's parts in words, ncold with the pool */
+     uint64_t pool[MAX_LITS];
+@@ -208,6 +210,10 @@
+ 
+ /* The branch at `at` in one part goes to `target` in that part or the other. */
+ static void plink(Emit *e, uint32_t at, int from_cold, uint32_t target, int to_cold) {
++    if (at >= MAX_WORDS || target >= MAX_WORDS) {
++        e->overflow = 1;
++        return;
++    }
+     if (e->flat || from_cold == to_cold) {
+         uint32_t *w = e->flat || !from_cold ? e->hot : e->cold;
+         patch_branch(&w[at], (int64_t)target - at);
+@@ -2014,7 +2020,15 @@
+      [mov x6, address]; adr x15, data; ldr x7, handler; br x7
+      data: .word insn; .word op | flags << 8 | recheck << 19 | (join - after the check) << 20 | (join - retry) << 25
+            .quad pc >> 2 | (data - join, in words) << 46                                                             */
+-static int slow_stub(Emit *e, const Ool *o) {
++/* Only a plain memory miss can originate in a relocated copy.
++   Everything else, including narrow conditional exits, stays hot. */
++static uint32_t memory_site(Emit *e, uint32_t at, int recovery) {
++    if (!recovery) return link_site(e, at);
++    link_here(e, at, 1);
++    return at;
++}
++
++static int slow_stub(Emit *e, const Ool *o, int recovery) {
+     uint8_t r[4];
+     uint32_t after = o->join - (o->at + 1), retry = o->join - o->retry;
+     /* Only consecutive code and data in a single 1 MiB chunk. An address
+@@ -2022,7 +2036,7 @@
+     if (!e->m->share_miss_code || !hv_tlb_tmajor || e->no_ijc || hv_knob[HV_K_TEST3] ||
+         (o->pc & 3) || (uint64_t)((int64_t)(o->pc << 16) >> 16) != o->pc || o->t != 7 || o->u != 15 || o->addr == 7 || o->addr == 15 || need_spill(o->restore, o->nrestore, r) ||
+         after >= 32 || retry >= 128 || o->flags >= 1u << 10 || e->nback >= MAX_OOL) return 0;
+-    link_site(e, o->at);
++    memory_site(e, o->at, recovery);
+     if (o->addr != 6) put(e, MOV_X(6, o->addr));
+     put(e, 0x10000000u | 3u << 5 | 15); /* adr x15, .+12 */
+     put(e, LDR_X(7, 28, HV_CPU_SLOW_THUNK));
+@@ -2030,7 +2044,9 @@
+     put(e, o->insn);
+     put(e, HV_OP_MEM | o->flags << 8 | (o->recheck ? 1u << 19 : 0) | after << 20 | retry << 25);
+     put(e, (uint32_t)(o->pc >> 2));
+-    e->back[e->nback].at = e->n, e->back[e->nback++].join = o->join;
++    e->back[e->nback].cold_join = (uint8_t)recovery;
++    e->back[e->nback].at = e->n;
++    e->back[e->nback++].join = o->join;
+     put(e, (uint32_t)(o->pc >> 34) & 0x3fff); /* and the distance, when it is known (hv_translate_place) */
+     return 1;
+ }
+@@ -2061,32 +2077,41 @@
+     return hv_branch_retarget(&e->hot[o->at],(int64_t)word-o->at);
+ }
+ 
+-/* Written in the cold part; everything it branches back to is in the hot one. */
++/* The miss handler resumes in the same section as the operation it checks. */
+ static void emit_ool(Emit *e, uint64_t start, uint32_t count, uint32_t eligible) {
+     for (uint32_t i = 0; i < e->nool; i++) {
++        /* Handler branches may be patched immediately. Leave room for
++           an entire handler before emitting it, including its literals. */
++        if (e->overflow || e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS ||
++            e->other_n >= MAX_WORDS || e->npool + 8 > MAX_LITS ||
++            e->nfix + 8 > MAX_LITS || e->nrel + 16 > MAX_RELS) {
++            e->overflow = 1;
++            return;
++        }
+         Ool *o = &e->ool[i];
+         if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) continue;
+-        if (o->kind == OOL_SLOW && slow_stub(e, o)) continue;
++        int recovery = i >= e->recovery_first;
++        if (o->kind == OOL_SLOW && slow_stub(e, o, recovery)) continue;
+         int refill = o->kind == OOL_SLOW && o->rflags;
+         uint32_t retry = o->retry;
+         if (refill && !e->flat) { /* the refill's way back counts words, so a word near it to go on from */
+             retry = e->n;
+             put(e, B_OP);
+-            plink(e, retry, 1, o->retry, 0);
+-        }
+-        uint32_t site_at = link_site(e, o->at);
++            plink(e, retry, 1, o->retry, recovery);
++        }
++        uint32_t site_at = memory_site(e, o->at, recovery);
+         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
+             put(e, LDR_X(o->u, o->t, o->tag_off));
+             put(e, SUB_X(o->u, o->addr, o->u));
+             put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
+             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
+             put(e, CBZ_X(o->u));
+-            plink(e, e->n - 1, 1, o->at + 1, 0);
++            plink(e, e->n - 1, 1, o->at + 1, recovery);
+         }
+         if (o->kind == OOL_GROUP) {
+             unspill(e, o->restore, o->nrestore);
+             put(e, B_OP);
+-            plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, 0);
++            plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, e->recovery_first != UINT32_MAX);
+             continue;
+         }
+         if (refill) {
+@@ -2097,7 +2122,7 @@
+             unspill(e, o->restore, o->nrestore);
+             put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
+             put(e, B_OP);
+-            plink(e, e->n - 1, 1, o->join, 0);
++            plink(e, e->n - 1, 1, o->join, recovery);
+             continue;
+         }
+         unspill(e, o->restore, o->nrestore);
+@@ -2113,7 +2138,7 @@
+         } else {
+             put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
+             put(e, B_OP);
+-            plink(e, e->n - 1, 1, o->join, 0);
++            plink(e, e->n - 1, 1, o->join, recovery);
+         }
+     }
+ }
+@@ -2357,14 +2382,15 @@
+                 }
+                 j++;
+             }
+-            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
++            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS ||
++                e->nfix + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->overflow) return -1;
+             e->cur_pc = va + 4ull * i;
+             e->cur_i = i;
+             e->u_prev = e->u_live = 0;
+             if (translate_one(e, i < e->planned ? e->word[i] : code[i], va + 4ull * i)) return -1;
+         }
+         put(e, B_OP);
+-        patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
++        plink(e, e->n - 1, e->in_cold, e->after[end], 0);
+     }
+     return 0;
+ }
+@@ -2429,8 +2455,22 @@
+     /* Capture the limit before plain memory recovery copies are emitted.
+        The fallback translation and those copies keep their usual exits. */
+     uint32_t eligible = m->forward_links && !nogroup ? e->nool : 0;
+-    if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
+-    cold_on(e);
++    e->recovery_first = UINT32_MAX;
++    if (!e->nogroup && e->ngrp) {
++        if (m->cold_copies && !e->flat) {
++            cold_on(e);
++            e->recovery_first = e->nool;
++        }
++        if (emit_group_copies(e, code, b->va, i) != 0) return -1;
++        /* Keep the plain block retry available for any future access
++           kind that needs a different branch range or stack repair. */
++        for (uint32_t k = e->recovery_first; k < e->nool; k++) {
++            Ool *o = &e->ool[k];
++            if (o->kind != OOL_SLOW || o->at >= MAX_WORDS ||
++                (e->cold[o->at] & 0xff000000u) != 0xb5000000u) return -1;
++        }
++    }
++    if (!e->in_cold) cold_on(e);
+     emit_ool(e,b->va,i,eligible);
+     if (m->stats_interval) {
+         m->stats.words_inline += inline_words;
+@@ -2453,6 +2493,7 @@
+         plink(e, f->at, f->cold, pool_at + f->idx * 2, !e->flat);
+     }
+ 
++    if (e->overflow) return -1;
+     e->pool_at = pool_at;
+     return 0;
+ }
+@@ -2522,7 +2563,8 @@
+     for (uint32_t k = 0; k < e->nback; k++) {
+         uint32_t at = e->back[k].at;
+         uint32_t *w = &(e->flat ? e->hot : e->cold)[at];
+-        ptrdiff_t distance = (e->flat ? dst : cold) + at - 3 - (dst + e->back[k].join);
++        uint32_t *resume = e->back[k].cold_join ? cold : dst;
++        ptrdiff_t distance = (e->flat ? dst : cold) + at - 3 - (resume + e->back[k].join);
+         if (distance < 0 || (size_t)distance >= (1u << 18)) return -1;
+         *w = (*w & 0x3fff) | (uint32_t)distance << 14;
+     }
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -121,6 +121,13 @@
+     /* As many blocks as the region holds (a block is at least ~160 bytes of
+        code), so the region filling, not this table, is what flushes; two
+        chainable exits each at most. Untouched entries cost nothing. */
++    const char *layout = getenv("ID_JIT_LAYOUT");
++    int option = layout && layout[0] >= '1' && layout[0] <= '3' && !layout[1] &&
++        hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP &&
++        !hv_knob[HV_K_TEST1] && !hv_knob[HV_K_TEST2] && !hv_knob[HV_K_TEST3] ?
++        layout[0] - '0' : 0;
++    m->cold_copies = !!(option & 1);
++    m->sequential = !!(option & 2);
+     const char *edges = getenv("ID_FORWARD_LINKS");
+     m->forward_links = edges && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP ?
+         (!strcmp(edges,"1") ? 1 : !strcmp(edges,"2") ? 2 : 0) : 0;
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -301,6 +301,8 @@
+     HvJitMetadata slot_stub; /* what that B goes to while it isn't chained */
+     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */
+     int forward_links;
++    int cold_copies;
++    int sequential;
+     int bit_loops;            /* fixed at engine startup */
+     int jump_mode;            /* shared fallback code for indirect jumps */
+     int share_miss_code;      /* reuse memory miss handlers, selected once on boot */
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -899,8 +899,19 @@
+     int64_t off = site ? b->code - site : 0;
+     if (site && off >= -(1 << 25) && off < (1 << 25)) {
+         uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
++        /* Only the same-page path reaches here. The original instruction
++           is an unconditional B. A NOP can replace it only when the exact
++           entry follows immediately, possibly after one alignment NOP.
++           The allocator rounds each section to an even word count. For
++           off == 2 the site is even, so site[1] is inside this allocation.
++           Keep the existing exit check before the branch. Cross-page links
++           must still branch so their target can be invalidated separately. */
++        int adjacent = m->sequential && (off == 1 ||
++            (off == 2 && __atomic_load_n(site+1, __ATOMIC_RELAXED) == 0xd503201fu));
++        if (adjacent) insn = 0xd503201fu;
+         hv_jit_write(&m->jit, site, &insn, 4);
+-        hv_jit_finish_branch(&m->jit, site); /* B to B; the stub follows the slot meanwhile */
++        if (adjacent) hv_jit_finish(&m->jit, site, 1);
++        else hv_jit_finish_branch(&m->jit, site);
+     }
+     uint32_t *cond = hv_jit_metadata_get(m, &m->slot_cond, idx);
+     if (cond) { /* the conditional branch to that stub, too */
