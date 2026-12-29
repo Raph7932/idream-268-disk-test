@@ -1858,7 +1858,7 @@ jobs:
 
   graphics:
     if: github.event.repository.private == false && inputs.target == 'graphics'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 42
     steps:
       - name: Check out the pinned recipe
