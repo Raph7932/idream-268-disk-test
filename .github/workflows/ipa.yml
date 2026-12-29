@@ -123,7 +123,7 @@ jobs:
           git apply --whitespace=error ../Recipe/paired-motion.patch
           echo 'a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7  ../Recipe/swap-latency.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/swap-latency.patch
-          echo 'dab1506232454e4e862f8231a4d6d00ef91dadc35aa2f3297818738312c98302  ../Recipe/guest-clock.patch' | shasum -a 256 -c -
+          echo '2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2  ../Recipe/guest-clock.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/guest-clock.patch
           grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
           grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
@@ -790,7 +790,7 @@ jobs:
             /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 290' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
-          plutil -insert IDreamClockPatch -string "dab1506232454e4e862f8231a4d6d00ef91dadc35aa2f3297818738312c98302" ios/Henge/Info.plist
+          plutil -insert IDreamClockPatch -string "2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2" ios/Henge/Info.plist
           plutil -insert IDreamSwapPatch -string "a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7" ios/Henge/Info.plist
           plutil -insert IDreamPairPatch -string "30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b" ios/Henge/Info.plist
           plutil -insert IDreamParkPatch -string "3a873cbcb41624fdc59fcb4e92abc9ab56b66e4b854b0094f36574544ff9e210" ios/Henge/Info.plist
@@ -857,7 +857,7 @@ jobs:
           git apply --whitespace=error ../Recipe/paired-motion.patch
           echo 'a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7  ../Recipe/swap-latency.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/swap-latency.patch
-          echo 'dab1506232454e4e862f8231a4d6d00ef91dadc35aa2f3297818738312c98302  ../Recipe/guest-clock.patch' | shasum -a 256 -c -
+          echo '2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2  ../Recipe/guest-clock.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/guest-clock.patch
           grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
           grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
@@ -1241,7 +1241,7 @@ jobs:
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
           test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 290
-          test "$(plutil -extract IDreamClockPatch raw "$APP/Info.plist")" = dab1506232454e4e862f8231a4d6d00ef91dadc35aa2f3297818738312c98302
+          test "$(plutil -extract IDreamClockPatch raw "$APP/Info.plist")" = 2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2
           test "$(plutil -extract IDreamSwapPatch raw "$APP/Info.plist")" = a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7
           test "$(plutil -extract IDreamPairPatch raw "$APP/Info.plist")" = 30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b
           test "$(plutil -extract IDreamParkPatch raw "$APP/Info.plist")" = 3a873cbcb41624fdc59fcb4e92abc9ab56b66e4b854b0094f36574544ff9e210
