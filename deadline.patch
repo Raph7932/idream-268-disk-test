@@ -1,0 +1,726 @@
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -1,4 +1,5 @@
+ #include "dispatch.h"
++#include "idream_deadline.h"
+ 
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+@@ -334,7 +335,16 @@
+     }
+     if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) m->stats.fr_fail[2]++; return NULL; }
+     uint64_t due = __atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED);
+-    if (due && mach_absolute_time() >= due) { if (m->stats_interval) m->stats.fr_fail[3]++; return NULL; }
++    if (due && id_timer_ready(due, mach_absolute_time())) {
++        /* A bare refusal can return to the old 64-exit poll repeatedly.
++           Request a tick at this exit, including for a newly armed timer.
++           Keep the interrupt mask check in hv_check_interrupts. */
++        __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED);
++        if (__atomic_load_n(&m->timing_active, __ATOMIC_RELAXED))
++            __atomic_fetch_add(&p->timer_rescues, 1, __ATOMIC_RELAXED);
++        if (m->stats_interval) m->stats.fr_fail[3]++;
++        return NULL;
++    }
+     uint32_t flags = block_flags(cpu);
+     int kernel = flags & HV_BLOCK_EL1;
+     uint64_t va = cpu->pc;
+@@ -506,6 +516,7 @@
+ static int wait_for_interrupt(HvCpu *cpu) {
+     HvMachine *m = cpu->m;
+     uint64_t deadline = m->tick ? m->tick(m, cpu) : 0;
++    __atomic_store_n(&cpu->timer_due, deadline, __ATOMIC_RELAXED);
+     HvPerCpu *p = cpu->pc_state;
+     if (p->irq_line || p->fiq_line) return 0;
+     if (!m->tick) return -1; /* nothing could ever wake us */
+@@ -557,7 +568,7 @@
+     hv_big_lock(m);
+     m->stats.wfi++;
+     m->stats.wfi_ticks += mach_absolute_time() - t0;
+-    m->tick(m, cpu);
++    __atomic_store_n(&cpu->timer_due, m->tick(m, cpu), __ATOMIC_RELAXED);
+     return 0;
+ }
+ 
+@@ -995,7 +1006,6 @@
+ static int run_loop(HvCpu *cpu, int one) {
+     HvMachine *m = cpu->m;
+     uint32_t since_tick = 0;
+-    uint64_t next_due = 0; /* host time of this CPU's next timer event, from its last tick (0: none armed) */
+     uint64_t last_fault = ~0ull, prev_pc = 0;
+     HvBlock *prev_b = NULL;
+     uint64_t *pending_chain = NULL;
+@@ -1030,9 +1040,17 @@
+         /* Ticks take the device lock, so not every few blocks: on a kick (the 1 ms
+            kicker, a device with work for CPU 0, an interrupt raised for this
+            CPU) or once this CPU's own timer is due. */
+-        if (m->tick && (kicked || (++since_tick >= 64 && (since_tick = 0, next_due && mach_absolute_time() >= next_due)))) {
++        /* Timer register writes and WFI both publish a new timer_due. A
++           private cached copy here becomes stale between dispatcher ticks. */
++        int service = kicked;
++        if (m->tick && !service && ++since_tick >= 64) {
+             since_tick = 0;
+-            next_due = m->tick(m, cpu);
++            uint64_t due = __atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED);
++            service = due && id_timer_ready(due, mach_absolute_time());
++        }
++        if (m->tick && service) {
++            since_tick = 0;
++            uint64_t next_due = m->tick(m, cpu);
+             __atomic_store_n(&cpu->timer_due, next_due, __ATOMIC_RELAXED);
+         }
+         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;
+--- /dev/null
++++ b/core/idream_deadline.h
+@@ -0,0 +1,21 @@
++/* Modified 2026-12-29. Pure policy shared by the engine and timed tests. */
++#ifndef IDREAM_DEADLINE_H
++#define IDREAM_DEADLINE_H
++#include <stdint.h>
++
++/* Guest and host use the same 24 MHz counter. One optional timer-only wake
++   inside the ordinary device poll. Never busy-wait or fire a timer early. */
++#define ID_POLL_TICKS UINT64_C(24000)
++#define ID_GUARD_TICKS UINT64_C(2400)
++static inline uint64_t id_deadline_pick(uint64_t now, uint64_t poll,
++                                         uint64_t selected, uint64_t due) {
++    if (!due || poll <= now || poll - now <= 2 * ID_GUARD_TICKS) return selected;
++    if (due >= poll - ID_GUARD_TICKS) return selected;
++    uint64_t earliest = now + ID_GUARD_TICKS;
++    uint64_t target = due < earliest ? earliest : due;
++    return target < selected ? target : selected;
++}
++static inline int id_timer_ready(uint64_t due, uint64_t now) {
++    return due != 0 && now >= due;
++}
++#endif
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -238,6 +238,8 @@
+        CPU writes only its own totals, while the manual meter is active. */
+     uint64_t build_ticks, publish_ticks, invalidation_ticks;
+     uint64_t compiled, contested;
++    /* Cumulative, host-only timer statistics, sampled on request. */
++    uint64_t timer_samples, timer_late_ticks, timer_half_ms, timer_rescues;
+ } HvPerCpu;
+ 
+ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -94,7 +94,7 @@
+     _Atomic(HvPvgMetal *) metal; /* release-published after the cached layer is applied */
+     int metal_tried;
+     /* Host-only cumulative counters. The serialized PVG state is separate. */
+-    uint64_t probe_since, probe[10];
++    uint64_t probe_since, probe[18], first_pending_ns;
+     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
+ };
+ 
+@@ -459,6 +459,12 @@
+     probe_add(p, slot, 1);
+     probe_add(p, slot + 1, end - start);
+     if (slot == 0 && end - start > 1000000000ull / 120) probe_add(p, 2, 1);
++    if ((slot == 10 || slot == 15) && end - start >= 500000) probe_add(p, slot + 2, 1);
++}
++void hv_pvg_probe_worker(HvPvgLite *p, uint64_t start) { probe_span(p, start, 10); }
++void hv_pvg_probe_copy(HvPvgLite *p, uint64_t start) { probe_span(p, start, 13); }
++void hv_pvg_probe_stages(HvPvgLite *p, uint64_t out[8]) {
++    for (int i = 0; i < 8; ++i) out[i] = __atomic_load_n(&p->probe[10 + i], __ATOMIC_RELAXED);
+ }
+ void hv_pvg_probe_done(HvPvgLite *p, uint64_t start) { probe_span(p, start, 0); }
+ void hv_pvg_probe_fence(HvPvgLite *p) {
+@@ -478,6 +484,7 @@
+ void hv_pvg_probe_sample(HvPvgLite *p, uint64_t out[9], int enable) {
+     if (!p) return;
+     __atomic_store_n(&p->probe_since, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&p->first_pending_ns, 0, __ATOMIC_RELAXED);
+     if (out) for (int i = 0; i < 9; ++i)
+         out[i] = __atomic_load_n(&p->probe[i], __ATOMIC_RELAXED);
+     if (enable && out)
+@@ -492,8 +499,15 @@
+     /* The interrupt now, from this thread: the GIC wakes the CPU it goes to. Left for
+        CPU 0's next poll this could wait for its timer, up to 10 ms if it is idle, and
+        the guest waits for this between the many batches of work in a frame. */
++    uint64_t irq_start = hv_pvg_probe_start(p);
++    if (irq_start) {
++        /* Approximate first outstanding completion to next nonempty guest
++           status read. Multiple stamps can share one acknowledgement. */
++        uint64_t empty = 0;
++        __atomic_compare_exchange_n(&p->first_pending_ns, &empty, irq_start, 0,
++                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++    }
+     __atomic_fetch_or(&p->status, 1u << ch, __ATOMIC_ACQ_REL);
+-    uint64_t irq_start = hv_pvg_probe_start(p);
+     hv_gicv3_pend(p->gic, p->gfx_irq);
+     if (p->m->ncpus == 1) hv_machine_wake(p->m);
+     if (irq_start) probe_span(p, irq_start, 4);
+@@ -863,6 +877,8 @@
+         break;
+     case 0x1018:
+         v = __atomic_exchange_n(&p->status, 0, __ATOMIC_ACQ_REL);
++        if (v && __atomic_load_n(&p->probe_since, __ATOMIC_RELAXED))
++            probe_span(p, __atomic_exchange_n(&p->first_pending_ns, 0, __ATOMIC_RELAXED), 15);
+         break;
+     case 0x122c: v = p->monitor_mode ? 2 : 1; break;
+     default:
+--- a/devices/pvg_lite.h
++++ b/devices/pvg_lite.h
+@@ -67,6 +67,9 @@
+ uint64_t hv_pvg_probe_shared_count(HvPvgLite *p);
+ void hv_pvg_probe_sync(HvPvgLite *p, int pending);
+ void hv_pvg_probe_sample(HvPvgLite *p, uint64_t out[9], int enable);
++void hv_pvg_probe_stages(HvPvgLite *p, uint64_t out[8]);
++void hv_pvg_probe_worker(HvPvgLite *p, uint64_t start);
++void hv_pvg_probe_copy(HvPvgLite *p, uint64_t start);
+ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
+ 
+ /* Whether the file HV_PVG_TRACE_FILE names exists (tracing asked for while the guest runs): looked at no more than
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -2452,7 +2452,9 @@
+             self->failed++;
+             fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
+         }
++        uint64_t copying = readback.count ? hv_pvg_probe_start(l) : 0;
+         for (NSArray *pair in readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
++        if (copying) hv_pvg_probe_copy(l, copying);
+         if (complete) hv_pvg_lite_complete(l, ch, stamp);
+         if (batch) {
+             IDStamp following[ID_FENCE_LIMIT];
+@@ -3282,8 +3284,11 @@
+ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
+     HvReplay *r = (__bridge HvReplay *)m;
+     const double submitted = (cmd[0] & 0xffff) == 8 ? now_seconds() : 0;
++    uint32_t type = cmd[0] & 0xffff;
++    const uint64_t posted = (type == 0x43 || type == 0x45 || type == 0x37) ? hv_pvg_probe_start(lite) : 0;
+     dispatch_async(r->worker, ^{
+         @autoreleasepool {
++            if (posted) hv_pvg_probe_worker(lite, posted);
+             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
+--- a/devices/timer.c
++++ b/devices/timer.c
+@@ -1,6 +1,7 @@
+ #include "timer.h"
+ 
+ #include "sysreg.h"
++#include "machine.h"
+ 
+ static uint64_t one(HvGic *g, int c, int ppi, uint64_t ctl, uint64_t cval, uint64_t now, uint64_t offset) {
+     int enabled = (ctl & 1) && !(ctl & 2);
+@@ -12,6 +13,17 @@
+ 
+ uint64_t hv_timer_update(HvGic *g, HvCpu *cpu) {
+     uint64_t now = hv_counter();
++    if (cpu->m && cpu->pc_state && __atomic_load_n(&cpu->m->timing_active, __ATOMIC_RELAXED)) {
++        uint64_t due = __atomic_load_n(&cpu->timer_due, __ATOMIC_RELAXED);
++        if (due && now >= due &&
++            (((cpu->cntv_ctl & 3) == 1 && cpu->cntv_cval + cpu->cntvoff == due) ||
++             ((cpu->cntp_ctl & 3) == 1 && cpu->cntp_cval == due))) {
++            HvPerCpu *p = cpu->pc_state;
++            __atomic_fetch_add(&p->timer_samples, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&p->timer_late_ticks, now - due, __ATOMIC_RELAXED);
++            if (now - due >= 12000) __atomic_fetch_add(&p->timer_half_ms, 1, __ATOMIC_RELAXED);
++        }
++    }
+     uint64_t v = one(g, (int)cpu->index, HV_PPI_VTIMER, cpu->cntv_ctl, cpu->cntv_cval, now, cpu->cntvoff);
+     uint64_t p = one(g, (int)cpu->index, HV_PPI_PTIMER, cpu->cntp_ctl, cpu->cntp_cval, now, 0);
+     if (!v) return p;
+--- a/devices/xhci.c
++++ b/devices/xhci.c
+@@ -748,6 +748,16 @@
+     }
+ }
+ 
++/* Aggregate counters only. A running iOS instance hosts one virtual Mac.
++   Keep this data out of HvXhci and the serialized input format. Samples are
++   independent, so reports straddling the measurement boundary can differ. */
++static uint64_t panel_counts[5]; /* accepted, full IN, truncated IN, overflow, queued behind */
++void henge_vm_panel_counts(uint64_t *out, int capacity) {
++    if (!out || capacity < 5) return;
++    for (int i = 0; i < 5; ++i)
++        out[i] = __atomic_load_n(&panel_counts[i], __ATOMIC_RELAXED);
++}
++
+ /* Give the device's waiting reports to the interrupt IN endpoint's posted transfers. */
+ static void run_ep_in(HvXhci *x, int slot) {
+     struct HvXhciSlot *s = &x->slots[slot];
+@@ -824,6 +834,7 @@
+             uint32_t n = want < 64 ? want : 64;
+             wr(x, ((uint64_t)trb[1] << 32) | trb[0], x->panel[x->panel_head % 64], n);
+             __atomic_add_fetch(&x->panel_head,1,__ATOMIC_RELEASE);
++            __atomic_add_fetch(&panel_counts[n == 64 ? 1 : 2],1,__ATOMIC_RELAXED);
+             transfer_event(x,at,n < want ? CC_SHORT_PACKET : CC_SUCCESS,want-n,slot,dci);
+         }
+     } else if (s->dev == 3) {
+@@ -1712,8 +1723,13 @@
+         __atomic_store_n(&x->panel_head,x->panel_tail,__ATOMIC_RELEASE);
+         memset(x->panel_last,0,64);
+     } else if (frame && frame[0] == 1 && frame[63] <= 10) {
+-        if (x->panel_tail - x->panel_head >= 64)
++        __atomic_add_fetch(&panel_counts[0],1,__ATOMIC_RELAXED);
++        if (x->panel_tail != x->panel_head)
++            __atomic_add_fetch(&panel_counts[4],1,__ATOMIC_RELAXED);
++        if (x->panel_tail - x->panel_head >= 64) {
++            __atomic_add_fetch(&panel_counts[3],1,__ATOMIC_RELAXED);
+             __atomic_add_fetch(&x->panel_head,1,__ATOMIC_RELEASE);
++        }
+         memcpy(x->panel_last,frame,64);
+         memcpy(x->panel[x->panel_tail % 64],frame,64);
+         __atomic_add_fetch(&x->panel_tail,1,__ATOMIC_RELEASE);
+--- a/devices/xhci.h
++++ b/devices/xhci.h
+@@ -117,6 +117,8 @@
+ int hv_xhci_input_state_valid(const HvXhci *x);
+ /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
+ unsigned hv_xhci_midi(HvXhci *x, int enabled, const IDMidiEvent *events, unsigned n, int panic);
++/* Process totals for the native panel. No coordinates or IDs. */
++void henge_vm_panel_counts(uint64_t *out, int capacity);
+ void hv_xhci_panel(HvXhci *x, int enabled, const uint8_t *frame);
+ void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
+ /* The same, by Linux input key code (what the host UI produces). */
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -1,4 +1,5 @@
+ #include "vm.h"
++#include "idream_deadline.h"
+ #include "pvg_lite.h"
+ 
+ #include <TargetConditionals.h>
+@@ -386,11 +387,46 @@
+     machine_created = 0;
+ }
+ 
++static _Atomic int precise_timers;
++void hv_vm_set_precise_timers(int on) {
++    atomic_store_explicit(&precise_timers, !!on, memory_order_relaxed);
++}
++
++/* Only active CPUs need a nudge. Sleeping CPUs already use their exact
++   timer deadlines, and checking their stale values would waste wakeups. */
++static uint64_t id_active_due(int i) {
++    if (!m.cpus[i] || !__atomic_load_n(&m.percpu[i].active, __ATOMIC_RELAXED)) return 0;
++    return __atomic_load_n(&m.cpus[i]->timer_due, __ATOMIC_RELAXED);
++}
++
+ static void *kicker_thread(void *unused) {
+     (void)unused;
+     uint32_t tick = 0;
+     while (!atomic_load(&kicker_stopped)) {
+-        usleep(1000);
++        if (!m.big_lock_on && atomic_load_explicit(&precise_timers, memory_order_relaxed)) {
++            uint64_t start = mach_absolute_time();
++            uint64_t poll = start + ID_POLL_TICKS, target = poll;
++            for (int i = 0; i < m.ncpus; ++i)
++                target = id_deadline_pick(start, poll, target, id_active_due(i));
++            if (target < poll) {
++                mach_wait_until(target);
++                uint64_t at = mach_absolute_time();
++                if (at < poll && !atomic_load(&kicker_stopped)) {
++                    int nudged = 0;
++                    for (int i = 0; i < m.ncpus; ++i) {
++                        if (!id_timer_ready(id_active_due(i), at)) continue;
++                        __atomic_store_n(&m.cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
++                        nudged = 1;
++                    }
++                    if (nudged) __asm__ volatile("sev" ::: "memory");
++                }
++            }
++            /* Extra timer wakes never move the device or all-CPU polls. */
++            mach_wait_until(poll);
++        } else {
++            usleep(1000);
++        }
++        if (atomic_load(&kicker_stopped)) break;
+         if (m.big_lock_on || (++tick & 15) == 0) {
+             hv_machine_kick_all(&m);
+             continue;
+--- a/host/vm.h
++++ b/host/vm.h
+@@ -47,6 +47,7 @@
+ void hv_vm_set_monitor_layer(void *layer);
+ uint64_t hv_vm_gpu_frames(void);
+ int hv_vm_ncpus(void);
++void hv_vm_set_precise_timers(int on);
+ 
+ /* The boot framebuffer iBoot hands the kernel (XNU's boot_args video info):
+    the Apple logo and progress bar while booting or installing, before a GPU
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -102,7 +102,7 @@
+     var engine: [UInt64] = []
+ 
+     private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
+-        guard (engine.count == 5 || engine.count == 14 || engine.count == 15), start.engine.count == engine.count,
++        guard [5, 14, 15, 27].contains(engine.count), start.engine.count == engine.count,
+               engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
+         func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
+         func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
+@@ -117,9 +117,20 @@
+             report += String(format: "\nMetal %d/s · %.2f ms avg · %d/s over 8.3 ms", rate(5), mean, rate(7))
+         }
+         report += "\nEmpty buffers \(rate(8))/s · Retries \(rate(11))/s"
+-        if engine.count == 15 { report += "\nShared completions \(rate(14))/s" }
++        if engine.count >= 15 { report += "\nShared completions \(rate(14))/s" }
+         report += "\nSync buffers \(rate(12))/s · Pending at return \(rate(13))/s"
+         report += String(format: "\nGraphics IRQ %d/s · %.2f ms/s", rate(9), Double(diff(10)) / dt / 1e6)
++        if engine.count == 27 {
++            func mean(_ slot: Int, _ units: Double = 1e6) -> String {
++                guard diff(slot) > 0 else { return "—" }
++                return String(format: "%.2f ms", Double(diff(slot+1)) / Double(diff(slot)) / units)
++            }
++            report += "\nTimer lateness \(mean(15, 24000)) · ≥0.5 ms \(rate(17))/s"
++            report += "\nFast exits for timers \(rate(18))/s · Timers \(rate(15))/s"
++            report += "\nDraw queue \(mean(19)) · ≥0.5 ms \(rate(21))/s"
++            report += "\nGPU readback \(mean(22)) · \(rate(22))/s"
++            report += "\nStatus read \(mean(24)) · ≥0.5 ms \(rate(26))/s"
++        }
+         return report
+     }
+ 
+@@ -271,6 +282,13 @@
+     private var lastShown: UInt64 = 0
+     private var lastSwap: UInt64 = 0
+     private var applied = 0
++    private var timerAssist = false
++    private static var allowAssist = true
++
++    static func setTimerAssist(_ enabled: Bool) {
++        allowAssist = enabled
++        primary?.adjust()
++    }
+ 
+     private static var preferHighRefresh: Bool {
+         UserDefaults.standard.object(forKey: "henge.preferHighRefresh") as? Bool ?? true
+@@ -294,6 +312,11 @@
+ 
+     private func adjust() {
+         let target = budget.target
++        let assist = Self.allowAssist && target == 120 && budget.heat == .nominal
++        if assist != timerAssist && Self.primary === self {
++            timerAssist = assist
++            henge_vm_precise_timers(assist ? 1 : 0)
++        }
+         guard applied != target, let link else { return }
+         let rate = Float(target)
+         link.preferredFrameRateRange = CAFrameRateRange(minimum: min(80,rate), maximum: rate, preferred: rate)
+@@ -312,6 +335,8 @@
+         budget = DisplayBudget(maximum: max(1,hz), adaptive: adaptive, heat: ProcessInfo.processInfo.thermalState)
+         budget.preferHighRefresh = Self.preferHighRefresh
+         Self.primary = self
++        henge_vm_precise_timers(0)
++        timerAssist = false
+         let clock = CADisplayLink(target: self, selector: #selector(fired))
+         link = clock
+         applied = 0
+@@ -319,7 +344,8 @@
+         clock.add(to: .main, forMode: .common)
+     }
+     func stop() {
+-        if Self.primary === self { Self.primary = nil }
++        if Self.primary === self { Self.primary = nil; henge_vm_precise_timers(0) }
++        timerAssist = false
+         link?.invalidate()
+         link = nil
+         if let cursorTarget { henge_vm_cursor_hide(Unmanaged.passUnretained(cursorTarget).toOpaque()) }
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -424,6 +424,7 @@
+    reset by machine initialization only. Counts are summed wall times
+    across workers, including any preemption, not thread CPU times. */
+ void henge_vm_share_waits(int on) { hv_pvg_metal_share_waits(on); }
++void henge_vm_precise_timers(int on) { hv_vm_set_precise_timers(on); }
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable) {
+     if (!lock_running()) return 0;
+     HvMachine *m = hv_vm_machine();
+@@ -450,8 +451,19 @@
+     int extended = ok && capacity >= 14 && pvg;
+     hv_pvg_probe_sample(pvg, extended ? out + 5 : NULL, extended && enable);
+     if (extended && capacity>=15) out[14]=hv_pvg_probe_shared_count(pvg);
+-    pthread_rwlock_unlock(&api_lock);
+-    return ok ? (extended ? (capacity>=15?15:14) : 5) : 0;
++    if (extended && capacity >= 27) {
++        for (int j = 15; j < 19; ++j) out[j] = 0;
++        for (int i = 0; i < m->ncpus && i < HV_MAX_CPUS; ++i) {
++            HvPerCpu *p = &m->percpu[i];
++            out[15] += __atomic_load_n(&p->timer_samples, __ATOMIC_RELAXED);
++            out[16] += __atomic_load_n(&p->timer_late_ticks, __ATOMIC_RELAXED);
++            out[17] += __atomic_load_n(&p->timer_half_ms, __ATOMIC_RELAXED);
++            out[18] += __atomic_load_n(&p->timer_rescues, __ATOMIC_RELAXED);
++        }
++        hv_pvg_probe_stages(pvg, out + 19);
++    }
++    pthread_rwlock_unlock(&api_lock);
++    return ok ? (extended ? (capacity >= 27 ? 27 : capacity >= 15 ? 15 : 14) : 5) : 0;
+ }
+ 
+ /* Sample just twice during a measurement. Borrow only the existing CPU
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -126,6 +126,7 @@
+ int henge_vm_active_translation(void);
+ int henge_vm_vcpu_times(uint64_t *times, int capacity);
+ void henge_vm_share_waits(int on);
++void henge_vm_precise_timers(int on);
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable);
+ uint64_t henge_vm_swap_stamp(uint64_t number);
+ /* The Magic Trackpad 2 the Mac sees on its USB bus: a finger on it. phase: 0 down, 1 move, 2 up;
+@@ -141,6 +142,8 @@
+ int id_midi_host_status(void);
+ unsigned id_midi_host_count(void);
+ void id_midi_host_release(void);
++/* Process totals for the native panel. No coordinates or IDs. */
++void henge_vm_panel_counts(uint64_t *out, int capacity);
+ void henge_vm_touch_panel(int enabled, const uint8_t *frame);
+ uint64_t henge_vm_jit_reserved_bytes(void);
+ uint32_t henge_vm_jit_generation(void);
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -67,6 +67,7 @@
+     @StateObject private var display = DisplayRouter(monitorMode: AccessoryKey.chosenMode)
+     @AppStorage(AccessoryKey.midi) private var midiEnabled = false
+     @AppStorage("henge.shareMetalWaits") private var shareWaits = true
++    @AppStorage("henge.deadlineAssist") private var deadlineAssist = true
+     @State private var error: String?
+     @State private var state: Int32 = 0
+     @State private var bootAttempt = 0
+@@ -405,6 +406,7 @@
+         .onAppear {
+             henge_vm_cursor_separate(separateCursor ? 1 : 0)
+             henge_vm_share_waits(shareWaits ? 1 : 0)
++            GuestRefresh.setTimerAssist(deadlineAssist)
+             PointerLock.captureEnabled = lockMouse
+             UIApplication.shared.isIdleTimerDisabled = true
+             henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
+@@ -852,6 +854,11 @@
+                     Text("With adaptive cooling, the link requests 30 Hz at rest and under high heat. At Fair, keep a selected 120 Hz while active or turn off the preference to cap it at 60 Hz. iPadOS may set a lower rate.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Show frame rate", isOn: $showFrameMeter)
++                    Toggle("Precise Mac timers", isOn: $deadlineAssist)
++                        .disabled(sampleAfter != nil)
++                        .onChange(of: deadlineAssist) { GuestRefresh.setTimerAssist($0) }
++                    Text("While active at a requested 120 Hz and Nominal temperature, wake running Mac CPUs closer to their next timer. Turn this off to compare with regular polling.")
++                        .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Share Metal completions", isOn: $shareWaits)
+                         .disabled(sampleAfter != nil)
+                         .onChange(of: shareWaits) { flag in henge_vm_share_waits(flag ? 1 : 0) }
+@@ -867,6 +874,7 @@
+                             sampleStart = nil
+                             sampleAfter = nil
+                             sampleReport = ""
++                            PanelPacing.cancel()
+                             _ = henge_vm_engine_times(nil, 0, 0)
+                         }
+                     }
+@@ -1335,7 +1343,7 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
+-                    var engine = [UInt64](repeating: 0, count: 15)
++                    var engine = [UInt64](repeating: 0, count: 27)
+                     let begin: Int32 = sampleStart == nil ? 1 : 0
+                     let valid = engine.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
+@@ -1350,9 +1358,11 @@
+                     if let first = sampleStart {
+                         sampleReport = snap.summary(since: first, readStamp: { henge_vm_frame_stamp($0) },
+                                                     readSwapStamp: { henge_vm_swap_stamp($0) })
++                        sampleReport += PanelPacing.finish(sampled)
+                         sampleAfter = nil
+                         sampleStart = nil
+                     } else {
++                        PanelPacing.begin(sampled)
+                         sampleStart = snap
+                         sampleReport = "Measuring…"
+                         sampleAfter = sampled + 10
+--- a/ios/Henge/Trackpad.swift
++++ b/ios/Henge/Trackpad.swift
+@@ -1,5 +1,66 @@
+ import SwiftUI
+ import UIKit
++
++// The clock runs only over a manual measurement. Count available UIKit
++// samples but never replay them as a burst of stale USB reports.
++@MainActor enum PanelPacing {
++    private static var started: TimeInterval?
++    private static var base = [UInt64]()
++    private static var moves = 0
++    private static var samples = 0
++    private static var last: TimeInterval?
++    private static var gaps = [Double]()
++
++    private static func counts() -> [UInt64] {
++        var values = [UInt64](repeating: 0, count: 5)
++        values.withUnsafeMutableBufferPointer { p in
++            henge_vm_panel_counts(p.baseAddress, Int32(p.count))
++        }
++        return values
++    }
++
++    static func begin(_ time: TimeInterval) {
++        started = time
++        base = counts()
++        moves = 0
++        samples = 0
++        last = nil
++        gaps.removeAll(keepingCapacity: true)
++        gaps.reserveCapacity(1600)
++    }
++    static func cancel() { started = nil }
++    static func move(_ fingers: Set<UITouch>, event: UIEvent?) {
++        guard let start = started, fingers.count == 1,
++              let t = fingers.first, t.type == .direct else { return }
++        let now = ProcessInfo.processInfo.systemUptime
++        guard now - start < 12 else { cancel(); return }
++        if let previous = last, now > previous, gaps.count < 4096 {
++            gaps.append((now - previous) * 1000)
++        }
++        last = now
++        moves += 1
++        samples += max(1, event?.coalescedTouches(for: t)?.count ?? 1)
++    }
++    static func finish(_ time: TimeInterval) -> String {
++        defer { cancel() }
++        guard let start = started else { return "" }
++        let dt = time - start
++        guard dt >= 10, dt < 12 else { return "" }
++        let end = counts()
++        guard end.indices.allSatisfy({ end[$0] >= base[$0] }) else { return "" }
++        let d = end.indices.map { end[$0] - base[$0] }
++        guard moves > 0 || d[0] > 0 || d[1] > 0 || d[2] > 0 else { return "" }
++        func rate(_ n: UInt64) -> Int { Int((Double(n) / dt).rounded()) }
++        var text = "\nTouch moves \(rate(UInt64(moves)))/s · Samples \(rate(UInt64(samples)))/s"
++        if gaps.count >= 20 {
++            let sorted = gaps.sorted()
++            text += String(format: "\nMove gaps %.1f ms median · %.1f ms P95",
++                           sorted[(sorted.count - 1) / 2], sorted[(95 * sorted.count + 99) / 100 - 1])
++        }
++        return text + "\nUSB queued \(rate(d[0]))/s · Full reads \(rate(d[1]))/s" +
++            "\nBehind \(d[4]) · Overflow \(d[3]) · Short \(d[2])"
++    }
++}
+ 
+ /// A surface backed by `SillTouchEngine`:
+ /// - Sill Multi-Finger Trackpad mode: presents fingers to macOS via the emulated USB Magic Trackpad 2
+@@ -156,6 +217,7 @@
+             if phase == 3 { cancelPanel(); return true }
+             let fingers = touches.filter { $0.type == .direct || $0.type == .pencil }
+             guard !fingers.isEmpty else { return true }
++            if phase == 1 { PanelPacing.move(fingers, event: event) }
+             let toggle = panelTouches.update(fingers, phase: phase, view: self, screen: screenRect)
+             if toggle { onToggleHud?() }
+             return true
+--- /dev/null
++++ b/tests/test_idream_deadline.c
+@@ -0,0 +1,111 @@
++/* Deterministic schedule checks and a host-only wake latency experiment.
++   No guest OS, touchscreen, real display or M5 performance prediction. */
++#include "idream_deadline.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#ifdef __APPLE__
++#include <mach/mach_time.h>
++#include <unistd.h>
++#endif
++
++static uint32_t seq = 0x01234567;
++static uint32_t next_value(void) {
++    seq ^= seq << 13;
++    seq ^= seq >> 17;
++    seq ^= seq << 5;
++    return seq;
++}
++
++static void schedules(void) {
++    uint64_t start = UINT64_C(0x100000000);
++    for (int trial = 0; trial < 1000000; ++trial) {
++        start += next_value();
++        uint64_t poll = start + ID_POLL_TICKS, earliest = poll, selected = poll;
++        uint64_t due[8];
++        for (int i = 0; i < 8; ++i) {
++            due[i] = (next_value() & 3) ? start + (next_value() % 72000) - 6000 : 0;
++            if (due[i] && due[i] < earliest) earliest = due[i];
++            selected = id_deadline_pick(start, poll, selected, due[i]);
++        }
++        uint64_t want = earliest < start + 2400 ? start + 2400 : earliest;
++        if (want >= start + 21600) want = poll;
++        assert(selected == want && selected <= poll);
++        for (int i = 0; i < 8; ++i) {
++            assert(id_timer_ready(due[i], selected) == (due[i] && due[i] <= selected));
++            assert(!id_timer_ready(0, selected));
++            if (due[i]) assert(!id_timer_ready(due[i], due[i]-1));
++        }
++        /* A cancellation or rearm after selection cannot cause an early kick. */
++        assert(!id_timer_ready(poll + 1, selected));
++        assert(id_deadline_pick(start, start + 100, poll, start) == poll);
++    }
++    puts("PASS 1000000 eight-CPU timer schedules and rearm checks");
++}
++
++static void replay(void) {
++    /* One already-armed active CPU. Each ideal device poll occurs on time.
++       Sweep refresh phase to avoid assuming alignment with the poll clock. */
++    uint64_t before = 0, after = 0, n = 0, extras = 0;
++    for (uint64_t phase = 0; phase < 24000; phase += 24) {
++        for (uint64_t f = 1; f <= 1200; ++f) {
++            uint64_t due = f * 200000 + phase;
++            uint64_t poll = ((due + 23999) / 24000) * 24000;
++            uint64_t target = id_deadline_pick(poll - 24000, poll, poll, due);
++            assert(target >= due && target <= poll);
++            extras += target != poll;
++            before += poll - due;
++            after += target - due;
++            n++;
++        }
++    }
++    printf("MODEL 120 Hz, one active CPU, ideal scheduler, mean lateness %.2f -> %.2f us, %.2f extra wakes/s\n",
++           (double)before / n / 24, (double)after / n / 24, 120.0 * extras / n);
++    assert(n == 1200000 && after < before);
++}
++
++#ifdef __APPLE__
++static int compare(const void *a, const void *b) {
++    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
++    return (x > y) - (x < y);
++}
++static void host_wakes(int assist, int trial) {
++    /* One active worker, 360 timer events, no assumed display hardware.
++       Never count an event as handled before its hardware clock deadline. */
++    uint64_t late[360], sum = 0;
++    unsigned n = 0, extra = 0, polls = 0;
++    uint64_t base = mach_absolute_time(), due = base + 200000;
++    while (n < 360) {
++        uint64_t now = mach_absolute_time(), poll = now + ID_POLL_TICKS;
++        uint64_t target = assist ? id_deadline_pick(now, poll, poll, due) : poll;
++        if (target < poll) { mach_wait_until(target); ++extra; }
++        else if (assist) mach_wait_until(poll);
++        else usleep(1000);
++        now = mach_absolute_time();
++        while (n < 360 && id_timer_ready(due, now)) {
++            late[n++] = now - due;
++            sum += now - due;
++            due += 200000;
++        }
++        if (target < poll && now < poll) mach_wait_until(poll);
++        ++polls;
++    }
++    qsort(late, n, sizeof *late, compare);
++    printf("HOST_WAKE trial=%d mode=%s n=%u avg_us=%.2f p50_us=%.2f p95_us=%.2f polls=%u extra=%u\n",
++           trial, assist ? "assist" : "regular", n, (double)sum/n/24,
++           late[179]/24.0, late[341]/24.0, polls, extra);
++}
++#endif
++int main(void) {
++    schedules();
++    replay();
++#ifdef __APPLE__
++    mach_timebase_info_data_t tb;
++    assert(mach_timebase_info(&tb) == KERN_SUCCESS);
++    if ((uint64_t)tb.numer * 24 == (uint64_t)tb.denom * 1000) {
++        for (int i = 0; i < 8; ++i) host_wakes(((i + 1) & 2) != 0, i);
++        puts("PASS 2880 real host timer events at 120 Hz, ABBA twice");
++    } else puts("SKIP host timing, non-24 MHz counter");
++#endif
++    return 0;
++}

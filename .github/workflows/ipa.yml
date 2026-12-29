@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-285-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-286-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -115,6 +115,12 @@ jobs:
           git apply --whitespace=error ../Recipe/sync-completion.patch
           echo '535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969  ../Recipe/accessories.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/accessories.patch
+          echo '2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9  ../Recipe/deadline.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/deadline.patch
+          grep -Fq 'id_deadline_pick(' host/vm.c
+          grep -Fq 'PanelPacing.finish' ios/Henge/SessionView.swift
+          grep -Fq 'hv_pvg_probe_worker(lite, posted)' devices/pvg_metal.m
+          grep -Fq 'hv_pvg_probe_copy(l, copying)' devices/pvg_metal.m
           grep -Fq 'if (!id_may_contain(' core/mmu.c
           grep -Fq 'int joined=id_fence_share(' devices/pvg_metal.m
           grep -Fq 'MIDIInputPortCreateWithProtocol' ios/Henge/Native/USBMIDIBridge.m
@@ -404,6 +410,18 @@ jobs:
           precondition(dualSummary.contains("Shared completions 26/s") && dualSummary.contains("Sync buffers 6/s"),dualSummary)
           precondition(!probeEnd.summary(since: extendedStart).contains("Shared completions"))
           print("PASS 285 shared completions and compatibility with older samples")
+          var p0 = extendedStart
+          var p1 = extendedEnd
+          p0.engine += [UInt64](repeating: 0, count: 12)
+          p1.engine += [1200, 7200000, 110, 87, 100, 10000000, 30, 10, 500000, 20, 4000000, 10]
+          let stages = p1.summary(since: p0)
+          for phrase in ["Timer lateness 0.25 ms", "Fast exits for timers 9/s", "Timers 120/s", "Draw queue 0.10 ms", "GPU readback 0.05 ms", "Status read 0.20 ms", "Shared completions 26/s"] {
+              precondition(stages.contains(phrase), stages)
+          }
+          precondition(!p0.summary(since: extendedStart).contains("Timer lateness"))
+          p0.engine[26] = 99
+          precondition(!p1.summary(since: p0).contains("Timer lateness"))
+          print("PASS 286 stage timings and interrupted samples")
           probeBegin.engine[13] = 41
           precondition(!probeEnd.summary(since: probeBegin).contains("Sync buffers"))
           print("PASS 284 graphics measurement, old samples and counter reset")
@@ -596,7 +614,7 @@ jobs:
           static int hv_knob[1];
           typedef struct { int wake_mu,wake_cv,wake_pending,irq_line,fiq_line; } HvPerCpu;
           typedef struct HvMachine HvMachine;
-          typedef struct { HvMachine *m; HvPerCpu *pc_state; } HvCpu;
+          typedef struct { HvMachine *m; HvPerCpu *pc_state; uint64_t timer_due; } HvCpu;
           struct HvMachine {uint64_t (*tick)(HvMachine*,HvCpu*); struct {int wfi; uint64_t wfi_ticks;} stats;};
           static uint64_t now, due, setup, requested;
           static int calls, waits, locked, parked;
@@ -627,6 +645,7 @@ jobs:
               int result=wait_for_interrupt(&cpu);
               assert(result==0&&calls==(irq?1:2)&&locked&&!parked&&m.stats.wfi==!irq&&!p.wake_mu);
               if (pending||irq) assert(!waits);if(!irq)assert(!p.wake_pending);
+              assert(cpu.timer_due == due);
               return requested;
           }
           int main(void) {
@@ -717,9 +736,10 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 285' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 286' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
+          plutil -insert IDreamDeadlinePatch -string "2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9" ios/Henge/Info.plist
           plutil -insert IDreamAccessoryPatch -string "535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969" ios/Henge/Info.plist
           plutil -insert IDreamGraphicsPatch -string "7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1" ios/Henge/Info.plist
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
@@ -774,6 +794,12 @@ jobs:
           git apply --whitespace=error ../Recipe/sync-completion.patch
           echo '535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969  ../Recipe/accessories.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/accessories.patch
+          echo '2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9  ../Recipe/deadline.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/deadline.patch
+          grep -Fq 'id_deadline_pick(' host/vm.c
+          grep -Fq 'PanelPacing.finish' ios/Henge/SessionView.swift
+          grep -Fq 'hv_pvg_probe_worker(lite, posted)' devices/pvg_metal.m
+          grep -Fq 'hv_pvg_probe_copy(l, copying)' devices/pvg_metal.m
           grep -Fq 'if (!id_may_contain(' core/mmu.c
           grep -Fq 'int joined=id_fence_share(' devices/pvg_metal.m
           grep -Fq 'MIDIInputPortCreateWithProtocol' ios/Henge/Native/USBMIDIBridge.m
@@ -1009,6 +1035,12 @@ jobs:
           make -s -j3 test-input-delivery test-display-routing
           xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios17.0 -fblocks -fobjc-arc -Idevices -Icore -Ihost ios/Henge/Native/USBMIDIBridge.m
           echo "PASS 285 USB controller, extended display routing, timing and Apple SDK"
+      - name: Test timer scheduling on ARM64
+        working-directory: Checked
+        run: |
+          set -euo pipefail
+          xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -Icore tests/test_idream_deadline.c -o build/test_deadline
+          build/test_deadline
       - name: Set up XcodeGen and build tools
         run: |
           set -euo pipefail
@@ -1067,16 +1099,17 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 285
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 286
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
-          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 285
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 286
+          test "$(plutil -extract IDreamDeadlinePatch raw "$APP/Info.plist")" = 2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9
           test "$(plutil -extract IDreamAccessoryPatch raw "$APP/Info.plist")" = 535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969
           test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$APP/Info.plist")" = true
           xcrun otool -L "$APP/Henge" > "$RUNNER_TEMP/linked-libraries"
           grep -Fq 'CoreMIDI.framework/CoreMIDI' "$RUNNER_TEMP/linked-libraries"
-          echo "PASS 285 device package, CoreMIDI, monitor scene and source identity"
+          echo "PASS 286 device package, CoreMIDI, monitor scene and source identity"
           test "$(plutil -extract IDreamGraphicsPatch raw "$APP/Info.plist")" = 7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1
