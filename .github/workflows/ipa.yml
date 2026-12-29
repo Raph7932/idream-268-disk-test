@@ -1940,12 +1940,24 @@ jobs:
           python3 tests/cadence/controller.py
           echo 'ad9fd148bf09e44f4c79b7f1fe91ff1ff56448f25d869a228a2c91ab67da103d  tests/cadence/controller.inc' | shasum -a 256 -c -
           echo 'fefbd085fb5021672316b253c7be9a8a59641b71930fcb220fd0f514497d47da  core/translate.c' | shasum -a 256 -c -
+          # Split mappings need at least a page. Keep the intended
+          # 1 KiB usable test region so the forced flush still occurs.
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("tests/test_jit.c")
+          s=p.read_text()
+          mark='if (hv_machine_init(&small, 1024) != 0) return 1;'
+          assert s.count(mark)==1
+          p.write_text(s.replace(mark, 'if (hv_machine_init(&small, getenv("HV_JIT_SPLIT") ? 4096 : 1024) != 0) return 1;\n        small.jit.capacity = 1024 / sizeof(uint32_t);'))
+          PY
+          echo 'fb955908d709c0d805f5f6541091ef94a8887f76eb17641d92590b5ba24d3aad  tests/test_jit.c' | shasum -a 256 -c -
           make -j3 -s build/test_scene build/test_exc build/test_mem build/test_mmu build/test_jit
           ulimit -s 65520
           for mode in 0 1; do
             for split in 0 1; do
+              if [ "$split" = 1 ]; then export HV_JIT_SPLIT=1; else unset HV_JIT_SPLIT; fi
               for suite in test_exc test_mem test_mmu test_jit; do
-                env ID_COUNTER_POLL=$mode HV_JUMP_MODE=2 HV_SHARE_MISS=1 HV_JIT_SPLIT=$split HV_SUPERBLOCKS=1 build/$suite
+                env ID_COUNTER_POLL=$mode HV_JUMP_MODE=2 HV_SHARE_MISS=1 HV_SUPERBLOCKS=1 build/$suite
               done
             done
           done
