@@ -1852,7 +1852,8 @@ jobs:
                '    if (hv_knob[HV_K_NO_RAS] != !!getenv("HV_NO_RAS") || m.bit_loops != atoi(getenv("HV_BIT_LOOPS")) || hv_knob[HV_K_HOIST] != !getenv("HV_HOIST_CHECK") || hv_knob[HV_K_GROUPS] != 9 || hv_knob[HV_K_SYNCWAIT] != 2) return 2;\n    m.trace = getenv("HV_TRACE") != NULL;')
           once("core/translate.c","static int id_local_branch(", "unsigned id_loop_count;\nstatic int id_local_branch(")
           once("core/translate.c","    put(e, bare | (((word", "    ++id_loop_count;\n    put(e, bare | (((word")
-          once("tests/test_bench.c","    return tested ? 0 : 2;", '    extern unsigned id_loop_count;\n    if (!selected && (!!id_loop_count != !!m.bit_loops)) return 3;\n    return tested ? 0 : 2;')
+          cleanup='    hv_machine_free(&m);\n    free(stack);\n    return tested ? 0 : 2;'
+          once("tests/test_bench.c",cleanup, '    extern unsigned id_loop_count;\n    if (!selected && (!!id_loop_count != !!m.bit_loops || m.bit_loops != atoi(getenv("HV_BIT_LOOPS")))) return 3;\n'+cleanup)
           once("tests/test_jit.c","if (hv_machine_init(&small, 1024) != 0) return 1;",
                'if (hv_machine_init(&small, getenv("HV_JIT_SPLIT") ? 4096 : 1024) != 0) return 1;\n        small.jit.capacity = 1024 / sizeof(uint32_t);')
           PY
