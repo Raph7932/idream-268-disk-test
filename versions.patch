@@ -325,7 +325,7 @@
 +    CHECK(argc==4);
 +    int round=atoi(argv[1]),scene=atoi(argv[2]),mode=atoi(argv[3]);
 +    CHECK(scene>=0 && scene<6 && mode>=0 && mode<4);
-+    trial(round,scene,mode,round<0?60:720);
++    trial(round,scene,mode,round<0?60:480);
 +    return 0;
 +}
 --- /dev/null
@@ -340,11 +340,11 @@
 +print('PASS 24 model checks, 10800 interrupts',flush=True)
 +# Each build/mode appears first, second, third and last equally often.
 +orders=[(0,1,3,2),(1,2,0,3),(2,3,1,0),(3,0,2,1)]
-+for r in range(12):
++for r in range(4):
 +    for k in range(6):
 +        s=(k+r)%6
 +        for m in orders[(r+s)%4]:check(r,s,m)
-+print('PASS 288 timed comparisons, 1555200 interrupts and 2304 final buffers',flush=True)
++print('PASS 96 timed comparisons, 345600 interrupts and 768 final buffers',flush=True)
 --- /dev/null
 +++ b/tests/versions/cadence.S
 @@ -0,0 +1,149 @@

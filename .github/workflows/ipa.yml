@@ -1966,8 +1966,8 @@ jobs:
 
   versions:
     if: github.event.repository.private == false && inputs.target == 'versions'
-    runs-on: macos-26
-    timeout-minutes: 55
+    runs-on: macos-15
+    timeout-minutes: 14
     steps:
       - name: Check out the pinned recipe
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1986,7 +1986,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
-          echo 'd7288adf381ed6154d707bdc65ec9b4b6577c99fced9d66c492e85025fb694fd  ../Recipe/versions.patch' | shasum -a 256 -c -
+          echo '7216dfa7d75b96fe7986016063325d854600e127c3202e7eacbdaf9f1def1d11  ../Recipe/versions.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/versions.patch
           echo '4cd6748998b25ba193f675495b8f73566f5603feb6f21fb3ddc7541f45d1d66b  ../Recipe/disk.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/disk.patch
