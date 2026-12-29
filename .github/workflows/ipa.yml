@@ -1739,7 +1739,7 @@ jobs:
   local-branches:
     if: github.event.repository.private == false && inputs.target == 'local-branches'
     timeout-minutes: 18
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - name: Check out the pinned recipe
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1800,7 +1800,7 @@ jobs:
           git apply --whitespace=error ../Recipe/accessories.patch
           echo '2c5355c455a195e07dfcf7a08118ccc70bff9ff6bcec69ef0eac2243efa149b9  ../Recipe/deadline.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/deadline.patch
-          echo '000fd3912d0ae34b57c558c6e4f08ca30a6096793618f1fcb8cec3f24cb92faa  ../Recipe/local-branches.patch' | shasum -a 256 -c -
+          echo 'ea16fdb3f7abc60ee6408fb91df3db394cd8acee62fcd59479b891df21d67338  ../Recipe/local-branches.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/local-branches.patch
           git diff --check
           python3 - <<'PY'
@@ -1824,6 +1824,16 @@ jobs:
           once("tests/test_jit.c","if (hv_machine_init(&small, 1024) != 0) return 1;",
                'if (hv_machine_init(&small, getenv("HV_JIT_SPLIT") ? 4096 : 1024) != 0) return 1;\n        small.jit.capacity = 1024 / sizeof(uint32_t);')
           PY
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("tests/test_jit_metadata.c")
+          a="static void test_integration(int compact) {"
+          b="    test_integration(1);"
+          s=p.read_text()
+          assert s.count(a)==1 and s.count(b)==1
+          p.write_text(s.replace(a,'#include "loop_replay.h"\n'+a).replace(b,b+'\n    replay_local_loops(0); replay_local_loops(1);'))
+          PY
+          printf '\n#include "../tests/guard.h"\n' >>core/translate.c
           make -s -j3 build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_bench
       - name: Compare all four modes with the same ARM64 binary
         working-directory: Henge

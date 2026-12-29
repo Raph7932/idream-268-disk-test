@@ -290,7 +290,7 @@
  /* EL0, so the indirect-branch cache takes these low (user) addresses. */
 --- /dev/null
 +++ b/tests/idream_compare.py
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,55 @@
 +"""Paired on-runner experiment. No image, VM, user data, or device FPS claims."""
 +import os,subprocess,json,statistics,itertools
 +from pathlib import Path
@@ -312,6 +312,8 @@
 +        env.update(extra)
 +        for name in ['test_jit','test_mem','test_mmu','test_exc','test_jit_metadata']:
 +            output=check(['build/'+name],env)
++            if name=='test_jit_metadata':
++                assert output.count("PASS local loop interrupt, entry guard and 64 page invalidations")==2
 +            if name=='test_jit':
 +                assert 'local_edges' in output and 'local_nested' in output and '0 failures' in output
 +                assert 'with a 1 KB JIT region: 0 flushes' not in output
@@ -344,3 +346,82 @@
 +              (statistics.median(pair),statistics.median(cold),sum(x<0 for x in pair),
 +               statistics.median(x[0] for x in base),statistics.median(x[0] for x in current)))
 +print('PASS 24 matched rounds with every ordering, no device FPS estimate')
+--- /dev/null
++++ b/tests/loop_replay.h
+@@ -0,0 +1,51 @@
++/* Additional integration test for loop invalidation and interruptible chaining. */
++#include <unistd.h>
++extern unsigned id_loop_count;
++extern int id_reject_mid_group(HvMachine *);
++static void *interrupt_loop(void *context) {
++    struct timespec delay={0,25000000};
++    nanosleep(&delay,NULL);
++    hv_machine_halt((HvMachine *)context,HV_HALT_HOST);
++    return NULL;
++}
++static void replay_local_loops(int compact) {
++    static HvMachine m;
++    static HvCpu cpu;
++    Fixture f;
++    mode(compact);
++    int rc=fixture_init(&f,&m,&cpu,1009,4<<20,NULL);
++    CHECK(rc==0);
++    if(rc) return;
++    uint32_t *q=f.guest+PAGE_BYTES/4;
++    q[2]=UINT32_C(0x54ffffc1); /* b.ne two instructions back */
++    unsigned before=id_loop_count;
++    CHECK(fixture_run(&f,1)==0);
++    const int eligible=(hv_knob[HV_K_LOCAL_BRANCH]&1) && hv_knob[HV_K_HOIST];
++    CHECK((id_loop_count>before)==eligible);
++    if(eligible) CHECK(id_reject_mid_group(&m));
++    for(unsigned i=2;i<=65;i++) {
++        uint64_t built=m.stats.translations;
++        q[0]=UINT32_C(0x91000000) | (i<<10);
++        hv_invalidate_code(&m,f.base+PAGE_BYTES);
++        CHECK(fixture_run(&f,i)==0);
++        CHECK(m.stats.translations>built);
++    }
++    /* Repeat until the other thread requests a stop. The runner also
++       imposes a wall clock timeout on each executable. */
++    q[1]=UINT32_C(0xf1000021); /* subs x1,x1,#0 */
++    hv_invalidate_code(&m,f.base+PAGE_BYTES);
++    cpu.pc=f.base;
++    cpu.x[30]=m.stop_pc;
++    cpu.halted=HV_HALT_NONE;
++    cpu.exit_req=0;
++    pthread_t stopper;
++    int started=pthread_create(&stopper,NULL,interrupt_loop,&m);
++    CHECK(started==0);
++    if(!started) {
++        CHECK(hv_run(&cpu)==HV_EXIT_HALT);
++        CHECK(!pthread_join(stopper,NULL));
++        CHECK(cpu.halted==HV_HALT_HOST && cpu.x[0]>0 && cpu.x[1]==1009);
++    }
++    fixture_destroy(&f);
++    puts("PASS local loop interrupt, entry guard and 64 page invalidations");
++}
+--- /dev/null
++++ b/tests/guard.h
+@@ -0,0 +1,22 @@
++/* In the test executable only. Supply a synthetic translation plan and
++   check that a branch cannot skip a grouped memory check or live scratch. */
++int id_reject_mid_group(HvMachine *m) {
++    static Emit probe;
++    memset(&probe,0,sizeof probe);
++    probe.w=probe.hot;
++    probe.m=m;
++    probe.n=5;
++    probe.cur_i=4;
++    probe.after[0]=1;
++    probe.clean_entry[1]=1;
++    probe.ngrp=1;
++    probe.grp[0].first=0;
++    probe.grp[0].end=2;
++    probe.grp[0].live=1;
++    if (id_local_branch(&probe,0x54000001u,0x1010,0x1004)) return 0;
++    probe.grp[0].live=0;
++    probe.clean_entry[1]=0;
++    if (id_local_branch(&probe,0x54000001u,0x1010,0x1004)) return 0;
++    probe.clean_entry[1]=1;
++    return probe.n==5 && id_local_branch(&probe,0x54000001u,0x1010,0x1004) && probe.n==6;
++}
