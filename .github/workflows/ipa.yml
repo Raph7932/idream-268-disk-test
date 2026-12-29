@@ -1943,6 +1943,10 @@ jobs:
           echo '0edfb2bab4b97ae084a07569ddb063727e844c8a7f9d415d8b687a43f19566e6  tests/exc_programs.S' | sha256sum -c -
           echo '2a365aa6c31491679f2346720cf644860d7bb6498c51c94b549bb8a4a8c7bd6b  tests/harness.h' | sha256sum -c -
           echo 'db4bb4baf516f9ccd39450f0dc508655653f54658fce74aba2720546a64e341e  tests/layout/layout.c' | sha256sum -c -
+          echo '836162e0c46a29a3e4e4f637140dbaad1fe37ddd054bbfc2928712504533f33c  ../Recipe/guest-addresses.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/guest-addresses.patch
+          echo '557fc42ef414fe5807c91584c2939ea6f3a57ddcc51c953ec9176b0da6516917  tests/layout/layout.c' | sha256sum -c -
+          echo '02a372418224b076114e5fc66af3ba2584bba55d8efe4089e3fc034f4973ed61  tests/layout/compare.py' | sha256sum -c -
           ulimit -s 65520
           mkdir -p build
           python3 tests/counter_logic.py build/counter_logic.inc
