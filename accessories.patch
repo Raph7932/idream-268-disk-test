@@ -2011,11 +2011,12 @@ diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
 diff --git a/ios/project.yml b/ios/project.yml
 --- a/ios/project.yml
 +++ b/ios/project.yml
-@@ -73,6 +73,7 @@
+@@ -73,6 +73,8 @@
            - "$(inherited)"
            # The engine (make ios-lib) and what its network needs (scripts/fetch_deps.sh).
            - "-lhengevm"
-+          - "-framework CoreMIDI"
++          - "-framework"
++          - "CoreMIDI"
            # The installer (tools/build_ios_restore.sh): libirecovery, usbmuxd, idevicerestore and their libraries.
            - "-lhengerestore"
            - "-lz"
@@ -2344,10 +2345,45 @@ diff --git a/tests/test_display_router.swift b/tests/test_display_router.swift
 diff --git a/tests/test_input_delivery.c b/tests/test_input_delivery.c
 --- a/tests/test_input_delivery.c
 +++ b/tests/test_input_delivery.c
-@@ -223,6 +223,50 @@
-     pthread_mutex_destroy(&x.mu);
- }
+@@ -208,19 +208,76 @@
  
+     /* Cancel clears any held button cleanly. */
+     assert(hv_xhci_absolute(&x, 2000, 3000, 1));
+-    assert(x.abs_state[0] == 1);
++    assert(x.abs_state[0] == 1 && x.abs_state[1] == 1);
+     hv_xhci_absolute_cancel(&x);
+-    assert(x.abs_state[0] == 0 && x.abs_tail == 5);
++    assert(x.abs_state[0] == 1 && x.abs_state[1] == 0 && x.abs_tail == 5);
+ 
+     drain(&x, 2, 5, 8);
+     assert(x.abs_head == x.abs_tail);
+     const uint8_t *out = (const uint8_t *)guest + 0x2000;
+-    uint16_t rx = (uint16_t)(out[1] | (out[2] << 8));
+-    uint16_t ry = (uint16_t)(out[3] | (out[4] << 8));
+-    assert(out[0] == 0 && rx == 1500 && ry == 2500);
+-    assert(out[8] == 1 && (uint16_t)(out[9] | (out[10] << 8)) == 1600);
+-    assert(out[4 * 8] == 0);
++    /* Report ID, buttons, packed X and Y. Compare the full transfer and
++       untouched padding for every movement, press, release and cancel. */
++    static const uint8_t expected[5][8] = {
++        {1, 0, 0xbb, 0x80, 0x13},  /* 1500, 2500 scaled to 187, 312 */
++        {1, 1, 0xc8, 0x50, 0x14},
++        {1, 0, 0xc8, 0x50, 0x14},
++        {1, 1, 0xfa, 0x70, 0x17},
++        {1, 0, 0xfa, 0x70, 0x17}
++    };
++    assert(!memcmp(out, expected, sizeof expected));
++    assert(hv_xhci_absolute(&x, 32767, 32767, 7));
++    hv_xhci_absolute_cancel(&x);
++    drain(&x, 2, 2, 8);
++    static const uint8_t edge[2][8] = {
++        {1, 7, 0xff, 0xff, 0xff}, {1, 0, 0xff, 0xff, 0xff}
++    };
++    assert(x.abs_head == x.abs_tail && !memcmp(out, edge, sizeof edge));
++    puts("PASS 285 packed pointer movement, click, release, cancel and extremes");
+     pthread_mutex_destroy(&x.mu);
++}
++
 +static void midi_reports(void) {
 +    memset(guest,0,sizeof guest);
 +    HvXhci x={.m=&machine};
@@ -2390,12 +2426,10 @@ diff --git a/tests/test_input_delivery.c b/tests/test_input_delivery.c
 +    assert(x.panel_head==x.panel_tail && x.tp_rhead==x.tp_rtail && x.rhead==x.rtail);
 +    pthread_mutex_destroy(&x.mu);
 +    puts("PASS 285 real xHCI posted transfers, unplug, release, reconnect and HID isolation");
-+}
-+
+ }
+ 
  int main(void) {
-     assert(!hv_machine_add_ram(&machine, 0x1000, sizeof(guest), guest, 0));
-     machine.stats_interval = 1;
-@@ -231,6 +275,7 @@
+@@ -231,6 +288,7 @@
      stalled_input();
      saved_input_validation();
      absolute_pointer_reports();

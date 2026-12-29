@@ -113,7 +113,7 @@ jobs:
           git apply --whitespace=error ../Recipe/feedback-timing.patch
           echo '6261e5e131331fd46533ad5ea684525a42ef4a36297b91060092f5a05a9e7c72  ../Recipe/sync-completion.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/sync-completion.patch
-          echo '0040a73ab6332cc6bd8d5d15cd3f88a0f42e27d8ec284467409472ad6d8c3182  ../Recipe/accessories.patch' | shasum -a 256 -c -
+          echo '535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969  ../Recipe/accessories.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/accessories.patch
           grep -Fq 'if (!id_may_contain(' core/mmu.c
           grep -Fq 'int joined=id_fence_share(' devices/pvg_metal.m
@@ -720,7 +720,7 @@ jobs:
             /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 285' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
-          plutil -insert IDreamAccessoryPatch -string "0040a73ab6332cc6bd8d5d15cd3f88a0f42e27d8ec284467409472ad6d8c3182" ios/Henge/Info.plist
+          plutil -insert IDreamAccessoryPatch -string "535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969" ios/Henge/Info.plist
           plutil -insert IDreamGraphicsPatch -string "7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1" ios/Henge/Info.plist
           plutil -insert IDreamDiskTest -string "flush-order-v1" ios/Henge/Info.plist
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
@@ -772,7 +772,7 @@ jobs:
           git apply --whitespace=error ../Recipe/feedback-timing.patch
           echo '6261e5e131331fd46533ad5ea684525a42ef4a36297b91060092f5a05a9e7c72  ../Recipe/sync-completion.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/sync-completion.patch
-          echo '0040a73ab6332cc6bd8d5d15cd3f88a0f42e27d8ec284467409472ad6d8c3182  ../Recipe/accessories.patch' | shasum -a 256 -c -
+          echo '535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969  ../Recipe/accessories.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/accessories.patch
           grep -Fq 'if (!id_may_contain(' core/mmu.c
           grep -Fq 'int joined=id_fence_share(' devices/pvg_metal.m
@@ -1072,7 +1072,7 @@ jobs:
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
           test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 285
-          test "$(plutil -extract IDreamAccessoryPatch raw "$APP/Info.plist")" = 0040a73ab6332cc6bd8d5d15cd3f88a0f42e27d8ec284467409472ad6d8c3182
+          test "$(plutil -extract IDreamAccessoryPatch raw "$APP/Info.plist")" = 535e18ddde2b8e1b691d50e697fb7b83a8fccc9d4b8203d682b5cb2449abf969
           test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$APP/Info.plist")" = true
           xcrun otool -L "$APP/Henge" > "$RUNNER_TEMP/linked-libraries"
           grep -Fq 'CoreMIDI.framework/CoreMIDI' "$RUNNER_TEMP/linked-libraries"
