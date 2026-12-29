@@ -1,0 +1,346 @@
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -35,7 +35,7 @@
+ void hv_set_host_thermal_pressure(int high) {
+     __atomic_store_n(&host_thermal_pressure, !!high, __ATOMIC_RELAXED);
+ }
+-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY"};
++static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_LOCAL_BRANCH"};
+ 
+ static void knobs_init(void) {
+     for (int i = 0; i < HV_K_COUNT; i++)
+@@ -111,6 +111,7 @@
+     hv_knob[HV_K_DNSPROXY] = getenv("HV_DNS_PROXY") ? atoi(getenv("HV_DNS_PROXY")) : 1;
+     /* So the tests can run the translator these ways too (the iOS and --phone paths read them in knobs_init). */
+     if (getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = atoi(getenv("HV_SUPERBLOCKS"));
++    hv_knob[HV_K_LOCAL_BRANCH] = getenv("HV_LOCAL_BRANCH") ? atoi(getenv("HV_LOCAL_BRANCH")) & 3 : 0;
+     /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
+        on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It
+        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -421,7 +421,7 @@
+ /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
+    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
+    from the environment variable named in hv_knob_names. */
+-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_COUNT };
++enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_LOCAL_BRANCH, HV_K_COUNT };
+ extern int hv_knob[HV_K_COUNT];
+ 
+ /* 283 combines the two opt-in profiles. Keep 7 and 8 as independent
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -8,6 +8,8 @@
+     Includes Henge PR 250, GPL-2.0-or-later.
+    https://github.com/Leviidev/Henge/pull/250 at ba06f2ad8f04aed6381b5cb82a3f953b80501cb4. */
+ #include "translate.h"
++/* Modified 2026-12-29. Local loop and return experiments inspired by
++   Henge #269 and #267. Validate entry state before bypassing a chain. */
+ 
+ #include <string.h>
+ #include <stdlib.h>
+@@ -125,6 +127,7 @@
+     uint32_t planned, word[HV_MAX_BLOCK_INSNS];
+     uint8_t kind[HV_MAX_BLOCK_INSNS];
+     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
++    uint8_t clean_entry[HV_MAX_BLOCK_INSNS];
+     uint32_t cur_i;
+     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
+     /* Translation-only facts. A free host register can still hold a copy of
+@@ -885,9 +888,17 @@
+ /* The other half: a return. A miss goes through the indirect-branch cache. */
+ static void put_return(Emit *e) {
+     uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
+-    put(e, UBFM_X(7, 30, 2, 2 + HV_RET_BITS - 1));                        /* ubfx x7, x30, #2, #bits */
+-    put(e, ADD_LSL(7, 28, 7, 4));
+-    put(e, 0x91400000u | (tab >> 12) << 10 | 7 << 5 | 7);                 /* add x7, x7, #tab, lsl #12 */
++    if (hv_knob[HV_K_LOCAL_BRANCH] & 2) {
++        /* Calculate the table and index independently. x6 is overwritten
++           by the paired load immediately below on both paths. */
++        put(e, 0x91400000u | (tab >> 12) << 10 | 28 << 5 | 7);
++        put(e, UBFM_X(6, 30, 2, 2 + HV_RET_BITS - 1));
++        put(e, ADD_LSL(7, 7, 6, 4));
++    } else {
++        put(e, UBFM_X(7, 30, 2, 2 + HV_RET_BITS - 1));
++        put(e, ADD_LSL(7, 28, 7, 4));
++        put(e, 0x91400000u | (tab >> 12) << 10 | 7 << 5 | 7);
++    }
+     put(e, 0xa9400000u | 6 << 10 | 7 << 5 | 15);                          /* ldp x15, x6, [x7] */
+     put(e, LDR_X(7, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
+     put(e, 0xca000000u | 30 << 16 | 7 << 5 | 7);                          /* eor x7, x7, x30 */
+@@ -936,6 +947,27 @@
+     if (!p0) cold_off(e);
+ }
+ 
++/* The check for requests was emitted before this branch. Re-enter only
++   where no scratch value or checked memory span is inherited. Never cross
++   a block or page, enter a fallback, or bypass a debugger stop. */
++static int id_local_branch(Emit *e, uint32_t bare, uint64_t pc, uint64_t target) {
++    if (!(hv_knob[HV_K_LOCAL_BRANCH] & 1) || e->nogroup || e->in_cold || e->flat ||
++        e->m->trace || e->m->stats_interval || target >= pc ||
++        target == e->m->stop_pc || target == e->m->stop_pc2 ||
++        (pc - target) % 4 || (pc - target) / 4 > e->cur_i ||
++        ((pc ^ target) >> HV_TLB_PAGE_BITS) != 0) return 0;
++    uint32_t i = e->cur_i - (uint32_t)((pc - target) / 4);
++    if (!e->clean_entry[i]) return 0;
++    for (uint32_t k = 0; k < e->ngrp; ++k) {
++        Group *g = &e->grp[k];
++        if (g->live && g->first < i && i <= g->end) return 0;
++    }
++    uint32_t word = i ? e->after[i - 1] : 0;
++    if (word >= e->n || !hv_branch_retarget(&bare, (int64_t)word - e->n)) return 0;
++    put(e, bare);
++    return 1;
++}
++
+ /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
+ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
+     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
+@@ -956,8 +988,10 @@
+         }
+         int hoist = hoist_check(e, target, pc);
+         if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc);
+-        put(e, 0x54000000u | cond);
+-        put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
++        if (!hoist || !id_local_branch(e, 0x54000000u | cond, pc, target)) {
++            put(e, 0x54000000u | cond);
++            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
++        }
+         if (superblocks() && go_on(e, pc)) return 0;
+         put_branch_exit(e, pc + 4, 1);
+         return 1;
+@@ -970,8 +1004,10 @@
+     if (!is_stolen(rt)) {
+         int hoist = hoist_check(e, target, pc);
+         if (hoist) put_hoisted_check(e, bare, target, pc);
+-        put(e, bare);
+-        put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
++        if (!hoist || !id_local_branch(e, bare, pc, target)) {
++            put(e, bare);
++            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
++        }
+         if (superblocks() && go_on(e, pc)) return 0;
+         put_branch_exit(e, pc + 4, 1);
+         return 1;
+@@ -2351,6 +2387,9 @@
+         e->cur_pc = pc;
+         e->cur_i = i;
+         e->u_prev = e->u_live, e->u_live = 0;
++        if (hv_knob[HV_K_LOCAL_BRANCH] & 1)
++            e->clean_entry[i] = !e->u_prev && (e->copy_next != i ||
++                !(e->copy_guest[6] | e->copy_guest[7] | e->copy_guest[15]));
+         uint32_t n0 = e->n;
+         ended = translate_one(e, i < e->planned ? e->word[i] : code[i], pc);
+         if (m->stats_interval) {
+@@ -2395,12 +2434,18 @@
+ 
+ uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
+ 
+-/* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
++/* Branch displacement in words. TBZ/TBNZ use imm14, leaving the tested
++   bit index in b5:b40 untouched. Reject anything outside its own range. */
+ int hv_branch_retarget(uint32_t *w, int64_t off) {
+     uint32_t op = *w;
+     if ((op & 0x7c000000) == B_OP) {
+         if (off < -(1 << 25) || off >= (1 << 25)) return 0;
+         *w = (op & 0xfc000000) | (off & 0x3ffffff);
++        return 1;
++    }
++    if ((op & 0x7e000000u) == 0x36000000u) {
++        if (off < -(1 << 13) || off >= (1 << 13)) return 0;
++        *w = (op & ~(0x3fffu << 5)) | (uint32_t)(off & 0x3fff) << 5;
+         return 1;
+     }
+     if (off < -(1 << 18) || off >= (1 << 18)) return 0;
+--- a/tests/bench_programs.S
++++ b/tests/bench_programs.S
+@@ -7,6 +7,46 @@
+     .globl _bench_programs_begin
+     .globl _bench_programs_finish
+ _bench_programs_begin:
++
++// Repeated short inner loops with a counter in a normal host register.
++PROGRAM bench_small
++    mov x9, #8192
++    mov x5, #0
++1:  mov x10, #31
++2:  eor x0, x5, x9
++    add x5, x0, x10
++    sub x10, x10, #1
++    cbnz x10, 2b
++    subs x9, x9, #1
++    b.ne 1b
++END bench_small
++
++PROGRAM bench_bits
++    mov x9, #4096
++    mov x5, #0
++1:  mov x10, #1
++2:  eor x5, x5, x10
++    add x0, x5, x9
++    lsl x10, x10, #1
++    tbz x10, #61, 2b
++    subs x9, x9, #1
++    b.ne 1b
++END bench_bits
++
++PROGRAM bench_rows
++    mov x9, #4096
++    sub x1, sp, #512
++    mov x5, #0
++1:  mov x10, #64
++2:  stp x9, x5, [x1, #32]
++    ldp x2, x3, [x1, #32]
++    add x5, x2, x3
++    eor x0, x5, x10
++    subs x10, x10, #1
++    b.ne 2b
++    subs x9, x9, #1
++    b.ne 1b
++END bench_rows
+ 
+ // Calls with frames: fib(24) recursively, the way compiled code does it.
+ PROGRAM bench_calls
+--- a/tests/jit_programs.S
++++ b/tests/jit_programs.S
+@@ -10,6 +10,45 @@
+     .globl _jit_programs_begin
+     .globl _jit_programs_finish
+ _jit_programs_begin:
++
++// Tight loops, high and low bit tests, flags and write-through scratch.
++PROGRAM local_edges
++    mov x9, #11
++    mov x5, #0
++1:  eor x5, x5, x9
++    sub x9, x9, #1
++    cbnz x9, 1b
++    mov x10, #1
++2:  add x5, x5, x10
++    lsl x10, x10, #1
++    tbz x10, #47, 2b
++    mov x11, #-1
++3:  eor x5, x5, x11
++    lsr x11, x11, #1
++    tbnz x11, #11, 3b
++    mov x12, #300
++    mov x6, #3
++4:  add x6, x6, x5
++    eor x7, x6, x12
++    add x5, x7, x6
++    subs x12, x12, #1
++    b.ne 4b
++END local_edges
++
++PROGRAM local_nested
++    mov x9, #17
++1:  mov x10, #33
++2:  madd x0, x9, x10, x0
++    subs x10, x10, #1
++    b.ne 2b
++    sub x9, x9, #1
++    cbnz x9, 1b
++    mov x4, #-1
++3:  eor x4, x4, #1
++    cmn x4, #1
++    cset x3, eq
++    cbz x3, 3b
++END local_nested
+ 
+ PROGRAM arith
+     add x0, x1, x2
+--- a/tests/test_bench.c
++++ b/tests/test_bench.c
+@@ -9,6 +9,9 @@
+ #include <stdlib.h>
+ 
+ DECLARE_PROGRAM(bench_calls);
++DECLARE_PROGRAM(bench_small);
++DECLARE_PROGRAM(bench_bits);
++DECLARE_PROGRAM(bench_rows);
+ DECLARE_PROGRAM(bench_mem);
+ DECLARE_PROGRAM(bench_dispatch);
+ DECLARE_PROGRAM(bench_loop);
+@@ -16,6 +19,7 @@
+ 
+ static const TestProgram programs[] = {
+     TEST_PROGRAM(bench_calls), TEST_PROGRAM(bench_mem), TEST_PROGRAM(bench_dispatch), TEST_PROGRAM(bench_loop),
++    TEST_PROGRAM(bench_small), TEST_PROGRAM(bench_bits), TEST_PROGRAM(bench_rows),
+ };
+ 
+ /* EL0, so the indirect-branch cache takes these low (user) addresses. */
+--- a/tests/test_jit.c
++++ b/tests/test_jit.c
+@@ -5,6 +5,8 @@
+ #include <stdlib.h>
+ 
+ DECLARE_PROGRAM(arith);
++DECLARE_PROGRAM(local_edges);
++DECLARE_PROGRAM(local_nested);
+ DECLARE_PROGRAM(loop);
+ DECLARE_PROGRAM(condbr);
+ DECLARE_PROGRAM(csel_ops);
+@@ -24,6 +26,7 @@
+     TEST_PROGRAM(csel_ops), TEST_PROGRAM(bl_sub), TEST_PROGRAM(simd_fp),
+     TEST_PROGRAM(stolen),  TEST_PROGRAM(pcrel),  TEST_PROGRAM(long_block), TEST_PROGRAM(pstate_bits),
+     TEST_PROGRAM(ret_elsewhere), TEST_PROGRAM(far_pages),
++    TEST_PROGRAM(local_edges), TEST_PROGRAM(local_nested),
+ };
+ 
+ /* EL0, so the indirect-branch cache takes these low (user) addresses. */
+--- /dev/null
++++ b/tests/idream_compare.py
+@@ -0,0 +1,53 @@
++"""Paired on-runner experiment. No image, VM, user data, or device FPS claims."""
++import os,subprocess,json,statistics,itertools
++from pathlib import Path
++
++def check(cmd,env,timeout=45):
++    run=subprocess.run(cmd,capture_output=True,text=True,env=env,timeout=timeout)
++    if run.returncode:
++        print(run.stdout[-1700:],run.stderr[-1100:],flush=True)
++        raise SystemExit(f"Failure {cmd} with branch mode {env['HV_LOCAL_BRANCH']}")
++    return run.stdout
++def environment(mode):
++    return dict(os.environ,HV_GROUPS="9",HV_SHARE_MISS="1",HV_JUMP_MODE="2",HV_SYNC_WAIT="2",
++                HV_SUPERBLOCKS="1",HV_LOCAL_BRANCH=str(mode))
++
++for mode in range(4):
++    for extra in ({},{"HV_JIT_SPLIT":"1"},{"HV_SUPERBLOCKS":"0"},{"HV_COMPACT_JIT_METADATA":"1"},
++                  {"HV_NO_RAS":"1"},{"HV_HOIST_CHECK":"0"}):
++        env=environment(mode)
++        env.update(extra)
++        for name in ['test_jit','test_mem','test_mmu','test_exc','test_jit_metadata']:
++            output=check(['build/'+name],env)
++            if name=='test_jit':
++                assert 'local_edges' in output and 'local_nested' in output and '0 failures' in output
++                assert 'with a 1 KB JIT region: 0 flushes' not in output
++        print('PASS local branch',mode,extra or 'defaults',flush=True)
++print('PASS 120 ARM64 suites including split, call fallback and hoisted exit controls',flush=True)
++
++data={k:{} for k in range(4)}
++for cycle,order in enumerate(itertools.permutations(range(4))):
++    for mode in order:
++        env=environment(mode)
++        env['HV_JIT_SPLIT']='1'
++        raw=check(['build/test_bench','--batch','3','5'],env)
++        rows=[json.loads(line) for line in raw.splitlines() if line.startswith('{')]
++        assert len(rows)==21
++        for workload in sorted({row['workload'] for row in rows}):
++            current=[r for r in rows if r['workload']==workload]
++            assert len(current)==3
++            warm=statistics.median(x['jit_ms'] for x in current)
++            cold=current[0]['cold_ms']
++            data[mode].setdefault(workload,[]).append((warm,cold))
++    print("Round",cycle+1, "order",order,flush=True)
++for name,base in sorted(data[0].items()):
++    assert len(base)==24
++    for mode in (1,2,3):
++        current=data[mode][name]
++        assert len(current)==len(base)
++        pair=[100*(c[0]/b[0]-1) for c,b in zip(current,base)]
++        cold=[100*(c[1]/b[1]-1) for c,b in zip(current,base)]
++        print("PAIR",name,mode,"warm_pct=%.3f cold_pct=%.3f faster=%d/24 base_ms=%.4f new_ms=%.4f" %
++              (statistics.median(pair),statistics.median(cold),sum(x<0 for x in pair),
++               statistics.median(x[0] for x in base),statistics.median(x[0] for x in current)))
++print('PASS 24 matched rounds with every ordering, no device FPS estimate')
