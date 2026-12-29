@@ -1,0 +1,382 @@
+--- /dev/null
++++ b/tests/native/platform.h
+@@ -0,0 +1,54 @@
++/* Test adapters only. The hosted ARM runner has no Darwin thread
++   statistics or QoS classes. No sleep or scheduling tests use this shim. */
++#ifndef ID_NATIVE_HOST_TEST
++#define ID_NATIVE_HOST_TEST
++#include <stdint.h>
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <linux/futex.h>
++#define KERN_SUCCESS 0
++#define QOS_CLASS_USER_INITIATED 0
++#define THREAD_BASIC_INFO_COUNT 0
++#define THREAD_BASIC_INFO 0
++#define TH_STATE_RUNNING 1
++typedef int mach_port_t;
++typedef int mach_msg_type_number_t;
++typedef void *thread_info_t;
++typedef struct {int seconds,microseconds;} TestTime;
++typedef struct {int run_state;TestTime user_time,system_time;} thread_basic_info_data_t;
++typedef struct {unsigned numer,denom;} mach_timebase_info_data_t;
++static inline int thread_info(int a,int b,void *p,int *n) {
++    (void)a;(void)b;(void)p;(void)n;return -1;
++}
++static inline int pthread_set_qos_class_self_np(int a,int b) {(void)a;(void)b;return -1;}
++static inline uint64_t clock_gettime_nsec_np(clockid_t clk) {
++    struct timespec t;
++    if(clock_gettime(clk,&t)) __builtin_trap();
++    return t.tv_sec*UINT64_C(1000000000)+t.tv_nsec;
++}
++static inline uint64_t mach_absolute_time(void) {
++    uint64_t v;
++    __asm__ volatile("isb; mrs %0, cntvct_el0":"=r"(v));
++    return v;
++}
++static inline int mach_timebase_info(mach_timebase_info_data_t *t) {
++    uint64_t v;
++    __asm__ volatile("mrs %0, cntfrq_el0":"=r"(v));
++    if(!v || v>UINT32_MAX)return -1;
++    t->denom=(unsigned)v;t->numer=1000000000u;
++    return 0;
++}
++static inline int mach_thread_self(void) {return 0;}
++static inline int mach_task_self(void) {return 0;}
++static inline int mach_port_deallocate(int x,int y) {(void)x;(void)y;return 0;}
++static inline int pthread_cond_timedwait_relative_np(pthread_cond_t *cv,pthread_mutex_t *mu,const struct timespec *span) {
++    struct timespec t;
++    clock_gettime(CLOCK_REALTIME,&t);
++    t.tv_sec+=span->tv_sec;
++    t.tv_nsec+=span->tv_nsec;
++    if(t.tv_nsec>=1000000000L){t.tv_sec++;t.tv_nsec-=1000000000L;}
++    return pthread_cond_timedwait(cv,mu,&t);
++}
++#endif
+--- /dev/null
++++ b/tests/native/region.inc
+@@ -0,0 +1,43 @@
++/* The same split cache interface as the Mac test. The file is anonymous,
++   its descriptor closes here and no individual mapping has both W and X. */
++#include "jit_region.h"
++#include <sys/mman.h>
++#include <unistd.h>
++#include <stdint.h>
++#include <string.h>
++#include <stdlib.h>
++#include <linux/memfd.h>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <limits.h>
++#define TARGET_OS_OSX 0
++int __ulock_wait(uint32_t op,void *word,uint64_t value,uint32_t us) {
++    (void)op;
++    struct timespec span={us/1000000u,(us%1000000u)*1000L};
++    return syscall(SYS_futex,word,FUTEX_WAIT_PRIVATE,(uint32_t)value,&span,NULL,0);
++}
++int __ulock_wake(uint32_t op,void *word,uint64_t value) {
++    (void)op;(void)value;
++    return syscall(SYS_futex,word,FUTEX_WAKE_PRIVATE,INT_MAX,NULL,NULL,0);
++}
++static void clear(uint8_t *at,size_t n) {
++    __builtin___clear_cache((char *)at,(char *)at+n);
++}
++int hv_jit_region_open(HvJitRegion *r,size_t bytes) {
++    size_t n=bytes<4096?4096:bytes;
++    int fd=memfd_create("test-jit",MFD_CLOEXEC);
++    if(fd<0)return -1;
++    if(ftruncate(fd,n)!=0){close(fd);return -1;}
++    void *code=mmap(NULL,n,PROT_READ|PROT_EXEC,MAP_SHARED,fd,0);
++    void *write=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
++    close(fd);
++    if(code==MAP_FAILED || write==MAP_FAILED || hv_jit_region_attach(r,code,write,n)) {
++        if(code!=MAP_FAILED)munmap(code,n);
++        if(write!=MAP_FAILED)munmap(write,n);
++        return -1;
++    }
++    r->owned=1;
++    r->capacity=bytes/4;
++    return 0;
++}
+--- /dev/null
++++ b/tests/native/adapt.py
+@@ -0,0 +1,64 @@
++"""Test-only Linux host layer. No change to the iOS or macOS engine."""
++from pathlib import Path
++import re
++here=Path(__file__).resolve().parent
++def sub(s,a,b):
++    assert s.count(a)==1,a
++    return s.replace(a,b)
++def f(path,fn):
++    path=Path(path)
++    path.write_text(fn(path.read_text()))
++def label(s):
++    # External symbols are not prefixed on ELF. Keep assembler and C macros.
++    s=re.sub(r'(?<![\w)])_(?=[a-zA-Z]|\\name)','',s)
++    s=re.sub(r'\b(\w+)@PAGEOFF',r':lo12:\1',s)
++    s=re.sub(r'\b(\w+)@PAGE',r'\1',s)
++    return s
++def header(s):
++    a,b=s.split('#else',1)
++    return label(a)+'#else'+b
++def jit(s):
++    s=(here/'region.inc').read_text()+'\n'+s[s.index('int hv_jit_region_attach('):]
++    return s[:s.index('void hv_jit_finish(')]+'''void hv_jit_finish(HvJitRegion *r,uint32_t *p,size_t words) {
++    if(!p || !words)return;
++    clear((uint8_t *)p+r->rw_diff,words*4);
++    clear((uint8_t *)p,words*4);
++}
++void hv_jit_finish2(HvJitRegion *r,uint32_t *a,size_t na,uint32_t *b,size_t nb) {
++    hv_jit_finish(r,a,na);
++    hv_jit_finish(r,b,nb);
++}
++void hv_jit_finish_branch(HvJitRegion *r,uint32_t *p) {
++    hv_jit_finish(r,p,1);
++}
++
++'''+s[s.index('/* Any thread: an even number'):]
++def commpage(s):
++    s=sub(s,'#define COMMPAGE_TIMEBASE_OFFSET 0xfffffc088ull', '''static const uint64_t clock_offset=0;
++#define COMMPAGE_TIMEBASE_OFFSET ((uintptr_t)&clock_offset)''')
++    return sub(s,'if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;', 'if (type < 0) type = 1;')
++def metadata(s):
++    return s[:s.index('    task_vm_info_data_t info')]+'''    /* Darwin memory benchmark is not part of these functional checks. */
++    abort();
++'''+s[s.index('\n}',s.index('    task_vm_info_data_t info')):]
++def layout(s):
++    s=sub(s,'24*tb.numer==1000*tb.denom','tb.denom>0')
++    s=sub(s,'start=mach_absolute_time()','start=clock_gettime_nsec_np(CLOCK_MONOTONIC)')
++    s=sub(s,'end=mach_absolute_time()','end=clock_gettime_nsec_np(CLOCK_MONOTONIC)')
++    s=sub(s,'(end-start)/24.', '(end-start)/1000.')
++    return sub(s,'(end-start)*(1000./24.)/total','(double)(end-start)/total')
++def build():
++    root=Path('tests/native')
++    for header_name in ['mach/mach_time.h','mach/mach.h','pthread/qos.h']:
++        p=root/header_name
++        p.parent.mkdir(parents=True,exist_ok=True)
++        p.write_text('#include "../platform.h"\n')
++    f('tests/harness.h',header)
++    f('host/jit_region.c',jit)
++    f('core/translate.c',commpage)
++    f('tests/test_jit_metadata.c',metadata)
++    f('tests/layout/layout.c',layout)
++    for name in ['host/enter.S','tests/layout/shapes.S','tests/harness.S']+['tests/'+n+'_programs.S' for n in ('jit','mem','bench','exc')]:
++        f(name,label)
++    f('tests/jit_programs.S',lambda s: '.arch armv8.4-a\n'+s)
++if __name__=='__main__':build()
+--- a/tests/test_exc.c
++++ b/tests/test_exc.c
+@@ -3,6 +3,8 @@
+ #include <mach/mach_time.h>
+ #include <stdlib.h>
+
++DECLARE_PROGRAM(p_clocks);
++DECLARE_PROGRAM(p_clocks_open);
+ DECLARE_PROGRAM(p_svc);
+ DECLARE_PROGRAM(p_brk_undef);
+ DECLARE_PROGRAM(p_dabt);
+@@ -57,6 +59,27 @@
+     hv_machine_add_mmio(&m, ACK_PA, 0x1000, &m, NULL, ack_write, "irq ack");
+     m.trace = getenv("HV_TRACE") != NULL;
+     static HvCpu c;
++
++    static const TestProgram clocks = TEST_PROGRAM(p_clocks);
++    static const TestProgram clocks_open = TEST_PROGRAM(p_clocks_open);
++    if (!run(&clocks, &c, ADDR(stack)+8192)) {
++        unsigned pos[]={0,3,6,10};
++        for (unsigned i=0;i<4;i++) {
++            unsigned j=pos[i];
++            check("counter", "EL1 result x15", c.x[j]<=c.x[j+1] && c.x[j+1]<=c.x[j+2], 1);
++        }
++        check("counter", "flags", c.x[13], UINT64_C(0x60000000));
++        check("counter", "denied EL0 flags", c.x[15], UINT64_MAX);
++        check("counter", "EL0 denied XZR and X15", c.x[24], 4);
++        check("counter", "EL0 syndrome", c.x[20], UINT64_C(0x02000000));
++        check("counter", "EL0 handler", c.x[25], 0x400);
++    }
++    if (!run(&clocks_open, &c, ADDR(stack)+8192)) {
++        for (unsigned j=0;j<=3;j+=3)
++            check("counter", "EL0 result x15", c.x[j]<=c.x[j+1] && c.x[j+1]<=c.x[j+2], 1);
++        check("counter", "allowed EL0 XZR and X15", c.x[24], 0);
++        check("counter", "EL0 return", c.el, 0);
++    }
+
+     static const TestProgram svc = TEST_PROGRAM(p_svc);
+     if (!run(&svc, &c, 0)) {
+--- a/tests/exc_programs.S
++++ b/tests/exc_programs.S
+@@ -66,6 +66,67 @@
+     adr x26, vectors
+     msr vbar_el1, x26
+ .endm
++
++// Exercise the collision between host scratch x15 and guest x15, all
++// counter encodings, the EL0 permission path and preserve guest flags.
++PROGRAM p_clocks
++    SETUP
++    mov x15, #-1
++    cmp xzr, xzr
++    mrs x0, cntvct_el0
++    mrs x15, cntvct_el0
++    mov x1, x15
++    mrs x2, cntvct_el0
++    mov x15, #-1
++    mrs x3, cntpct_el0
++    mrs x15, cntpct_el0
++    mov x4, x15
++    mrs x5, cntpct_el0
++    mov x15, #-1
++    mrs x6, cntvct_el0
++    .long 0xd53be0cf
++    mov x7, x15
++    mrs x8, cntvct_el0
++    mov x15, #-1
++    mrs x10, cntpct_el0
++    .long 0xd53be0af
++    mov x11, x15
++    mrs x12, cntpct_el0
++    mrs x13, nzcv
++    msr cntkctl_el1, xzr
++    msr sp_el0, x9
++    adr x26, 1f
++    msr elr_el1, x26
++    msr spsr_el1, xzr
++    eret
++1:  mrs xzr, cntvct_el0
++    mrs xzr, cntpct_el0
++    mov x15, #-1
++    mrs x15, cntpct_el0
++    mrs x15, cntvct_el0
++END p_clocks
++PROGRAM p_clocks_open
++    SETUP
++    mov x26, #3
++    msr cntkctl_el1, x26
++    msr sp_el0, x9
++    adr x26, 1f
++    msr elr_el1, x26
++    msr spsr_el1, xzr
++    eret
++1:  mrs xzr, cntpct_el0
++    mrs xzr, cntvct_el0
++    mov x15, #-1
++    mrs x0, cntvct_el0
++    mrs x15, cntvct_el0
++    mov x1, x15
++    mrs x2, cntvct_el0
++    mov x15, #-1
++    mrs x3, cntpct_el0
++    mrs x15, cntpct_el0
++    mov x4, x15
++    mrs x5, cntpct_el0
++END p_clocks_open
+
+ PROGRAM p_svc
+     SETUP
+--- /dev/null
++++ b/tests/counter_logic.py
+@@ -0,0 +1,5 @@
++from pathlib import Path
++import sys
++src=(Path(__file__).resolve().parent.parent/'devices/timer.c').read_text()
++assert src.count('static uint64_t one(')==1 and src.count('uint64_t hv_timer_update(')==1
++Path(sys.argv[1]).write_text(src[src.index('static uint64_t one('):])
+--- /dev/null
++++ b/tests/test_counter_logic.c
+@@ -0,0 +1,71 @@
++/* Modified 2026-12-30. Exercise the actual virtual and physical timer
++   code with a controllable counter and an observable interrupt sink. */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#define CHECK(t) do { if (!(t)) {printf("FAIL line %d\n",__LINE__);exit(1);} } while(0)
++#define HV_PPI_VTIMER 27
++#define HV_PPI_PTIMER 30
++#define __atomic_load_n(p,x) (*(p))
++#define __atomic_fetch_add(p,n,x) ((*(p))+=(n))
++typedef struct {uint64_t timer_samples,timer_late_ticks,timer_half_ms;} HvPerCpu;
++typedef struct {int timing_active;} HvMachine;
++typedef struct {
++    HvMachine *m;
++    HvPerCpu *pc_state;
++    uint64_t index,timer_due,cntvoff,cntv_cval,cntp_cval,cntv_ctl,cntp_ctl;
++} HvCpu;
++typedef struct {int pending[32];} HvGic;
++static uint64_t host;
++static uint64_t hv_counter(void){return host;}
++static void hv_gicv3_set_ppi(HvGic *g,int c,int ppi,int fired) {
++    CHECK(!c && (ppi==27 || ppi==30));
++    g->pending[ppi]=fired;
++}
++#include "counter_logic.inc"
++static uint64_t seed=13;
++static uint64_t next(void) {
++    seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;return seed;
++}
++int main(void) {
++    HvMachine m={1};HvPerCpu p={0};HvCpu c={0};HvGic g={0};
++    c.m=&m;c.pc_state=&p;
++    host=1000;c.cntvoff=100;c.cntv_ctl=c.cntp_ctl=1;
++    c.cntv_cval=UINT64_MAX;c.cntp_cval=1001;
++    CHECK(hv_timer_update(&g,&c)==1001);
++    c.cntp_ctl=0;
++    CHECK(hv_timer_update(&g,&c)==UINT64_MAX);
++    c.cntv_cval=UINT64_MAX-99;
++    CHECK(hv_timer_update(&g,&c)==UINT64_MAX);
++    c.cntvoff=host-5000;c.cntv_cval=5001;
++    CHECK(hv_timer_update(&g,&c)==1001);
++    c.timer_due=1001;
++    host=1001;
++    CHECK(hv_timer_update(&g,&c)==0 && g.pending[27] && p.timer_samples==1 && !p.timer_late_ticks);
++    c.timer_due=0;
++    int overflow=0,adjusted=0,measured=0,resumed=0;
++    for(int i=0;i<2000000;i++) {
++        host=next()>>1;
++        uint64_t guest=(i&16)?next():next()%(host+1);
++        c.cntvoff=host-guest;
++        c.cntv_ctl=next()&3;c.cntp_ctl=next()&3;
++        c.cntv_cval=(i%5==0)?UINT64_MAX:(i%5==1)?guest+200000:next();
++        c.cntp_cval=(i%7==0)?host+1:next();
++        int vfired=c.cntv_ctl==1 && c.cntv_cval<=guest;
++        int pfired=c.cntp_ctl==1 && c.cntp_cval<=host;
++        uint64_t v=0,phy=c.cntp_ctl==1 && !pfired?c.cntp_cval:0;
++        if(c.cntv_ctl==1 && !vfired) {
++            v=c.cntv_cval+c.cntvoff;
++            if(v<=host){overflow++;v=UINT64_MAX;}
++            if(guest>host)resumed++;
++        }
++        uint64_t want=(!phy || (v && v<phy))?v:phy;
++        uint64_t actual=hv_timer_update(&g,&c);
++        CHECK(actual==want && (!actual || actual>host));
++        CHECK(g.pending[27]==vfired && g.pending[30]==pfired);
++        adjusted+=(v==UINT64_MAX && actual!=v);
++        if(actual && actual!=UINT64_MAX)measured++;
++    }
++    CHECK(overflow && adjusted && measured && resumed);
++    printf("PASS 290 2000000 timer pairs, %d overflows, %d resumed with active virtual timer, %d physical timers first, %d finite\n",overflow,resumed,adjusted,measured);
++}
+--- a/devices/timer.c
++++ b/devices/timer.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Avoid wrapped host deadlines for long guest timers. */
+ #include "timer.h"
+
+ #include "sysreg.h"
+@@ -8,7 +9,12 @@
+     int fired = enabled && now - offset >= cval;
+     hv_gicv3_set_ppi(g, c, ppi, fired);
+     /* Deadline in host counter units; nothing to wait for if off or already firing. */
+-    return enabled && !fired ? cval + offset : 0;
++    if (!enabled || fired) return 0;
++    /* A guest can program a distant value or resume ahead of host time.
++       Translate the remaining span, saturating only the host deadline.
++       A wrapped deadline would repeatedly hide a nearer physical timer. */
++    uint64_t remaining = cval - (now - offset);
++    return remaining > UINT64_MAX - now ? UINT64_MAX : now + remaining;
+ }
+
+ uint64_t hv_timer_update(HvGic *g, HvCpu *cpu) {

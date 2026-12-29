@@ -24,7 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
-          - locality
+          - arm-layout
         default: both
 
 permissions:
@@ -1856,9 +1856,9 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  locality:
-    if: github.event.repository.private == false && inputs.target == 'locality'
-    runs-on: macos-15
+  native:
+    if: github.event.repository.private == false && inputs.target == 'arm-layout'
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 42
     steps:
       - name: Check out the pinned recipe
@@ -1877,7 +1877,7 @@ jobs:
         working-directory: Henge
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = aarch64
           echo '4cd6748998b25ba193f675495b8f73566f5603feb6f21fb3ddc7541f45d1d66b  ../Recipe/disk.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/disk.patch
           echo '455490693c92ef869bb63810bb8b69a9e0c2e1cbbd073dd1e2fe4def9bbeb476  ../Recipe/input.patch' | shasum -a 256 -c -
@@ -1934,10 +1934,37 @@ jobs:
           echo '46539a431431d844dd95c970715b668dbca40b76c731a40771cec85091c559d3  core/translate.c' | shasum -a 256 -c -
           echo 'acd62820243b8d26c693bf5a5409b4ea1b37c92ec0d5e0b5016f499ae1453880  core/machine.c' | shasum -a 256 -c -
           echo 'fb955908d709c0d805f5f6541091ef94a8887f76eb17641d92590b5ba24d3aad  tests/test_jit.c' | shasum -a 256 -c -
-          make -s -j3 build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_layout
-      - name: Check page tails, forced fallback and matched code layouts
+          echo '60ed683550b48eaf46f96c0f479219db7b0b720b901fa755feb951c0d3e579a4  ../Recipe/portable.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/portable.patch
+          python3 tests/native/adapt.py
+          echo '003f3fd782ca89e3d7996ad11e6828720e1f33e410e3a22b9cd146503444a3be  core/translate.c' | sha256sum -c -
+          echo '2934f94b779fd80f94ca57d418af381d445eb654b296b6ee0b29e0b5c8d0c029  host/enter.S' | sha256sum -c -
+          echo '1439115e6fe199f27f0650f4a3559655165221b2597d98fbe6a79c449e7ac11f  host/jit_region.c' | sha256sum -c -
+          echo '0edfb2bab4b97ae084a07569ddb063727e844c8a7f9d415d8b687a43f19566e6  tests/exc_programs.S' | sha256sum -c -
+          echo '2a365aa6c31491679f2346720cf644860d7bb6498c51c94b549bb8a4a8c7bd6b  tests/harness.h' | sha256sum -c -
+          echo 'db4bb4baf516f9ccd39450f0dc508655653f54658fce74aba2720546a64e341e  tests/layout/layout.c' | sha256sum -c -
+          ulimit -s 65520
+          mkdir -p build
+          python3 tests/counter_logic.py build/counter_logic.inc
+          clang -std=c11 -Wall -Wextra -Werror -O2 -Ibuild tests/test_counter_logic.c -o build/test_counter_logic
+          build/test_counter_logic
+          flags='-std=gnu11 -O2 -g -D_GNU_SOURCE -ffixed-x18 -Wno-format -Icore -Ihost -Idevices -Itests/native -pthread'
+          engine='$(CORE) $(B)/jit_region.o $(B)/enter.o'
+          make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_exc
+          if build/test_exc > build/before.txt; then echo "Expected regression missing"; exit 1; fi
+          cat build/before.txt
+          grep -q 'counter: EL1 result x15' build/before.txt
+          grep -q 'counter: EL0 denied XZR and X15' build/before.txt
+          grep -q 'counter: EL0 result x15' build/before.txt
+          echo 'f8ebc85c0e633d08e386a0305c0cc842d1c681ac62473abf2936af21a81be323  ../Recipe/writeback.patch' | sha256sum -c -
+          git apply --whitespace=error ../Recipe/writeback.patch
+          echo 'fd490abe5a12b8e9193da82db0ab1d80ee7ebf15fd52895081954fececa90819  core/translate.c' | sha256sum -c -
+          make -s -j3 CC=clang CFLAGS="$flags" ENGINE="$engine" build/test_jit build/test_mem build/test_mmu build/test_exc build/test_jit_metadata build/test_layout
+          build/test_exc
+          echo "PASS ARM64 guest clock permissions and readback"
+      - name: Check native ARM64 recovery and compare code layouts
         working-directory: Henge
         run: |
           set -euo pipefail
           ulimit -s 65520
-          python3 tests/layout/compare.py
+          env HV_JIT_SPLIT=1 python3 tests/layout/compare.py

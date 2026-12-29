@@ -1,0 +1,23 @@
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1699,7 +1699,9 @@
+     if (type < 0) type = 1;
+     if (type == 0) return 0; /* the kernel's own path: leave it to the helper */
+     int rt = insn & 0x1f;
+-    if (rt == 31) return 1;
++    /* Discarding the result must still honor EL0 counter permissions.
++       Use the normal MRS helper for this rare EL0 destination. */
++    if (rt == 31) return (e->flags & HV_BLOCK_EL1) != 0;
+     if (!(e->flags & HV_BLOCK_EL1)) {
+         put(e, 0xb9400000u | (HV_CPU_EL0_CNT / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #el0_cnt] */
+         put(e, 0x36000000u | (physical ? 0u : 1u) << 19 | 6);         /* tbz w6, #enable, helper (patched) */
+@@ -1717,7 +1719,8 @@
+         put(e, LDR_X(6, 28, HV_CPU_CNTVOFF));
+         put(e, SUB_X(r, r, 6));
+     }
+-    if (r != rt) put(e, STR_X(r, 28, slot_of(rt)));
++    /* Guest x15 also lives in memory when the scratch is host x15. */
++    if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)));
+     if (el0) e->ool[slow].join = e->n;
+     return 1;
+ }
