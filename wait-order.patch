@@ -1,0 +1,98 @@
+--- /dev/null
++++ b/tests/measure.c
+@@ -0,0 +1,95 @@
++/* Isolate the time spent re-acquiring the wake mutex. These are shared
++   host CPU timings only. The first two methods use the package helpers. */
++#define main reference_park_test
++#include "test_idream_park.c"
++#undef main
++
++enum { REPS=1200, ROUNDS=12, MODES=3, TIMED=96 };
++static uint64_t latency[MODES][REPS*ROUNDS], timer_late[MODES][TIMED*ROUNDS];
++static uint64_t cost[MODES][REPS*ROUNDS];
++static const char *names[]={"regular","precise","unlock"};
++struct trial { int round,method; };
++static void wake_after_unlock(void) {
++    sent=now_ns();
++    pthread_mutex_lock(&lock);
++    int before=__atomic_exchange_n(&pending,ID_WAKE_PENDING,__ATOMIC_RELEASE);
++    if (before!=ID_WAKE_ADDRESS) pthread_cond_signal(&cond);
++    pthread_mutex_unlock(&lock);
++    if (before==ID_WAKE_ADDRESS) {
++        int rc=os_sync_wake_by_address_any(&pending,sizeof pending,OS_SYNC_WAKE_BY_ADDRESS_NONE);
++        assert(rc>=0 || errno==ENOENT);
++    }
++}
++static void *deliver(void *ptr) {
++    struct trial *test=ptr;
++    const int mode=test->method, base=test->round*REPS;
++    const unsigned delays_us[]={0,50,150,625};
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
++    for (int i=0;i<REPS;i++) {
++        assert(!dispatch_semaphore_wait(start,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)));
++        unsigned delay=delays_us[(i+test->round)%4];
++        if (delay) mach_wait_until(mach_absolute_time()+24*delay);
++        if (mode==2) wake_after_unlock();
++        else send_irq(mode);
++        cost[mode][base+i]=now_ns()-sent;
++    }
++    return NULL;
++}
++static void summary(const char *kind,int round,int method,uint64_t *v,unsigned n) {
++    qsort(v,n,sizeof *v,compare);
++    double sum=0,trim=0;
++    unsigned tail=0;
++    for(unsigned i=0;i<n;i++) {
++        sum+=v[i];
++        if(i<n-n/100) trim+=v[i];
++        if(v[i]>=500000) ++tail;
++    }
++    printf("TAIL kind=%s round=%d mode=%s n=%u mean=%.3f median=%.3f p95=%.3f p99=%.3f max=%.3f trim=%.3f over500=%u\n",
++        kind,round,names[method],n,sum/n/1000,v[n/2-1]/1000.,v[(n*95+99)/100-1]/1000.,
++        v[(n*99+99)/100-1]/1000.,v[n-1]/1000.,trim/(n-n/100)/1000,tail);
++}
++int main(void) {
++    mach_timebase_info_data_t tb;
++    assert(mach_timebase_info(&tb)==KERN_SUCCESS && tb.numer*24==tb.denom*1000);
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    start=dispatch_semaphore_create(0);
++    assert(start);
++    /* All six orders twice, 300 signals at each delay per trial. */
++    int order[][3]={{0,1,2},{2,1,0},{1,0,2},{2,0,1},{0,2,1},{1,2,0}};
++    for(int r=0;r<ROUNDS;r++) for(int j=0;j<MODES;j++) {
++        int m=order[r%6][j];
++        struct trial t={r,m};
++        uint64_t *a=latency[m]+r*REPS, *b=timer_late[m]+r*TIMED;
++        pthread_t sender;
++        assert(!pthread_create(&sender,NULL,deliver,&t));
++        int retries=0;
++        for(int i=0;i<REPS;i++) {
++            dispatch_semaphore_signal(start);
++            while(!park(m!=0,10000000)) assert(++retries<100);
++            uint64_t now=now_ns();
++            assert(now>=sent && !pending);
++            a[i]=now-sent;
++        }
++        assert(!pthread_join(sender,NULL));
++        int early=0;
++        const uint64_t ns[]={125000,250000,500000,1000000,2000000,8333333};
++        for(int i=0;i<TIMED;i++) {
++            uint64_t duration=ns[i%6], begin=now_ns();
++            assert(!park(m!=0,duration));
++            uint64_t d=now_ns()-begin;
++            early+=d<duration;
++            b[i]=d>duration?d-duration:0;
++        }
++        printf("CHECK mode=%s round=%d retries=%d early=%d\n",names[m],r,retries,early);
++        summary("signal",r,m,a,REPS);
++        summary("timer",r,m,b,TIMED);
++        fflush(stdout);
++    }
++    for(int m=0;m<MODES;m++) {
++        summary("signal",-1,m,latency[m],REPS*ROUNDS);
++        summary("sender",-1,m,cost[m],REPS*ROUNDS);
++        summary("timer",-1,m,timer_late[m],TIMED*ROUNDS);
++    }
++    puts("PASS 43200 signals and 3456 timed sleeps across all orderings");
++    return 0;
++}

@@ -24,6 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
+          - tails
         default: both
 
 permissions:
@@ -1765,3 +1766,25 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  tails:
+    if: github.event.repository.private == false && inputs.target == 'tails'
+    runs-on: macos-26
+    timeout-minutes: 8
+    steps:
+      - name: Check out the pinned recipe
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - name: Time the two integrated paths and a different lock ordering
+        working-directory: Recipe
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          echo '3a873cbcb41624fdc59fcb4e92abc9ab56b66e4b854b0094f36574544ff9e210  park.patch' | shasum -a 256 -c -
+          echo '3373e7e809dd81c298fcda27d6ca397f4e64326a63cb403a3a158cbd972d4a69  wait-order.patch' | shasum -a 256 -c -
+          git apply --whitespace=error --include=core/idream_park.h --include=tests/test_idream_park.c park.patch
+          git apply --whitespace=error wait-order.patch
+          clang -O2 -std=gnu11 -Wall -Wextra -Werror -mmacosx-version-min=15.0 -fblocks -Icore tests/measure.c -o measure
+          ./measure
