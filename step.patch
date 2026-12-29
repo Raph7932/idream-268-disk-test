@@ -1,0 +1,61 @@
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Test explicit base steps in checked runs. */
+ /* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-30. Resolve safe short forward branches at emission. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+@@ -303,6 +304,7 @@
+     HvJitMetadata slot_cond; /* a conditional branch in a block's hot part that chaining may send straight to the target too */
+     int forward_links;
+     int counter_poll;
++    int pointer_steps;
+     int bit_loops;            /* fixed at engine startup */
+     int jump_mode;            /* shared fallback code for indirect jumps */
+     int share_miss_code;      /* reuse memory miss handlers, selected once on boot */
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Test explicit base steps in checked runs. */
+ /* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-30. Resolve safe short forward branches at emission. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+@@ -126,6 +127,9 @@
+     m->forward_links = edges && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP ?
+         (!strcmp(edges,"1") ? 1 : !strcmp(edges,"2") ? 2 : 0) : 0;
+     const char *bits = getenv("HV_BIT_LOOPS");
++    const char *step = getenv("ID_POINTER_STEPS");
++    m->pointer_steps = step && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP ?
++        (!strcmp(step,"1") ? 1 : !strcmp(step,"2") ? 2 : 0) : 0;
+     const char *poll = getenv("ID_COUNTER_POLL");
+     m->counter_poll = poll && !strcmp(poll,"1");
+     m->bit_loops = bits && !strcmp(bits,"1") && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP;
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Test explicit base steps in checked runs. */
+ /* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-30. Resolve safe short forward branches at emission. */
+ /* Modified 2026-12-30. Preserve guest x15 and EL0 timer permissions. */
+@@ -2201,6 +2202,21 @@
+         if (insn == 0x1a9f07e8 && (e->flags & HV_BLOCK_EL1)) break; /* possible compatibility helper */
+         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
+         if (kind == HV_INSN_COPY && (insn & 0xfffff01fu) == 0xd503201fu) continue; /* hints (NOP, BTI): no register */
++        /* Only ADD/SUB Xb, Xb, #unshifted, with a real guest GPR.
++           The instruction itself still executes. As for writeback, all
++           subsequent memory offsets refer to the original register.
++           No assumption about alignment or the next page is made. */
++        if (kind == HV_INSN_COPY && (insn & 0xbfc00000u) == 0x91000000u &&
++            e->m->pointer_steps && !hv_knob[HV_K_TEST3] &&
++            hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP) {
++            unsigned b = insn & 31, mag = (insn >> 10) & 4095;
++            if (((insn >> 5) & 31) == b && b != 31 && !is_stolen(b) &&
++                cur[b] >= 0 && mag && mag <= 256 &&
++                (e->m->pointer_steps == 2 || e->grp[cur[b]].last + 1u == i)) {
++                delta[b] += (insn & (1u << 30)) ? -(int64_t)mag : (int64_t)mag;
++                continue;
++            }
++        }
+         if (kind == HV_INSN_COPY || kind == HV_INSN_PCREL || kind == HV_INSN_LOAD_LITERAL) {
+             KILL(insn);
+             continue;

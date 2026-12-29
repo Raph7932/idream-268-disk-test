@@ -1,0 +1,380 @@
+--- /dev/null
++++ b/tests/linklab/wave.c
+@@ -0,0 +1,251 @@
++/* Generated guest programs check both paths, register reuse, memory guards,
++   invalidation and eight CPUs executing common translated code. */
++#include "machine.h"
++#include "dispatch.h"
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#define CHECK(v) do {if(!(v)){fprintf(stderr,"FAIL edge line %d kind=%u length=%u epoch=%u\n",__LINE__,shape,count,epoch);abort();}} while(0)
++enum { BASE=0x40000000,DATA=0x31000000,PAGE=16384,N=8 };
++static HvMachine m;
++static HvCpu v[N];
++static _Alignas(PAGE) uint32_t text[16*PAGE/4];
++static _Alignas(PAGE) uint64_t data[N*2*PAGE/8];
++static unsigned shape,count,epoch,expected11,offset;
++static const char *tags[]={"branch","loads","pair","back","post","write","split","fixed"};
++extern unsigned long long id_edges(void);
++static unsigned add(unsigned rt,unsigned rn,unsigned imm) {return 0x91000000u|(imm<<10)|(rn<<5)|rt;}
++/* Rotate the bit tested on every loop so both sides are observed in a
++   single translation. The oracle indexes the original mask in C. */
++#define MASK UINT64_C(0x69ba5ca5770fc168)
++static uint64_t expected_shift[64];
++static unsigned stride;
++static void emit(unsigned length, unsigned kind, unsigned cycle) {
++    CHECK(kind<8 && length>=64 && length<=2048);
++    shape=kind;
++    count=length;
++    epoch=cycle;
++    unsigned n=0;
++    memset(expected_shift,0,sizeof expected_shift);
++    expected11=0;
++    stride=kind?1:0;
++    for(unsigned i=0;i<length;i++) {
++        unsigned h=(i+1109)*0x9e3779b9u;
++        h^=h>>11;
++        unsigned bit=h%64, nonzero=(h>>9)&1, inc=1+((3*i+cycle*5)%137);
++        unsigned cond=kind?3:(h>>16)%3;
++        text[n++]=add(9,9,1);
++        if(cond==0) {
++            text[n++]=0x36000000u|(bit>>5)<<31|(bit&31)<<19|nonzero<<24|2<<5|2;
++        } else if(cond<3) {
++            /* ubfx x8, x2, bit, 1 */
++            text[n++]=0xd3400008u|bit<<16|bit<<10|2<<5;
++            if(cond==1)text[n++]=0xb4000008u|nonzero<<24|2<<5;
++            else {
++                text[n++]=0xf100011fu; /* cmp x8, #0 */
++                text[n++]=0x54000000u|2<<5|nonzero;
++            }
++        }
++        text[n++]=add(10,10,inc);
++        for(unsigned j=0;j<64;j++){
++            if(cond==3 || ((MASK>>((bit+j)&63))&1)!=nonzero)expected_shift[j]+=inc;
++        }
++        if(kind==1 || kind==2 || stride) {
++            /* Each register and the last write have expected values.
++               Every pointer returns to the start. Each CPU has its own
++               two data pages, even with a shared code translation. */
++            if(kind==2) {
++                text[n++]=0xa940340cu;
++                text[n++]=add(0,0,16);
++                text[n++]=0xa9403c0eu;
++                text[n++]=add(0,0,16)|0x40000000u;
++            } else if(kind==3) {
++                text[n++]=add(0,0,24);
++                for(unsigned j=0;j<4;j++) {
++                    text[n++]=0xf940000fu-j;
++                    if(j!=3)text[n++]=add(0,0,8)|0x40000000u;
++                }
++            } else if(kind==7) {
++                for(unsigned j=0;j<4;j++)text[n++]=0xf940000cu+(j<<10)+j;
++            } else {
++                for(unsigned j=0;j<4;j++) {
++                    if(kind==4 && j==0) {
++                        text[n++]=0xf840840cu; /* ldr x12,[x0],#8 */
++                        continue;
++                    }
++                    text[n++]=0xf940000cu+j;
++                    if(j!=3) {
++                        if(kind==6) {
++                            text[n++]=add(0,0,3);
++                            text[n++]=add(0,0,5);
++                        } else text[n++]=add(0,0,8);
++                    }
++                }
++                if(kind==5)text[n++]=0xf900040fu; /* str x15,[x0,#8] */
++                text[n++]=add(0,0,24)|0x40000000u;
++            }
++            for(unsigned j=12;j<16;j++)text[n++]=0x8b00016bu|j<<16;
++            expected11+=5+11+17+29;
++        } else {
++            text[n++]=add(11,11,inc);
++            expected11+=inc;
++        }
++        if(stride && (i%stride)==stride-1) {
++            text[n++]=0x14000002u; /* force a boundary between groups */
++            text[n++]=add(9,9,1);
++        }
++        CHECK(n+24<sizeof text/sizeof *text);
++    }
++    text[n++]=0x93c20442u; /* ror x2, x2, #1 */
++    text[n++]=0xf1000421;
++    text[n]=0x54000001u|((0u-n)&0x7ffffu)<<5;
++    text[++n]=0xd503201f;
++    m.stop_pc=BASE+n*4;
++}
++
++static void init(unsigned kind,unsigned length,int threads,unsigned tail) {
++    CHECK(!hv_machine_init(&m,32u<<20));
++    int enabled=atoi(getenv("ID_FORWARD_LINKS"));
++    CHECK(hv_knob[HV_K_GROUPS]==atoi(getenv("HV_GROUPS")));
++    CHECK(m.forward_links==(hv_knob[HV_K_GROUPS]==9?enabled:0) && m.jump_mode==2 && m.chain && !m.big_lock_on);
++    CHECK(hv_knob[HV_K_SUPERBLOCKS]==atoi(getenv("HV_SUPERBLOCKS")));
++    CHECK(m.bit_loops==(hv_knob[HV_K_GROUPS]==9 && atoi(getenv("HV_BIT_LOOPS"))));
++    CHECK(m.pointer_steps==(hv_knob[HV_K_GROUPS]==9?atoi(getenv("ID_POINTER_STEPS")):0));
++    emit(length,kind,0);
++    offset=PAGE-8*tail;
++    CHECK(tail<=6);
++    for(int i=0;i<threads;i++) {
++        uint64_t *d=data+(2*PAGE*i+offset)/8;
++        d[0]=5;d[1]=11;d[2]=17;d[3]=29;
++        d[-1]=d[4]=d[5]=UINT64_C(0xa164889911ac05fe);
++    }
++    CHECK(!hv_machine_add_ram(&m,BASE,sizeof text,text,0));
++    CHECK(!hv_machine_add_ram(&m,DATA,sizeof data,data,0));
++    for(int i=0;i<threads;i++) {
++        hv_cpu_reset_index(v+i,&m,i);
++        v[i].el=0;v[i].spsel=0;
++        v[i].sp=DATA+sizeof data-(i+1)*128;
++    }
++}
++static void execute(HvCpu *c,uint64_t reps){
++    c->pc=BASE;
++    uintptr_t first=DATA+offset+2*PAGE*c->index;
++    uint64_t *d=data+(first-DATA)/8;
++    c->x[0]=first;
++    d[4]=UINT64_C(0xa164889911ac05fe);
++    c->x[1]=reps;
++    c->x[3]=c->x[9]=c->x[10]=c->x[11]=c->x[6]=0;
++    c->x[4]=UINT64_MAX;
++    c->x[2]=MASK;
++    int result=hv_run(c);
++    CHECK(result==HV_EXIT_HALT && c->pc==m.stop_pc && !c->x[1]);
++    CHECK(c->x[0]==first && !c->x[3] && c->x[4]==UINT64_MAX);
++    CHECK(c->x[9]==reps*count && c->x[11]==reps*expected11);
++    uint64_t wanted=0;
++    for(unsigned i=0;i<64;i++)wanted+=expected_shift[i]*(reps/64+(i<reps%64));
++    CHECK(c->x[10]==wanted);
++    unsigned k=reps%64;
++    CHECK(c->x[2]==((MASK>>k)|(MASK<<((64-k)%64))));
++    if(shape) {
++        CHECK(c->x[12]==5 && c->x[13]==11 && c->x[14]==17 && c->x[15]==29);
++        CHECK(d[0]==5 && d[1]==11 && d[2]==17 && d[3]==29);
++        CHECK(d[-1]==UINT64_C(0xa164889911ac05fe) && d[5]==d[-1]);
++        CHECK(d[4]==(shape==5?29:d[-1]));
++    }
++}
++extern __thread unsigned long long studied_steps,studied_groups;
++static void trial(unsigned kind,unsigned length,unsigned tail,int quick) {
++    extern __thread unsigned long long studied_width;
++    studied_width=studied_steps=studied_groups=0;
++    unsigned long long before=id_edges();
++    init(kind,length,1,tail);
++    uint64_t first=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    execute(v,1);
++    uint64_t cold=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-first;
++    unsigned loops=(quick?(1u<<15):(1u<<22))/length;
++    execute(v,quick?loops:loops/8);
++    uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    execute(v,loops);
++    uint64_t used=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-cpu;
++    uint64_t warm=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start;
++    unsigned long long edges=id_edges()-before;
++    CHECK(!m.stats.block_flushes && warm && cold);
++    if(!m.pointer_steps || hv_knob[HV_K_TEST3] || kind==0 || kind==7)CHECK(!studied_steps);
++    double total=(double)loops*length;
++    printf("EDGE kind=%s n=%u tail=%u mode=%d first=%.3f warm=%.4f cpu=%.4f links=%llu slots=%u blocks=%d words=%llu"
++           " policy=%d groups=%llu width=%llu steps=%llu\n",
++        tags[kind],length,tail,m.forward_links,cold/1000.,warm/total,used/total,edges,
++        (unsigned)m.nslots,m.nblocks,(unsigned long long)m.jit.used,
++        m.pointer_steps,studied_groups,studied_width,studied_steps);
++    hv_machine_free(&m);
++}
++static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cv=PTHREAD_COND_INITIALIZER;
++static int go,ready;
++static void *run(void *arg){
++    HvCpu *c=arg;
++    pthread_mutex_lock(&mu);
++    ++ready;
++    pthread_cond_broadcast(&cv);
++    while(!go)pthread_cond_wait(&cv,&mu);
++    pthread_mutex_unlock(&mu);
++    execute(c,2048+c->index);
++    return NULL;
++}
++static void sharing(void){
++    for(unsigned kind=0;kind<7;kind++) {
++        init(kind,128,N,kind==3 || kind==5);
++        for(unsigned round=0;round<12;round++) {
++            if(round){
++                emit(128,kind,round);
++                hv_invalidate_code(&m,BASE);
++            }
++            pthread_t t[N];
++            pthread_attr_t attr;
++            CHECK(!pthread_attr_init(&attr));
++            CHECK(!pthread_attr_setstacksize(&attr,8u<<20));
++            go=ready=0;
++            for(int i=0;i<N;i++)CHECK(!pthread_create(&t[i],&attr,run,&v[i]));
++            pthread_mutex_lock(&mu);
++            while(ready!=N)pthread_cond_wait(&cv,&mu);
++            go=1;
++            pthread_cond_broadcast(&cv);
++            pthread_mutex_unlock(&mu);
++            for(int j=0;j<8;j++) {
++                usleep(40);
++                hv_machine_kick_all(&m);
++            }
++            for(int i=0;i<N;i++) {
++                CHECK(!pthread_join(t[i],NULL));
++                if(m.percpu[i].thread)mach_port_deallocate(mach_task_self(),m.percpu[i].thread);
++                m.percpu[i].thread=0;
++            }
++            CHECK(!pthread_attr_destroy(&attr));
++        }
++        hv_machine_free(&m);
++    }
++    puts("PASS 672 shared translations and executions, 77 invalidations and 672 kick requests");
++}
++int main(int argc,char **argv) {
++    CHECK(argc==2);
++    int quick=atoi(argv[1]);
++    if(quick==2){sharing();return 0;}
++    for(unsigned kind=0;kind<8;kind++){
++        for(unsigned n=64;n<=2048;n*=2) {
++            if(quick && n!=64 && n!=1024)continue;
++            trial(kind,n,0,quick);
++        }
++        if(kind) {
++            for(unsigned tail=1;tail<=(quick?6:2);tail++)trial(kind,512,tail,quick);
++        }
++    }
++    fflush(stdout);
++    return 0;
++}
+--- /dev/null
++++ b/tests/linklab/mark.py
+@@ -0,0 +1,32 @@
++"""Enable the package's knob reader for CLI tests, then count emission successes only."""
++from pathlib import Path
++def edit(name,before,after):
++    f=Path(name)
++    s=f.read_text()
++    assert s.count(before)==1,before
++    f.write_text(s.replace(before,after))
++edit('core/machine.c','int hv_machine_init(HvMachine *m, size_t jit_bytes) {','int hv_machine_init(HvMachine *m, size_t jit_bytes) {\n    knobs_init();')
++# A host split mapping must be at least 4 KiB. Keep the stress test at
++# 1 KiB usable just as the ordinary Checked engine does.
++assert 'bytes < 4096' in Path('host/jit_region.c').read_text()
++edit('tests/test_jit.c','if (hv_machine_init(&small, 1024) != 0) return 1;',
++     '''if (hv_machine_init(&small, getenv("HV_JIT_SPLIT") ? 4096 : 1024) != 0) return 1;
++        small.jit.capacity = 1024 / sizeof(uint32_t);''')
++edit('core/translate.c','static int id_forward_edge(','''static unsigned long long edge_count;
++unsigned long long id_edges(void) { return __atomic_load_n(&edge_count,__ATOMIC_RELAXED); }
++static int id_forward_edge(''')
++edit('core/translate.c','if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) continue;','''if (i < eligible && o->kind == OOL_EXIT && id_forward_edge(e,o,start,count)) {
++            __atomic_add_fetch(&edge_count,1,__ATOMIC_RELAXED);
++            continue;
++        }''')
++with Path('Makefile').open('a') as f:
++    f.write('\n$(B)/test_edges: tests/linklab/wave.c $(ENGINE) | $(B)\n\t$(CC) $(CFLAGS) $^ -o $@\n')
++
++
++edit('core/translate.c','static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {','''__thread unsigned long long studied_steps,studied_groups,studied_width;
++static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {''')
++edit('core/translate.c','                delta[b] += (insn &','                studied_steps++;\n                delta[b] += (insn &')
++edit('core/translate.c','        /* The whole range: A = base + lo,','        studied_groups++; studied_width+=grp->accesses;\n        /* The whole range: A = base + lo,')
++edit('core/translate.c','__thread unsigned long long studied_steps,studied_groups,studied_width;\n','')
++p=Path('core/translate.c')
++p.write_text('__thread unsigned long long studied_steps,studied_groups,studied_width;\n'+p.read_text())
+--- /dev/null
++++ b/tests/linklab/verify.py
+@@ -0,0 +1,88 @@
++"""Compare policys against paired controls using guest code with varying branches."""
++from statistics import median
++import subprocess,os,sys,itertools
++from collections import defaultdict
++def opts(policy,mode,**kw):
++    env=dict(os.environ,ID_POINTER_STEPS=str(policy),ID_FORWARD_LINKS=str(mode),HV_GROUPS='9',
++        HV_BIT_LOOPS='0',HV_SUPERBLOCKS='1',HV_COMPACT_JIT_METADATA='1',HV_JIT_SPLIT='1',
++        HV_JUMP_MODE='2',HV_SHARE_MISS='1',HV_SYNC_WAIT='2')
++    env.update(kw)
++    return env
++def run(env,app='edges',args=()):
++    p=subprocess.run(['build/test_'+app,*args],text=True,capture_output=True,timeout=120,env=env)
++    if p.returncode:
++        print('FAIL',app,args,{k:v for k,v in env.items() if k in ('ID_POINTER_STEPS','ID_FORWARD_LINKS',
++            'HV_GROUPS','HV_K1','HV_K2','HV_K3','HV_SUPERBLOCKS','HV_COMPACT_JIT_METADATA','HV_EXIT_CHECKS',
++            'HV_BIT_LOOPS','HV_HOIST_CHECK','ID_FORCE_LAYOUT')},p.stdout[-1100:],p.stderr[-1000:],flush=True)
++        p.check_returncode()
++    return p.stdout
++def cases(policy,mode,quick=0,**kw):
++    output=run(opts(policy,mode,**kw),args=[str(quick)])
++    enabled=kw.get('HV_GROUPS','9')=='9'
++    active=enabled and not any(kw.get('HV_K'+str(i)) for i in [1,2,3])
++    result={}
++    for line in output.splitlines():
++        if not line.startswith('EDGE '):continue
++        row=dict(x.split('=') for x in line.split()[1:])
++        key=(row.pop('kind'),int(row.pop('n')),int(row.pop('tail')))
++        v={k:float(z) for k,z in row.items()}
++        assert v['mode']==(mode if enabled else 0) and v['policy']==(policy if enabled else 0)
++        assert v['warm']>0 and v['first']>0 and key not in result
++        result[key]=v
++    assert len(result)==(58 if quick else 62)
++    return result
++if sys.argv[1]=='check':
++    n=m=parallel=0
++    matrix=[{},dict(HV_BIT_LOOPS='1'),dict(HV_K1='8'),dict(HV_K2='1'),dict(HV_K3='1'),
++            dict(HV_SUPERBLOCKS='0'),dict(HV_COMPACT_JIT_METADATA='0'),dict(HV_HOIST_CHECK='0'),
++            dict(HV_GROUPS='8'),dict(HV_SHARE_MISS='0'),dict(HV_RECHECK='0')]
++    for policy in range(3):
++        for mode in [0,2]:
++            for variant in matrix:
++                for app in ('jit','mmu','mem','exc','jit_metadata'):
++                    buf=run(opts(policy,mode,**variant),app)
++                    if app=='jit':assert '1 KB JIT region:' in buf and '0 failures' in buf
++                    n+=1
++                r=cases(policy,mode,1,**variant)
++                m+=len(r)
++                if not variant:
++                    for kind in ('loads','pair','back','post','write','split','fixed'):
++                        row=r[kind,64,0]
++                        print('PATH',policy,mode,kind,int(row['groups']),int(row['steps']),flush=True)
++                        assert bool(row['steps'])==bool(policy and kind!='fixed')
++                        # The original post-index operation also covers the
++                        # following load. The final load and store already
++                        # share a guard as well. Check actual group width.
++                        widths={'loads':(0,4,4),'pair':(0,2,2),'back':(0,4,4),
++                                'post':(2,4,4),'write':(2,5,5),'split':(0,0,4),'fixed':(4,4,4)}
++                        width=widths[kind][policy]
++                        assert bool(row['groups'])==bool(width),(kind,policy,row)
++                        assert row['width']==row['groups']*width,(kind,policy,row)
++            for compact in ('0','1'):
++                for bits in ('0','1'):
++                    raw=run(opts(policy,mode,HV_COMPACT_JIT_METADATA=compact,HV_BIT_LOOPS=bits),args=['2'])
++                    assert 'PASS 672 shared' in raw
++                    parallel+=1
++        print('PASS policy',policy,flush=True)
++    print('PASS',n,'engine suites,',m,'guest programs,',parallel*672,'shared executions,',parallel*77,'invalidations',flush=True)
++elif sys.argv[1]=='measure':
++    orders=[(0,1,2),(1,2,0),(2,0,1),(2,1,0),(0,2,1),(1,0,2)]
++    results=defaultdict(list)
++    for rep in range(12):
++        for mode in (0,2) if rep%2==0 else (2,0):
++            batches=[(k,cases(k,mode)) for k in orders[(rep+mode)%6]]
++            ref=dict(batches)[0]
++            for arm,rows in batches:
++                assert rows.keys()==ref.keys()
++                for key,v in rows.items():
++                    rel=lambda k:100*(v[k]/ref[key][k]-1)
++                    results[mode,key,arm].append([v['warm'],rel('warm'),rel('cpu'),rel('first'),
++                        v['groups'],v['steps'],v['blocks'],v['words']])
++        print('Round',rep+1,flush=True)
++    for (mode,(kind,n,tail),arm),trials in sorted(results.items()):
++        assert len(trials)==12
++        ns,t,c,f,groups,steps,blocks,words=map(median,zip(*trials))
++        wins=sum(1 for r in trials if r[1]<0)
++        print(f'STEP mode={mode} policy={arm} kind={kind} n={n} tail={tail} ns={ns:.4f} time={t:+.2f} cpu={c:+.2f} first={f:+.2f} groups={groups:.0f} steps={steps:.0f} blocks={blocks:.0f} words={words:.0f} wins={wins}')
++    print('PASS 4464 timed memory cases, 12 balanced rounds with both branch policies',flush=True)
++else:raise ValueError()
