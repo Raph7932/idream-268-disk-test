@@ -125,7 +125,7 @@ jobs:
           git apply --whitespace=error ../Recipe/swap-latency.patch
           echo '2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2  ../Recipe/guest-clock.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/guest-clock.patch
-          echo '86e914f1b6ab5c9bb50406cbea179e8a22a62d2a398c307bb1b86136b9647f48  ../Recipe/forward-branches.patch' | shasum -a 256 -c -
+          echo 'a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36  ../Recipe/forward-branches.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/forward-branches.patch
           grep -Fq 'static int id_forward_edge(' core/translate.c
           grep -Fq 'jit-forward-links' ios/Henge/SettingsView.swift
@@ -810,7 +810,7 @@ jobs:
             /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 291' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
-          plutil -insert IDreamForwardPatch -string "86e914f1b6ab5c9bb50406cbea179e8a22a62d2a398c307bb1b86136b9647f48" ios/Henge/Info.plist
+          plutil -insert IDreamForwardPatch -string "a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36" ios/Henge/Info.plist
           plutil -insert IDreamClockPatch -string "2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2" ios/Henge/Info.plist
           plutil -insert IDreamSwapPatch -string "a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7" ios/Henge/Info.plist
           plutil -insert IDreamPairPatch -string "30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b" ios/Henge/Info.plist
@@ -880,7 +880,7 @@ jobs:
           git apply --whitespace=error ../Recipe/swap-latency.patch
           echo '2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2  ../Recipe/guest-clock.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/guest-clock.patch
-          echo '86e914f1b6ab5c9bb50406cbea179e8a22a62d2a398c307bb1b86136b9647f48  ../Recipe/forward-branches.patch' | shasum -a 256 -c -
+          echo 'a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36  ../Recipe/forward-branches.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/forward-branches.patch
           grep -Fq 'static int id_forward_edge(' core/translate.c
           grep -Fq 'jit-forward-links' ios/Henge/SettingsView.swift
@@ -1218,7 +1218,11 @@ jobs:
             for bits in 0 1; do
               export HV_BIT_LOOPS="$bits" HV_COMPACT_JIT_METADATA="$bits"
               for suite in test_jit test_exc test_mem test_mmu test_jit_metadata; do
-                "build/$suite" > "$RUNNER_TEMP/forward-check"
+                "build/$suite" > "$RUNNER_TEMP/forward-check" || { cat "$RUNNER_TEMP/forward-check"; exit 1; }
+                if [ "$suite" = test_jit ]; then
+                  grep -Fq 'with a 1 KB JIT region:' "$RUNNER_TEMP/forward-check"
+                  grep -Fq '0 failures' "$RUNNER_TEMP/forward-check"
+                fi
               done
               build/test_edges 1 > "$RUNNER_TEMP/forward-check"
               test "$(grep -c '^EDGE ' "$RUNNER_TEMP/forward-check")" = 17
@@ -1289,7 +1293,7 @@ jobs:
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
           test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 291
-          test "$(plutil -extract IDreamForwardPatch raw "$APP/Info.plist")" = 86e914f1b6ab5c9bb50406cbea179e8a22a62d2a398c307bb1b86136b9647f48
+          test "$(plutil -extract IDreamForwardPatch raw "$APP/Info.plist")" = a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36
           test "$(plutil -extract IDreamClockPatch raw "$APP/Info.plist")" = 2b6361df0913cf17659ecbc1b2e2955c763696742ad5377bbaa04acaa76e42d2
           test "$(plutil -extract IDreamSwapPatch raw "$APP/Info.plist")" = a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7
           test "$(plutil -extract IDreamPairPatch raw "$APP/Info.plist")" = 30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b
