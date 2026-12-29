@@ -24,6 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
+          - animation
         default: both
 
 permissions:
@@ -1962,3 +1963,26 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  animation:
+    if: github.event.repository.private == false && inputs.target == 'animation'
+    runs-on: macos-26
+    timeout-minutes: 4
+    steps:
+      - name: Check out the pinned recipe
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - name: Check the animation preference and observed motion on a temporary layer
+        working-directory: Recipe
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          echo '0f5ab371a2308a290f77a1f0ce2e24d0cef6e047c434cd9310e7618933e9a05f  rate.patch' | shasum -a 256 -c -
+          git apply --whitespace=error rate.patch
+          echo '1cd68f25caf28d56490b25d07236828ffa322f9a8a4ed604ef0c220a794ab660  tests/120.sh' | shasum -a 256 -c -
+          sh -n tests/120.sh
+          sh tests/120.sh | tee "$RUNNER_TEMP/motion-test"
+          grep -Fq 'The animation requested 120 Hz and moved.' "$RUNNER_TEMP/motion-test"
+          echo 'PASS verified animation preference on the copy and movement at both ends'

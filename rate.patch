@@ -1,0 +1,100 @@
+--- /dev/null
++++ b/tests/120.sh
+@@ -0,0 +1,97 @@
++#!/bin/sh
++# Guest compositor test. No input events, files, captures or settings changes.
++PATH=/usr/bin:/bin:/usr/sbin:/sbin
++export PATH LC_ALL=C
++if [ "$(uname -s)" != Darwin ]; then echo "Run inside the Mac in iDream."; exit 2; fi
++echo "When the teal bar moves, tap four fingers, Details, Compare Mac timers within 8 seconds."
++echo "Leave the bar visible. The test closes on its own after 30 seconds."
++osascript -l JavaScript 2>/dev/null <<'SCRIPT' | awk '
++$0=="MOTION" {ok=1}
++END {
++    if(ok) print "The animation requested 120 Hz and moved. Check iDream Details for fresh FPS and Mac swaps/s."
++    else {print "120 Hz request or motion unconfirmed. Discard this sample and keep your settings."; exit 1}
++}'
++ObjC.import('AppKit')
++ObjC.import('QuartzCore')
++// This preference belongs only to this temporary animation. An accepted
++// request does not guarantee that WindowServer draws at the requested rate.
++function matches(anim) {
++    try {
++        var f=anim.preferredFrameRateRange
++        if(Number(f.minimum)==120 && Number(f.maximum)==120 && Number(f.preferred)==120)return true
++    }catch(ignored){}
++    try {
++        return !!anim.valueForKey('preferredFrameRateRange').isEqualToValue(request())
++    }catch(ignored){return false}
++}
++function request() {
++    // Three native 32-bit floats for minimum, maximum and preferred rate.
++    var floats=$.NSData.alloc.initWithBase64EncodedStringOptions('AADwQgAA8EIAAPBC',0)
++    if(Number(floats.length)!=12)throw Error()
++    return $.NSValue.valueWithBytesObjCType(floats.bytes,'{CAFrameRateRange=fff}')
++}
++function prefer(anim) {
++    if(!anim.respondsToSelector('setPreferredFrameRateRange:'))return false
++    try {
++        anim.preferredFrameRateRange={minimum:120,maximum:120,preferred:120}
++        if(matches(anim))return true
++    }catch(ignored){}
++    try {
++        anim.setValueForKey(request(),'preferredFrameRateRange')
++        return matches(anim)
++    }catch(ignored){return false}
++}
++var win=null, good=false
++try {
++    var app=$.NSApplication.sharedApplication
++    var area=$.NSScreen.screens.objectAtIndex(0).visibleFrame
++    var w=Math.floor(area.size.width*0.74), h=Math.floor(area.size.height*0.42)
++    if (!(w>=300 && h>=100)) throw Error()
++    var x=area.origin.x+Math.floor((area.size.width-w)/2)
++    var y=area.origin.y+Math.floor((area.size.height-h)/2)
++    win=$.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(x,y,w,h),1,2,false)
++    win.title='iDream  |  Core Animation'
++    win.ignoresMouseEvents=true
++    win.backgroundColor=$.NSColor.blackColor
++    var view=win.contentView
++    view.wantsLayer=true
++    var bar=$.CALayer.layer
++    bar.bounds=$.NSMakeRect(0,0,Math.floor(w*0.20),Math.floor(h*0.78))
++    bar.position=$.NSMakePoint(w*0.13,h/2)
++    bar.backgroundColor=$.NSColor.systemTealColor.CGColor
++    bar.cornerRadius=14
++    view.layer.addSublayer(bar)
++    var sweep=$.CABasicAnimation.animationWithKeyPath('position.x')
++    sweep.fromValue=$.NSNumber.numberWithDouble(w*0.13)
++    sweep.toValue=$.NSNumber.numberWithDouble(w*0.87)
++    sweep.duration=1.6
++    sweep.autoreverses=true
++    sweep.repeatCount=11
++    if(!prefer(sweep))throw Error()
++    bar.addAnimationForKey(sweep,'sweep')
++    if(!matches(bar.animationForKey('sweep')))throw Error()
++    win.orderFrontRegardless
++    $.CATransaction.flush
++    var loop=$.NSRunLoop.currentRunLoop
++    var low=w, high=0, count=0
++    // Two short sets of observations bracket the measurement. Core Animation
++    // owns the entire motion, including the uninterrupted 26-second interval.
++    function observe() {
++        low=w; high=0; count=0
++        for(var i=0;i<10;i++){
++            loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.20))
++            var pos=Number(bar.presentationLayer.position.x)
++            if(isFinite(pos) && pos>=0 && pos<=w){ low=Math.min(low,pos); high=Math.max(high,pos); count++ }
++        }
++        return count>=6 && high-low>w*0.28
++    }
++    if(!observe()) throw Error()
++    loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(26))
++    good=observe()
++} catch(ignored) {
++    good=false
++} finally {
++    try {if(win) win.orderOut(null)} catch(ignored) {good=false}
++}
++good?'MOTION':'NONE'
++SCRIPT
