@@ -1,0 +1,198 @@
+--- /dev/null
++++ b/tests/park.c
+@@ -0,0 +1,125 @@
++/* Darwin wake-path experiment for iDream. Test in isolation without a VM.
++   Each trial compares an interruptible park using a condition variable
++   with an atomic, address-based wait. Shared host performance only. */
++#include <assert.h>
++#include <dispatch/dispatch.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <mach/mach_time.h>
++#include <os/os_sync_wait_on_address.h>
++#include <pthread.h>
++#include <pthread/qos.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++enum { N=360, CLEAR=0, READY=1, SLEEPING=2 };
++static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cond=PTHREAD_COND_INITIALIZER;
++static dispatch_semaphore_t start;
++static _Atomic uint32_t pending;
++static uint64_t sent;
++static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++static int compare(const void *a,const void *b) {
++    uint64_t x=*(const uint64_t *)a, y=*(const uint64_t *)b;
++    return (x>y)-(x<y);
++}
++static void send_irq(int direct) {
++    sent=now_ns();
++    if (!direct) {
++        pthread_mutex_lock(&lock);
++        atomic_store_explicit(&pending,READY,memory_order_release);
++        pthread_cond_signal(&cond);
++        pthread_mutex_unlock(&lock);
++    } else {
++        uint32_t old=atomic_exchange_explicit(&pending,READY,memory_order_acq_rel);
++        if (old==SLEEPING) {
++            int rc=os_sync_wake_by_address_any(&pending,4,OS_SYNC_WAKE_BY_ADDRESS_NONE);
++            assert(rc>=0 || errno==ENOENT);
++        }
++    }
++}
++static int park(int direct, uint64_t ns) {
++    if (!direct) {
++        pthread_mutex_lock(&lock);
++        if (atomic_load_explicit(&pending,memory_order_acquire)==CLEAR) {
++            struct timespec t={0,(long)ns};
++            int err=pthread_cond_timedwait_relative_np(&cond,&lock,&t);
++            assert(err==0 || err==ETIMEDOUT || err==EINTR);
++        }
++        int got=atomic_exchange_explicit(&pending,CLEAR,memory_order_acq_rel)==READY;
++        pthread_mutex_unlock(&lock);
++        return got;
++    }
++    uint32_t expect=CLEAR;
++    if (atomic_compare_exchange_strong_explicit(&pending,&expect,SLEEPING,
++                                                memory_order_acq_rel,memory_order_acquire)) {
++        int rc=os_sync_wait_on_address_with_timeout(&pending,SLEEPING,4,
++                 OS_SYNC_WAIT_ON_ADDRESS_NONE,OS_CLOCK_MACH_ABSOLUTE_TIME,ns);
++        assert(rc>=0 || errno==ETIMEDOUT || errno==EINTR || errno==EFAULT || errno==EAGAIN);
++    }
++    return atomic_exchange_explicit(&pending,CLEAR,memory_order_acq_rel)==READY;
++}
++static void *irq_thread(void *ptr) {
++    int direct=*(int *)ptr;
++    mach_timebase_info_data_t tb;
++    assert(mach_timebase_info(&tb)==KERN_SUCCESS);
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
++    for (int i=0;i<N;i++) {
++        assert(dispatch_semaphore_wait(start,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))==0);
++        /* One third race the transition to sleep, the rest allow time for it. */
++        uint64_t delay=(uint64_t)(i%3)*75000;
++        if (delay) mach_wait_until(mach_absolute_time()+delay*tb.denom/tb.numer);
++        send_irq(direct);
++    }
++    return NULL;
++}
++static void report(int trial,int direct,const char *kind,uint64_t samples[N],int extra) {
++    qsort(samples,N,sizeof(uint64_t),compare);
++    double sum=0;
++    for(int i=0;i<N;i++) sum+=samples[i];
++    printf("WAIT trial=%d mode=%s kind=%s n=%d avg_us=%.3f p50_us=%.3f p95_us=%.3f extra=%d\n",
++           trial,direct?"address":"cond",kind,N,sum/N/1000,samples[N/2-1]/1000.0,
++           samples[(N*95+99)/100-1]/1000.0,extra);
++}
++int main(void) {
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
++    start=dispatch_semaphore_create(0);
++    assert(start);
++    for (int trial=0;trial<8;trial++) {
++        int direct=((trial+1)&2)!=0;
++        uint64_t samples[N];
++        pthread_t thread;
++        for(int i=0;i<12000;i++){
++            send_irq(direct);
++            send_irq(direct);
++            assert(park(direct,10000) && atomic_load(&pending)==CLEAR);
++        }
++        assert(!pthread_create(&thread,NULL,irq_thread,&direct));
++        int extra=0;
++        for(int i=0;i<N;i++) {
++            dispatch_semaphore_signal(start);
++            int retry=0;
++            while(!park(direct,10000000)) { assert(++retry<100); extra++; }
++            uint64_t end=now_ns();
++            assert(end>=sent && atomic_load(&pending)==CLEAR);
++            samples[i]=end-sent;
++        }
++        assert(!pthread_join(thread,NULL));
++        report(trial,direct,"signal",samples,extra);
++        int early=0;
++        for(int i=0;i<N;i++) {
++            uint64_t span=(uint64_t)(1+i%4)*125000;
++            uint64_t begin=now_ns();
++            assert(!park(direct,span));
++            uint64_t dt=now_ns()-begin;
++            if(dt<span) early++;
++            samples[i]=dt<span?0:dt-span;
++        }
++        report(trial,direct,"timer",samples,early);
++    }
++    puts("PASS 2880 signals, 2880 timed parks and 96000 pairs of coalesced pre-wakes");
++    return 0;
++}
+--- /dev/null
++++ b/tests/compositor.sh
+@@ -0,0 +1,67 @@
++#!/bin/sh
++# Guest compositor test. No input events, files, captures or settings changes.
++PATH=/usr/bin:/bin:/usr/sbin:/sbin
++export PATH LC_ALL=C
++if [ "$(uname -s)" != Darwin ]; then echo "Run inside the Mac in iDream."; exit 2; fi
++echo "When the green bar moves, tap four fingers, Details, Measure 10 seconds."
++echo "Leave the bar visible. The test closes on its own after 30 seconds."
++osascript -l JavaScript 2>/dev/null <<'SCRIPT' | awk '
++$0=="MOTION" {ok=1}
++END {
++    if(ok) print "Core Animation moved the bar. Check iDream Details for fresh FPS and Mac swaps/s."
++    else {print "Motion unconfirmed. Discard this sample and keep your settings."; exit 1}
++}'
++ObjC.import('AppKit')
++ObjC.import('QuartzCore')
++var win=null, good=false
++try {
++    var app=$.NSApplication.sharedApplication
++    var area=$.NSScreen.screens.objectAtIndex(0).visibleFrame
++    var w=Math.floor(area.size.width*0.74), h=Math.floor(area.size.height*0.42)
++    if (!(w>=300 && h>=100)) throw Error()
++    var x=area.origin.x+Math.floor((area.size.width-w)/2)
++    var y=area.origin.y+Math.floor((area.size.height-h)/2)
++    win=$.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(x,y,w,h),1,2,false)
++    win.title='iDream  |  Core Animation'
++    win.ignoresMouseEvents=true
++    win.backgroundColor=$.NSColor.blackColor
++    var view=win.contentView
++    view.wantsLayer=true
++    var bar=$.CALayer.layer
++    bar.bounds=$.NSMakeRect(0,0,Math.floor(w*0.20),Math.floor(h*0.78))
++    bar.position=$.NSMakePoint(w*0.13,h/2)
++    bar.backgroundColor=$.NSColor.systemGreenColor.CGColor
++    bar.cornerRadius=14
++    view.layer.addSublayer(bar)
++    win.orderFrontRegardless
++    var sweep=$.CABasicAnimation.animationWithKeyPath('position.x')
++    sweep.fromValue=$.NSNumber.numberWithDouble(w*0.13)
++    sweep.toValue=$.NSNumber.numberWithDouble(w*0.87)
++    sweep.duration=1.6
++    sweep.autoreverses=true
++    sweep.repeatCount=11
++    bar.addAnimationForKey(sweep,'sweep')
++    $.CATransaction.flush
++    var loop=$.NSRunLoop.currentRunLoop
++    var low=w, high=0, count=0
++    // Two short sets of observations bracket the measurement. Core Animation
++    // owns the entire motion, including the uninterrupted 26-second interval.
++    function observe() {
++        low=w; high=0; count=0
++        for(var i=0;i<10;i++){
++            loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.20))
++            var pos=Number(bar.presentationLayer.position.x)
++            if(isFinite(pos) && pos>=0 && pos<=w){ low=Math.min(low,pos); high=Math.max(high,pos); count++ }
++        }
++        return count>=6 && high-low>w*0.28
++    }
++    if(!observe()) throw Error()
++    loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(26))
++    good=observe()
++} catch(ignored) {
++    good=false
++} finally {
++    try {if(win) win.orderOut(null)} catch(ignored) {good=false}
++}
++good?'MOTION':'NONE'
++SCRIPT

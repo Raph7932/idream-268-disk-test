@@ -24,6 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
+          - wake
         default: both
 
 permissions:
@@ -1734,3 +1735,35 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  wake:
+    if: github.event.repository.private == false && inputs.target == 'wake'
+    runs-on: macos-26
+    timeout-minutes: 7
+    steps:
+      - name: Check out the pinned recipe
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: Recipe
+      - name: Check code and compile the standalone idle CPU experiment
+        working-directory: Recipe
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          echo '04ece7f51d9a50aa12ee0dc3ae6f9f11d8f208eaf172e3dcdd6a21fb7e0d36f5  wake.patch' | shasum -a 256 -c -
+          git apply --whitespace=error wake.patch
+          sh -n tests/compositor.sh
+          clang -Wall -Wextra -Werror -O2 -fblocks -std=gnu11 -mmacosx-version-min=15.0 tests/park.c -o park
+      - name: Measure signal and timeout costs in alternating trials
+        working-directory: Recipe
+        run: |
+          set -euo pipefail
+          ./park
+      - name: Verify temporary guest test with the Mac compositor
+        working-directory: Recipe
+        run: |
+          set -euo pipefail
+          # The exact guest script must observe motion at both ends.
+          # Only report a result from this test window, never screen data.
+          sh tests/compositor.sh | grep -F 'Core Animation moved the bar.'
