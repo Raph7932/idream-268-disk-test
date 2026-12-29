@@ -218,7 +218,7 @@
 +        text[n++]=0x91000529; /* add x9,x9,#1 */
 +        unsigned bit=(37*k+23)&63, nonzero=k&1;
 +        int take=shape==0 || (shape==2 && k%8==0) || (shape==5 && (k*31+11)%13<8);
-+        int rt=take==nonzero?4:3;
++        int rt=(unsigned)take==nonzero?4:3;
 +        if(shape==1){rt=9;bit=0;nonzero=1;take=!(k&1);}
 +        text[n++]=shape==4?0xb5000064u: /* cbnz x4, next */
 +            0x36000000u | (bit>>5)<<31 | (bit&31)<<19 | nonzero<<24 | 3u<<5 | (unsigned)rt;
@@ -241,9 +241,9 @@
 +        cpu.x[3]=cpu.x[9]=cpu.x[10]=0;
 +        cpu.x[4]=UINT64_MAX;
 +        uint64_t count=cpu.x[1];
-+        uint64_t before=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),start=clock_gettime_nsec_np(CLOCK_MONOTONIC);
++        uint64_t before=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 +        int result=hv_run(&cpu);
-+        uint64_t end=clock_gettime_nsec_np(CLOCK_MONOTONIC),after=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++        uint64_t end=clock_gettime_nsec_np(CLOCK_UPTIME_RAW),after=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 +        CHECK(result==HV_EXIT_HALT && cpu.pc==m.stop_pc);
 +        CHECK(cpu.x[9]==count*blocks && cpu.x[10]==count*falls && !cpu.x[1]);
 +        CHECK(!cpu.x[3] && cpu.x[4]==UINT64_MAX && !m.stats.block_flushes);
@@ -288,7 +288,7 @@
 +int main(void) {
 +    int check=getenv("ID_QUICK")!=NULL;
 +    for(int s=0;s<6;s++)for(int b=8;b<=(getenv("ID_WIDE")?64:4096);b*=8)
-+        test(s,b,check?2:(1<<22)/b);
++        test(s,b,check?2+(1<<14)/b:(1<<22)/b);
 +    printf("AUDIT sites=%u near=%u far=%u\n",modes,near_total,far_total);
 +    return 0;
 +}
@@ -312,7 +312,7 @@
 +        key=row.pop('kind'),int(row.pop('blocks'))
 +        assert key not in cases
 +        d={k:float(v) for k,v in row.items()}
-+        assert d['mode']==mode and d['warm']>0 and d['cpu']>=0 and all(isfinite(x) and x>=0 for x in d.values())
++        assert d['mode']==mode and d['warm']>0 and d['cpu']>=0 and all(isfinite(x) and x>=0 for x in d.values()),(mode,key,d)
 +        assert d['near']+d['far']+d['misses']==d['sites']
 +        cases[key]=d
 +    assert len(cases)==(12 if "ID_WIDE" in extras else 24)
