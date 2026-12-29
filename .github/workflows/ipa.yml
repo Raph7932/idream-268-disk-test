@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-289-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-290-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -123,6 +123,10 @@ jobs:
           git apply --whitespace=error ../Recipe/paired-motion.patch
           echo 'a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7  ../Recipe/swap-latency.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/swap-latency.patch
+          echo 'dab1506232454e4e862f8231a4d6d00ef91dadc35aa2f3297818738312c98302  ../Recipe/guest-clock.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/guest-clock.patch
+          grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
+          grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
           test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
           grep -Fq 'id_record_return' devices/pvg_lite.c
           grep -Fq 'id_poll_near(start,due,10*ID_POLL_TICKS)' host/vm.c
@@ -651,7 +655,7 @@ jobs:
           #include <stdlib.h>
           enum {HV_K_WFI_SPIN};
           static int hv_knob[1];
-          typedef struct { int wake_mu,wake_cv,wake_pending,irq_line,fiq_line; uint64_t sleep_precise,late_regular,late_regular_ticks,late_precise,late_precise_ticks; } HvPerCpu;
+          typedef struct { int wake_mu,wake_cv,wake_pending,irq_line,fiq_line; uint64_t adaptive_until,sleep_extra,sleep_precise,late_regular,late_regular_ticks,late_precise,late_precise_ticks; } HvPerCpu;
           typedef struct HvMachine HvMachine;
           typedef struct { HvMachine *m; HvPerCpu *pc_state; uint64_t timer_due; } HvCpu;
           struct HvMachine {uint64_t (*tick)(HvMachine*,HvCpu*); struct {int wfi; uint64_t wfi_ticks;} stats; int timing_active;};
@@ -672,7 +676,7 @@ jobs:
           #define pthread_mutex_lock test_mutex_lock
           #define pthread_mutex_unlock test_mutex_unlock
           #define pthread_cond_timedwait_relative_np test_wait
-          #define id_park_locked(m,p,end) (abort(),0)
+          #define id_park_locked(m,p,end,until) (abort(),0)
           TIMERS
             sed -n '/^static uint64_t wfi_due_before_park;/,/^static int wait_for_interrupt(/{p;};/^static int wait_for_interrupt(/,/^}$/ { /^static int wait_for_interrupt(/!p; }' core/dispatch.c
             cat <<'TIMERS'
@@ -783,9 +787,10 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 289' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 290' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
+          plutil -insert IDreamClockPatch -string "dab1506232454e4e862f8231a4d6d00ef91dadc35aa2f3297818738312c98302" ios/Henge/Info.plist
           plutil -insert IDreamSwapPatch -string "a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7" ios/Henge/Info.plist
           plutil -insert IDreamPairPatch -string "30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b" ios/Henge/Info.plist
           plutil -insert IDreamParkPatch -string "3a873cbcb41624fdc59fcb4e92abc9ab56b66e4b854b0094f36574544ff9e210" ios/Henge/Info.plist
@@ -852,6 +857,10 @@ jobs:
           git apply --whitespace=error ../Recipe/paired-motion.patch
           echo 'a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7  ../Recipe/swap-latency.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/swap-latency.patch
+          echo 'dab1506232454e4e862f8231a4d6d00ef91dadc35aa2f3297818738312c98302  ../Recipe/guest-clock.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/guest-clock.patch
+          grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
+          grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
           test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
           grep -Fq 'id_record_return' devices/pvg_lite.c
           grep -Fq 'id_poll_near(start,due,10*ID_POLL_TICKS)' host/vm.c
@@ -892,6 +901,8 @@ jobs:
             build/"$suite"
           done
           echo "PASS ARM64 engine checks"
+          grep -Fq 'EL0 denied XZR and X15' tests/test_exc.c
+          echo "PASS 290 EL0 permissions, X15, clock ordering and flags"
           # The iOS entry point reads group mode via knobs_init. Enable the
           # equivalent environment switch in the throwaway test tree.
           python3 - <<'PY'
@@ -900,7 +911,7 @@ jobs:
           s=p.read_text()
           mark='    if (getenv("HV_SUPERBLOCKS"))'
           assert s.count(mark)==1
-          p.write_text(s.replace(mark,'    if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));\n    if (getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = atoi(getenv("HV_SYNC_WAIT"));\n'+mark))
+          p.write_text(s.replace(mark,'    if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));\n    if (getenv("HV_K2")) hv_knob[HV_K_TEST2] = atoi(getenv("HV_K2"));\n    if (getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = atoi(getenv("HV_SYNC_WAIT"));\n'+mark))
           PY
           make -s -j3 build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
           for combo in 01 20 21; do
@@ -913,6 +924,8 @@ jobs:
             env HV_JIT_SPLIT=1 HV_GROUPS=2 HV_SHARE_MISS=1 HV_SUPERBLOCKS=1 "build/$test"
           done
           echo "PASS four memory modes and split JIT"
+          env HV_GROUPS=9 HV_K2=1 HV_SUPERBLOCKS=1 HV_JUMP_MODE=2 HV_SHARE_MISS=1 HV_SYNC_WAIT=2 build/test_jit
+          echo "PASS 290 flat translation and bit branch chaining"
           for group in 0 3; do
             for test in test_jit test_mem test_mmu test_exc test_jit_metadata; do
               echo "Mode ${group}12 $test"
@@ -1155,6 +1168,9 @@ jobs:
           build/test_deadline
           xcrun clang -std=gnu11 -O2 -Wall -Wextra -Werror -Icore tests/test_active_timer.c -o build/test_active_timer
           build/test_active_timer
+          python3 tests/counter_logic.py build/counter_logic.inc
+          xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -Ibuild tests/test_counter_logic.c -o build/test_counter_logic
+          build/test_counter_logic
           xcrun clang -std=gnu11 -DID_NO_ADDRESS_WAIT -Icore -fsyntax-only tests/test_active_timer.c
           xcrun clang -O2 -std=gnu11 -fblocks -Wall -Wextra -Werror -Icore tests/test_idream_park.c -o build/test_park
           build/test_park
@@ -1220,11 +1236,12 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 289
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 290
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
-          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 289
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 290
+          test "$(plutil -extract IDreamClockPatch raw "$APP/Info.plist")" = dab1506232454e4e862f8231a4d6d00ef91dadc35aa2f3297818738312c98302
           test "$(plutil -extract IDreamSwapPatch raw "$APP/Info.plist")" = a2cdd102512bcc8a74321b511ff7f613780e00542231f1f5701388ecab2264b7
           test "$(plutil -extract IDreamPairPatch raw "$APP/Info.plist")" = 30aadafa03fde53cb59564db5118bbce484e346d2ab0b4b947b4db2a49ad813b
           test "$(plutil -extract IDreamParkPatch raw "$APP/Info.plist")" = 3a873cbcb41624fdc59fcb4e92abc9ab56b66e4b854b0094f36574544ff9e210
@@ -1233,7 +1250,7 @@ jobs:
           test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$APP/Info.plist")" = true
           xcrun otool -L "$APP/Henge" > "$RUNNER_TEMP/linked-libraries"
           grep -Fq 'CoreMIDI.framework/CoreMIDI' "$RUNNER_TEMP/linked-libraries"
-          echo "PASS 289 device package, CoreMIDI, monitor scene and source identity"
+          echo "PASS 290 device package, CoreMIDI, monitor scene and source identity"
           test "$(plutil -extract IDreamGraphicsPatch raw "$APP/Info.plist")" = 7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1

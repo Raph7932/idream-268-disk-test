@@ -1,0 +1,503 @@
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -562,11 +562,12 @@
+             /* Leave idle 10 ms polling and CPU_OFF on their usual path.
+                A deadline beyond the poll is not a real timeout sample. */
+             int armed = deadline && deadline == end;
+-            int direct = armed && __atomic_load_n(&hv_idream_address_waits,__ATOMIC_RELAXED) &&
+-                         id_park_locked(&p->wake_mu,&p->wake_pending,end);
++            int direct = armed && __atomic_load_n(&hv_idream_address_waits,__ATOMIC_RELAXED)
++                       ? id_park_locked(&p->wake_mu,&p->wake_pending,end,&p->adaptive_until) : 0;
+             if (!direct) pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
+             if (armed && __atomic_load_n(&m->timing_active,__ATOMIC_RELAXED)) {
+                 if (direct) __atomic_fetch_add(&p->sleep_precise,1,__ATOMIC_RELAXED);
++                if (direct>1) __atomic_fetch_add(&p->sleep_extra,direct-1,__ATOMIC_RELAXED);
+                 uint64_t back=mach_absolute_time();
+                 if (!p->wake_pending && back>=end) {
+                     __atomic_fetch_add(direct ? &p->late_precise : &p->late_regular,1,__ATOMIC_RELAXED);
+--- a/core/idream_park.h
++++ b/core/idream_park.h
+@@ -35,27 +35,59 @@
+     pthread_cond_signal(cv);
+ }
+
++#if ID_CAN_PARK
++/* Only this CPU's worker reads and writes its history. If a long timer
++   overslept by >750 us, shorten its next long waits for 60 ms. Each
++   intermediate wake checks the same interrupt word and absolute deadline.
++   Never poll in a loop or deliver an early guest timer interrupt. */
++#ifdef __APPLE__
++API_AVAILABLE(macos(14.4),ios(17.4),tvos(17.4),watchos(10.4))
++#endif
++static inline int id_park_timer(int *word, uint64_t end, uint64_t *until) {
++    uint64_t now=mach_absolute_time();
++    if (now>=end) return 0;
++    const int eligible=end-now>48000;
++    const int staged=eligible && *until>now;
++    int calls=0;
++    for (int turn=0;turn<3;turn++) {
++        if (__atomic_load_n(word,__ATOMIC_ACQUIRE)!=ID_WAKE_ADDRESS) break;
++        uint64_t left=end-now, part=left;
++        if (staged && left>48000) {
++            if (!turn) part=left/2;
++            else if (turn==1) part=left*3/5;
++        }
++        ++calls;
++        (void)os_sync_wait_on_address_with_timeout(word,ID_WAKE_ADDRESS,sizeof(*word),
++            OS_SYNC_WAIT_ON_ADDRESS_NONE,OS_CLOCK_MACH_ABSOLUTE_TIME,part*1000/24);
++        uint64_t after=mach_absolute_time();
++        if (after<now+part) break; /* signal, interruption or spurious wake */
++        if (after>=end) {
++            if (eligible && !staged && after-end>18000 &&
++                __atomic_load_n(word,__ATOMIC_ACQUIRE)==ID_WAKE_ADDRESS)
++                *until=after+1440000;
++            break;
++        }
++        now=after;
++    }
++    return calls;
++}
++#endif
++
+ /* Caller holds wake_mu with no wake pending. Returns holding wake_mu.
+-   The existing 10 ms upper bound keeps both conversions in range. */
+-static inline int id_park_locked(pthread_mutex_t *mu, int *word, uint64_t end) {
++   The existing 10 ms upper bound keeps both conversions in range.
++   Zero requests fallback. A positive result is one plus extra waits. */
++static inline int id_park_locked(pthread_mutex_t *mu, int *word, uint64_t end, uint64_t *until) {
+ #if ID_CAN_PARK
+     if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
+         __atomic_store_n(word,ID_WAKE_ADDRESS,__ATOMIC_RELEASE);
+         pthread_mutex_unlock(mu);
+-        uint64_t now=mach_absolute_time();
+-        if (now<end) {
+-            uint64_t ns=(end-now)*1000/24;
+-            /* Timeout, interruption or a spurious return can all resume
+-               WFI. The caller rechecks the devices and real timer. */
+-            (void)os_sync_wait_on_address_with_timeout(word,ID_WAKE_ADDRESS,sizeof(*word),
+-                OS_SYNC_WAIT_ON_ADDRESS_NONE,OS_CLOCK_MACH_ABSOLUTE_TIME,ns);
+-        }
++        int calls=id_park_timer(word,end,until);
+         pthread_mutex_lock(mu);
+         if (*word==ID_WAKE_ADDRESS) __atomic_store_n(word,ID_WAKE_IDLE,__ATOMIC_RELAXED);
+-        return 1;
++        return calls>0 ? calls : 1;
+     }
+ #else
+-    (void)mu; (void)word; (void)end;
++    (void)mu; (void)word; (void)end; (void)until;
+ #endif
+     return 0;
+ }
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -241,6 +241,7 @@
+     /* Cumulative, host-only timer statistics, sampled on request. */
+     uint64_t timer_samples, timer_late_ticks, timer_half_ms, timer_rescues;
+     uint64_t sleep_precise, late_regular, late_regular_ticks, late_precise, late_precise_ticks;
++    uint64_t adaptive_until, sleep_extra;
+ } HvPerCpu;
+
+ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Preserve guest x15 and EL0 timer permissions. */
+ /* Modified 2026-12-29. Direct local bit-test loops inspired by Henge #269. */
+ /* Modified 2026-12-28. Return and branch miss handlers adapted from Henge PR 260 (GPL-2.0-or-later).
+    https://github.com/Leviidev/Henge/pull/260 at f3e35e93c0772645f20d0e6532d0a6e57ff7237b. */
+@@ -1691,7 +1692,9 @@
+     if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
+     if (type == 0) return 0; /* the kernel's own path: leave it to the helper */
+     int rt = insn & 0x1f;
+-    if (rt == 31) return 1;
++    /* Discarding the result must still honor EL0 counter permissions.
++       Use the normal MRS helper for this rare EL0 destination. */
++    if (rt == 31) return (e->flags & HV_BLOCK_EL1) != 0;
+     if (!(e->flags & HV_BLOCK_EL1)) {
+         put(e, 0xb9400000u | (HV_CPU_EL0_CNT / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #el0_cnt] */
+         put(e, 0x36000000u | (physical ? 0u : 1u) << 19 | 6);         /* tbz w6, #enable, helper (patched) */
+@@ -1709,7 +1712,8 @@
+         put(e, LDR_X(6, 28, HV_CPU_CNTVOFF));
+         put(e, SUB_X(r, r, 6));
+     }
+-    if (r != rt) put(e, STR_X(r, 28, slot_of(rt)));
++    /* Guest x15 also lives in memory when the scratch is host x15. */
++    if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)));
+     if (el0) e->ool[slow].join = e->n;
+     return 1;
+ }
+@@ -2424,12 +2428,19 @@
+
+ uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
+
+-/* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
++/* A B, B.cond, CBZ/CBNZ or TBZ/TBNZ now going off words away, if it reaches. 1 if it does. */
+ int hv_branch_retarget(uint32_t *w, int64_t off) {
+     uint32_t op = *w;
+     if ((op & 0x7c000000) == B_OP) {
+         if (off < -(1 << 25) || off >= (1 << 25)) return 0;
+         *w = (op & 0xfc000000) | (off & 0x3ffffff);
++        return 1;
++    }
++    /* Flat emission can retarget a TBZ/TBNZ directly. Its displacement
++       has 14 bits. A 19-bit patch would also change the bit index. */
++    if ((op & 0x7e000000u) == 0x36000000u) {
++        if (off < -8192 || off >= 8192) return 0;
++        patch_branch(w, off);
+         return 1;
+     }
+     if (off < -(1 << 18) || off >= (1 << 18)) return 0;
+--- a/devices/timer.c
++++ b/devices/timer.c
+@@ -1,3 +1,4 @@
++/* Modified 2026-12-30. Avoid wrapped host deadlines for long guest timers. */
+ #include "timer.h"
+
+ #include "sysreg.h"
+@@ -8,7 +9,12 @@
+     int fired = enabled && now - offset >= cval;
+     hv_gicv3_set_ppi(g, c, ppi, fired);
+     /* Deadline in host counter units; nothing to wait for if off or already firing. */
+-    return enabled && !fired ? cval + offset : 0;
++    if (!enabled || fired) return 0;
++    /* A guest can program a distant value or resume ahead of host time.
++       Translate the remaining span, saturating only the host deadline.
++       A wrapped deadline would repeatedly hide a nearer physical timer. */
++    uint64_t remaining = cval - (now - offset);
++    return remaining > UINT64_MAX - now ? UINT64_MAX : now + remaining;
+ }
+
+ uint64_t hv_timer_update(HvGic *g, HvCpu *cpu) {
+--- a/ios/Henge/MotionPair.swift
++++ b/ios/Henge/MotionPair.swift
+@@ -5,7 +5,7 @@
+ /// Primary display mode and time until the guest's swap completion is signalled.
+ /// The panel's actual presentation callback is measured separately.
+ struct SwapReceipt {
+-    static let words = 198
++    static let words = 199
+     private let mode, sequence: UInt64
+     private let bins: [UInt64]
+     init(_ raw: [UInt64] = []) {
+@@ -31,9 +31,9 @@
+         known && mode == other.mode && sequence == other.sequence
+     }
+     func difference(_ start: Self) -> [UInt64]? {
+-        guard sameDisplay(start), bins.count == 196, start.bins.count == 196 else { return nil }
++        guard sameDisplay(start), bins.count == Self.words - 2, start.bins.count == Self.words - 2 else { return nil }
+         var counts = [UInt64]()
+-        counts.reserveCapacity(196)
++        counts.reserveCapacity(bins.count)
+         for (a, b) in zip(start.bins, bins) {
+             guard a <= b && b - a <= 100_000 else { return nil }
+             counts.append(b - a)
+@@ -44,18 +44,19 @@
+         guard !intervals.isEmpty, intervals.count <= 4 else { return "" }
+         var bins = [Int](repeating: 0, count: 65)
+         var path = [Int](repeating: 0, count: 3)
+-        var waits = 0
++        var waits = 0, extra = 0
+         for counts in intervals {
+-            guard counts.count == 196, counts[195] <= 100_000 else { return "" }
++            guard counts.count == words - 2, counts[195] <= 100_000, counts[196] <= 100_000 else { return "" }
+             waits += Int(counts[195])
+-            for (i, value) in counts.dropLast().enumerated() {
++            extra += Int(counts[196])
++            for (i, value) in counts.dropLast(2).enumerated() {
+                 guard value <= 100_000 else { return "" }
+                 bins[i % 65] += Int(value)
+                 path[i / 65] += Int(value)
+             }
+         }
+         let n = path.reduce(0,+)
+-        let active = "\nActive timer waits \(waits)"
++        let active = "\nActive timer waits \(waits) · Extra sleeps \(extra)"
+         guard n > 0 else { return "\nNo swap completions measured" + active }
+         var rank = (n * 95 + 99) / 100
+         var p95 = "≥10.66 ms"
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -681,7 +681,16 @@
+     if (!lock_running()) return 0;
+     HvVmapple *b=hv_vm_board();
+     int used=b ? hv_pvg_probe_screen(b->pvg,out,capacity) : 0;
+-    if (used==ID_RETURN_WORDS && capacity>used) out[used++]=hv_vm_active_timer_waits();
++    if (used==ID_RETURN_WORDS && capacity>used) {
++        out[used++]=hv_vm_active_timer_waits();
++        if (capacity>used) {
++            HvMachine *m=hv_vm_machine();
++            uint64_t extra=0;
++            for (int i=0;i<m->ncpus && i<HV_MAX_CPUS;i++)
++                extra+=__atomic_load_n(&m->percpu[i].sleep_extra,__ATOMIC_RELAXED);
++            out[used++]=extra;
++        }
++    }
+     pthread_rwlock_unlock(&api_lock);
+     return used;
+ }
+--- /dev/null
++++ b/tests/counter_logic.py
+@@ -0,0 +1,5 @@
++from pathlib import Path
++import sys
++src=(Path(__file__).resolve().parent.parent/'devices/timer.c').read_text()
++assert src.count('static uint64_t one(')==1 and src.count('uint64_t hv_timer_update(')==1
++Path(sys.argv[1]).write_text(src[src.index('static uint64_t one('):])
+--- a/tests/exc_programs.S
++++ b/tests/exc_programs.S
+@@ -66,6 +66,67 @@
+     adr x26, vectors
+     msr vbar_el1, x26
+ .endm
++
++// Exercise the collision between host scratch x15 and guest x15, all
++// counter encodings, the EL0 permission path and preserve guest flags.
++PROGRAM p_clocks
++    SETUP
++    mov x15, #-1
++    cmp xzr, xzr
++    mrs x0, cntvct_el0
++    mrs x15, cntvct_el0
++    mov x1, x15
++    mrs x2, cntvct_el0
++    mov x15, #-1
++    mrs x3, cntpct_el0
++    mrs x15, cntpct_el0
++    mov x4, x15
++    mrs x5, cntpct_el0
++    mov x15, #-1
++    mrs x6, cntvct_el0
++    .long 0xd53be0cf
++    mov x7, x15
++    mrs x8, cntvct_el0
++    mov x15, #-1
++    mrs x10, cntpct_el0
++    .long 0xd53be0af
++    mov x11, x15
++    mrs x12, cntpct_el0
++    mrs x13, nzcv
++    msr cntkctl_el1, xzr
++    msr sp_el0, x9
++    adr x26, 1f
++    msr elr_el1, x26
++    msr spsr_el1, xzr
++    eret
++1:  mrs xzr, cntvct_el0
++    mrs xzr, cntpct_el0
++    mov x15, #-1
++    mrs x15, cntpct_el0
++    mrs x15, cntvct_el0
++END p_clocks
++PROGRAM p_clocks_open
++    SETUP
++    mov x26, #3
++    msr cntkctl_el1, x26
++    msr sp_el0, x9
++    adr x26, 1f
++    msr elr_el1, x26
++    msr spsr_el1, xzr
++    eret
++1:  mrs xzr, cntpct_el0
++    mrs xzr, cntvct_el0
++    mov x15, #-1
++    mrs x0, cntvct_el0
++    mrs x15, cntvct_el0
++    mov x1, x15
++    mrs x2, cntvct_el0
++    mov x15, #-1
++    mrs x3, cntpct_el0
++    mrs x15, cntpct_el0
++    mov x4, x15
++    mrs x5, cntpct_el0
++END p_clocks_open
+
+ PROGRAM p_svc
+     SETUP
+--- /dev/null
++++ b/tests/test_counter_logic.c
+@@ -0,0 +1,71 @@
++/* Modified 2026-12-30. Exercise the actual virtual and physical timer
++   code with a controllable counter and an observable interrupt sink. */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#define CHECK(t) do { if (!(t)) {printf("FAIL line %d\n",__LINE__);exit(1);} } while(0)
++#define HV_PPI_VTIMER 27
++#define HV_PPI_PTIMER 30
++#define __atomic_load_n(p,x) (*(p))
++#define __atomic_fetch_add(p,n,x) ((*(p))+=(n))
++typedef struct {uint64_t timer_samples,timer_late_ticks,timer_half_ms;} HvPerCpu;
++typedef struct {int timing_active;} HvMachine;
++typedef struct {
++    HvMachine *m;
++    HvPerCpu *pc_state;
++    uint64_t index,timer_due,cntvoff,cntv_cval,cntp_cval,cntv_ctl,cntp_ctl;
++} HvCpu;
++typedef struct {int pending[32];} HvGic;
++static uint64_t host;
++static uint64_t hv_counter(void){return host;}
++static void hv_gicv3_set_ppi(HvGic *g,int c,int ppi,int fired) {
++    CHECK(!c && (ppi==27 || ppi==30));
++    g->pending[ppi]=fired;
++}
++#include "counter_logic.inc"
++static uint64_t seed=13;
++static uint64_t next(void) {
++    seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;return seed;
++}
++int main(void) {
++    HvMachine m={1};HvPerCpu p={0};HvCpu c={0};HvGic g={0};
++    c.m=&m;c.pc_state=&p;
++    host=1000;c.cntvoff=100;c.cntv_ctl=c.cntp_ctl=1;
++    c.cntv_cval=UINT64_MAX;c.cntp_cval=1001;
++    CHECK(hv_timer_update(&g,&c)==1001);
++    c.cntp_ctl=0;
++    CHECK(hv_timer_update(&g,&c)==UINT64_MAX);
++    c.cntv_cval=UINT64_MAX-99;
++    CHECK(hv_timer_update(&g,&c)==UINT64_MAX);
++    c.cntvoff=host-5000;c.cntv_cval=5001;
++    CHECK(hv_timer_update(&g,&c)==1001);
++    c.timer_due=1001;
++    host=1001;
++    CHECK(hv_timer_update(&g,&c)==0 && g.pending[27] && p.timer_samples==1 && !p.timer_late_ticks);
++    c.timer_due=0;
++    int overflow=0,adjusted=0,measured=0,resumed=0;
++    for(int i=0;i<2000000;i++) {
++        host=next()>>1;
++        uint64_t guest=(i&16)?next():next()%(host+1);
++        c.cntvoff=host-guest;
++        c.cntv_ctl=next()&3;c.cntp_ctl=next()&3;
++        c.cntv_cval=(i%5==0)?UINT64_MAX:(i%5==1)?guest+200000:next();
++        c.cntp_cval=(i%7==0)?host+1:next();
++        int vfired=c.cntv_ctl==1 && c.cntv_cval<=guest;
++        int pfired=c.cntp_ctl==1 && c.cntp_cval<=host;
++        uint64_t v=0,phy=c.cntp_ctl==1 && !pfired?c.cntp_cval:0;
++        if(c.cntv_ctl==1 && !vfired) {
++            v=c.cntv_cval+c.cntvoff;
++            if(v<=host){overflow++;v=UINT64_MAX;}
++            if(guest>host)resumed++;
++        }
++        uint64_t want=(!phy || (v && v<phy))?v:phy;
++        uint64_t actual=hv_timer_update(&g,&c);
++        CHECK(actual==want && (!actual || actual>host));
++        CHECK(g.pending[27]==vfired && g.pending[30]==pfired);
++        adjusted+=(v==UINT64_MAX && actual!=v);
++        if(actual && actual!=UINT64_MAX)measured++;
++    }
++    CHECK(overflow && adjusted && measured && resumed);
++    printf("PASS 290 2000000 timer pairs, %d overflows, %d resumed with active virtual timer, %d physical timers first, %d finite\n",overflow,resumed,adjusted,measured);
++}
+--- a/tests/test_exc.c
++++ b/tests/test_exc.c
+@@ -3,6 +3,8 @@
+ #include <mach/mach_time.h>
+ #include <stdlib.h>
+
++DECLARE_PROGRAM(p_clocks);
++DECLARE_PROGRAM(p_clocks_open);
+ DECLARE_PROGRAM(p_svc);
+ DECLARE_PROGRAM(p_brk_undef);
+ DECLARE_PROGRAM(p_dabt);
+@@ -57,6 +59,27 @@
+     hv_machine_add_mmio(&m, ACK_PA, 0x1000, &m, NULL, ack_write, "irq ack");
+     m.trace = getenv("HV_TRACE") != NULL;
+     static HvCpu c;
++
++    static const TestProgram clocks = TEST_PROGRAM(p_clocks);
++    static const TestProgram clocks_open = TEST_PROGRAM(p_clocks_open);
++    if (!run(&clocks, &c, ADDR(stack)+8192)) {
++        unsigned pos[]={0,3,6,10};
++        for (unsigned i=0;i<4;i++) {
++            unsigned j=pos[i];
++            check("counter", "EL1 result x15", c.x[j]<=c.x[j+1] && c.x[j+1]<=c.x[j+2], 1);
++        }
++        check("counter", "flags", c.x[13], UINT64_C(0x60000000));
++        check("counter", "denied EL0 flags", c.x[15], UINT64_MAX);
++        check("counter", "EL0 denied XZR and X15", c.x[24], 4);
++        check("counter", "EL0 syndrome", c.x[20], UINT64_C(0x02000000));
++        check("counter", "EL0 handler", c.x[25], 0x400);
++    }
++    if (!run(&clocks_open, &c, ADDR(stack)+8192)) {
++        for (unsigned j=0;j<=3;j+=3)
++            check("counter", "EL0 result x15", c.x[j]<=c.x[j+1] && c.x[j+1]<=c.x[j+2], 1);
++        check("counter", "allowed EL0 XZR and X15", c.x[24], 0);
++        check("counter", "EL0 return", c.el, 0);
++    }
+
+     static const TestProgram svc = TEST_PROGRAM(p_svc);
+     if (!run(&svc, &c, 0)) {
+--- a/tests/test_idream_park.c
++++ b/tests/test_idream_park.c
+@@ -34,11 +34,12 @@
+     pthread_mutex_unlock(&lock);
+ }
+ static int park(int direct, uint64_t ns) {
++    static uint64_t until;
+     pthread_mutex_lock(&lock);
+     if (!pending) {
+         uint64_t end=mach_absolute_time()+ns*24/1000;
+         if(direct) {
+-            assert(id_park_locked(&lock,&pending,end));
++            assert(id_park_locked(&lock,&pending,end,&until));
+         } else {
+             struct timespec t={0,(long)ns};
+             int err=pthread_cond_timedwait_relative_np(&cond,&lock,&t);
+--- a/tests/test_matched_motion.py
++++ b/tests/test_matched_motion.py
+@@ -102,7 +102,7 @@
+         return n
+     }
+     func screen_times(_ p:UnsafeMutablePointer<UInt64>?,_ n:Int32)->Int32 {
+-        guard n==198, let p, !invalidScreen else {return 0}
++        guard n==199, let p, !invalidScreen else {return 0}
+         if !missingPage {
+             let width:UInt64 = resized ? 2048 : 2752
+             p[0]=(offered << 48) | (UInt64(2064) << 16) | width
+@@ -110,7 +110,8 @@
+         }
+         p[2+65+6]=swaps
+         p[197]=sleeps*2
+-        return 198
++        p[198]=sleeps
++        return 199
+     }
+     func jit_generation()->UInt32 {generation}
+     func content_frames()->UInt64 {reset ? 0 : content}
+@@ -143,7 +144,8 @@
+                 "Off / On / On / Off · 60 / 100 / 100 / 60","120 Hz","Mac P95 10.0 ms",
+                 "Mac P95 16.7 ms","Timers 0.10 ms","Timers 0.50 ms","Timer setting restored.",
+                 "Offered 2752×2064 · 120 Hz · acknowledged","Swap return P95 ≤1.17 ms",
+-                "0/640 over 8.33 ms","0/384 over 8.33 ms","Active timer waits 600","Active timer waits 0"] {
++                "0/640 over 8.33 ms","0/384 over 8.33 ms","Active timer waits 600 · Extra sleeps 300",
++                "Active timer waits 0 · Extra sleeps 0"] {
+                 precondition(sampleReport.contains(expected),sampleReport)
+             }
+         } else {
+@@ -165,17 +167,25 @@
+ }
+ @main enum Tests {
+     @MainActor static func main() async {
+-        var raw=[UInt64](repeating:0,count:198)
++        var raw=[UInt64](repeating:0,count:199)
+         precondition(!SwapReceipt(raw).matches120)
+         raw[0]=(UInt64(120)<<48) | (UInt64(2064)<<16) | 2752
+         raw[1]=0x100000000
+         precondition(SwapReceipt(raw).offer.contains("ack unconfirmed"))
+         let zero=SwapReceipt(raw)
++        raw[197]=384; raw[198]=129
+         raw[2+49]=95; raw[2+65+50]=4; raw[2+130+64]=1
+         let last=SwapReceipt(raw)
+         let row=SwapReceipt.report([last.difference(zero)!],detail:true)
+         precondition(row.contains("P95 ≤8.34 ms") && row.contains("5/100 over 8.33 ms"))
+         precondition(row.contains("Direct 95 · Shared 4 · Fence 1"))
++        precondition(row.contains("Active timer waits 384 · Extra sleeps 129"))
++        var resetExtra = raw
++        resetExtra[198]=0
++        precondition(SwapReceipt(resetExtra).difference(last)==nil)
++        resetExtra[198]=100_130
++        precondition(SwapReceipt(resetExtra).difference(last)==nil)
++        precondition(!SwapReceipt(Array(raw.dropLast())).matches120)
+         precondition(zero.difference(last)==nil)
+         raw[2+130+64]=60
+         precondition(SwapReceipt.report([SwapReceipt(raw).difference(last)!],detail:false).contains("≥10.66 ms"))
