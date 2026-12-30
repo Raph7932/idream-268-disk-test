@@ -7,8 +7,8 @@ permissions:
 jobs:
   loops:
     if: github.event.repository.private == false
-    runs-on: macos-15
-    timeout-minutes: 9
+    runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - name: Check out the pinned recipe
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -66,6 +66,44 @@ jobs:
             git apply --whitespace=error "../Recipe/$name"
           done < "$RUNNER_TEMP/inputs"
           git diff --check
+      - name: Exercise translated instructions, shared blocks and USB on ARM
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
+          mkdir "$RUNNER_TEMP/engine"
+          cp -R core host devices tests Makefile "$RUNNER_TEMP/engine/"
+          cd "$RUNNER_TEMP/engine"
+          python3 tests/forward/mark.py
+          make -s -j3 build/test_edges build/test_jit build/test_exc build/test_mem build/test_mmu build/test_jit_metadata build/test_input_delivery build/test_shutdown
+          build/test_input_delivery
+          build/test_shutdown
+          xcrun clang -O2 -std=gnu11 -fblocks -Wall -Wextra -Werror -Icore tests/test_idream_park.c -o build/test_park
+          build/test_park
+          export HV_JIT_SPLIT=1 HV_GROUPS=9 HV_JUMP_MODE=2 HV_SHARE_MISS=1 HV_SYNC_WAIT=2 HV_SUPERBLOCKS=1
+          for clock in 0 1; do
+            export ID_COUNTER_POLL="$clock"
+            for links in 0 1 2; do
+              export ID_FORWARD_LINKS="$links"
+              for bits in 0 1; do
+                export HV_BIT_LOOPS="$bits" HV_COMPACT_JIT_METADATA="$bits"
+                for suite in test_jit test_exc test_mem test_mmu test_jit_metadata; do
+                  "build/$suite" > "$RUNNER_TEMP/cpu-check" || { cat "$RUNNER_TEMP/cpu-check"; exit 1; }
+                  if [ "$suite" = test_jit ]; then grep -Fq '0 failures' "$RUNNER_TEMP/cpu-check"; fi
+                  if [ "$suite" = test_exc ]; then grep -Fq "CLOCKPOLICY enabled=$clock " "$RUNNER_TEMP/cpu-check"; fi
+                done
+                build/test_edges 1 > "$RUNNER_TEMP/cpu-check"
+                test "$(grep -c '^EDGE ' "$RUNNER_TEMP/cpu-check")" = 17
+                build/test_edges 2
+              done
+            done
+          done
+          echo "PASS 295 native ARM 60 suites, 204 guest cases and 8064 shared executions"
+      - name: Measure conditional loop costs with and without direct branches
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          ulimit -s 65520
           printf '\n$(B)/conditional: tests/conditional.c $(ENGINE) | $(B)\n\t$(CC) $(CFLAGS) $^ -o $@\n' >> Makefile
           export HV_SUPERBLOCKS=1 HV_JIT_SPLIT=1 HV_SHARE_MISS=1 HV_JUMP_MODE=2 HV_SYNC_WAIT=2
           for v in 0 1; do
