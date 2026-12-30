@@ -147,7 +147,7 @@ jobs:
           grep -Fq 'hv_xhci_midi_status' devices/xhci.c
           grep -Fq 'id_local_cond_loop(' core/translate.c
           grep -Fq 'Monitor view' ios/Henge/Accessories.swift
-          echo '2e58327af7ef3a85b75981b0e918741a1fee547dfa0c3003a8045a671caf8c4c  ../Recipe/drag-296.patch' | shasum -a 256 -c -
+          echo '8a6dbaa71c76a3b38ebdff9a30975290a7dd4a74dbd050f5e917100c9339a906  ../Recipe/drag-296.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/drag-296.patch
           grep -Fq 'hv_vm_drag_sample(' host/vm.c
           grep -Fq 'panel_delivered_move(' devices/xhci.c
@@ -904,7 +904,7 @@ jobs:
             /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 296' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
-          plutil -insert IDreamDragPatch -string "2e58327af7ef3a85b75981b0e918741a1fee547dfa0c3003a8045a671caf8c4c" ios/Henge/Info.plist
+          plutil -insert IDreamDragPatch -string "8a6dbaa71c76a3b38ebdff9a30975290a7dd4a74dbd050f5e917100c9339a906" ios/Henge/Info.plist
           plutil -insert IDreamWindowAccessPatch -string "31a7143f6e3139c93f62186fee6b8eae118b188c93a3b9676b968ffb0c69ba38" ios/Henge/Info.plist
           plutil -insert IDreamWindowGroupPatch -string "f8725d29e1c55f22a95ec57d7d32b6ab03de0a386ef439f344ce3fc8174c4164" ios/Henge/Info.plist
           plutil -insert IDreamFrameGapsPatch -string "f61065e4c3fd91aa1cf6098e5d007937850d46a5ae73cb3b87220666aaa8669e" ios/Henge/Info.plist
@@ -1001,7 +1001,7 @@ jobs:
           grep -Fq 'hv_xhci_midi_status' devices/xhci.c
           grep -Fq 'id_local_cond_loop(' core/translate.c
           grep -Fq 'Monitor view' ios/Henge/Accessories.swift
-          echo '2e58327af7ef3a85b75981b0e918741a1fee547dfa0c3003a8045a671caf8c4c  ../Recipe/drag-296.patch' | shasum -a 256 -c -
+          echo '8a6dbaa71c76a3b38ebdff9a30975290a7dd4a74dbd050f5e917100c9339a906  ../Recipe/drag-296.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/drag-296.patch
           grep -Fq 'hv_vm_drag_sample(' host/vm.c
           grep -Fq 'panel_delivered_move(' devices/xhci.c
@@ -1039,6 +1039,7 @@ jobs:
           echo "PASS guest-timed display, unchanged refresh mode and event 4"
           make -s -j3 build/test_bench build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
           make -s -j3 build/test_cpu296
+          ulimit -s 65520
           build/test_cpu296
           env HV_JIT_SPLIT=1 build/test_cpu296
           echo "PASS 296 CPU loops and register forwarding in both JIT mappings"
@@ -1431,7 +1432,7 @@ jobs:
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
           test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 296
-          test "$(plutil -extract IDreamDragPatch raw "$APP/Info.plist")" = 2e58327af7ef3a85b75981b0e918741a1fee547dfa0c3003a8045a671caf8c4c
+          test "$(plutil -extract IDreamDragPatch raw "$APP/Info.plist")" = 8a6dbaa71c76a3b38ebdff9a30975290a7dd4a74dbd050f5e917100c9339a906
           test "$(plutil -extract IDreamWindowAccessPatch raw "$APP/Info.plist")" = 31a7143f6e3139c93f62186fee6b8eae118b188c93a3b9676b968ffb0c69ba38
           test "$(plutil -extract IDreamWindowGroupPatch raw "$APP/Info.plist")" = f8725d29e1c55f22a95ec57d7d32b6ab03de0a386ef439f344ce3fc8174c4164
           test "$(plutil -extract IDreamFrameGapsPatch raw "$APP/Info.plist")" = f61065e4c3fd91aa1cf6098e5d007937850d46a5ae73cb3b87220666aaa8669e
