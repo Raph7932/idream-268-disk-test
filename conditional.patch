@@ -1,0 +1,91 @@
+--- /dev/null
++++ b/tests/conditional.c
+@@ -0,0 +1,88 @@
++/* Guest loop correctness and timing for the conditional-link candidate.
++   Build with the same HV_LOCAL_COND_LOOPS value as translate.c. */
++#include "machine.h"
++#include "dispatch.h"
++#include "translate.h"
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++#ifndef HV_LOCAL_COND_LOOPS
++#define HV_LOCAL_COND_LOOPS 1
++#endif
++#define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d kind=%u size=%u prefix=%u\n",__LINE__,kind,size,prefix); abort(); } } while (0)
++enum { BASE=0x40000000, PAGE=16384 };
++static _Alignas(PAGE) uint32_t text[PAGE/4];
++static HvMachine m;
++static HvCpu cpu;
++static unsigned kind,size,prefix,stop;
++static uint64_t ns(clockid_t clock) {
++    struct timespec t;
++    if (clock_gettime(clock,&t)) abort();
++    return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec;
++}
++static void program(void) {
++    unsigned n=0;
++    if(prefix) text[n++]=0x91000529u; /* add x9,x9,#1 */
++    unsigned target=n;
++    for(unsigned j=0;j<size;j++) text[n++]=0x9100054au; /* add x10,x10,#1 */
++    text[n++]=kind==0 ? 0xf1000421u : kind==3 ? 0x51000421u : 0xd1000421u;
++    /* For CBZ use a separate forward test to end the loop. */
++    if(kind==1) text[n++]=0xb4000041u; /* cbz x1,+8 */
++    unsigned at=n++, off=(target-at)&0x7ffffu;
++    text[at]=(kind==0 ? 0x54000001u : kind==1 ? 0xb4000003u :
++              kind==2 ? 0xb5000001u : 0x35000001u) | (off<<5);
++    stop=n;
++}
++static unsigned backward_condition(const uint32_t *p,unsigned words) {
++    unsigned count=0;
++    for(unsigned i=0;i<words;i++) {
++        uint32_t w=p[i];
++        if ((w&0xff000010u)!=0x54000000u && (w&0x7e000000u)!=0x34000000u) continue;
++        int off=(int)((w>>5)&0x7ffffu);
++        if(off&0x40000) off-=0x80000;
++        if(off<0 && (int)i+off>=0) count++;
++    }
++    return count;
++}
++static void init(void) {
++    hv_knob[HV_K_GROUPS]=HV_GROUPS_REUSE_STARTUP;
++    hv_knob[HV_K_SUPERBLOCKS]=1;
++    CHECK(!hv_machine_init(&m,32u<<20));
++    CHECK(hv_knob[HV_K_HOIST]);
++    m.stop_pc=BASE+stop*4ull;
++    CHECK(!hv_machine_add_ram(&m,BASE,sizeof text,text,0));
++    hv_cpu_reset_index(&cpu,&m,0);
++    cpu.el=0;cpu.spsel=0;cpu.sp=BASE+PAGE-128;
++}
++static void run(unsigned reps) {
++    cpu.pc=BASE;cpu.x[1]=reps;cpu.x[3]=0;cpu.x[9]=cpu.x[10]=0;
++    cpu.nzcv=0xa0000000u;
++    int result=hv_run(&cpu);
++    CHECK(result==HV_EXIT_HALT && cpu.pc==m.stop_pc && cpu.x[1]==0);
++    CHECK(cpu.x[9]==prefix && cpu.x[10]==(uint64_t)size*reps && cpu.x[3]==0);
++    CHECK((cpu.nzcv&0xf0000000u)==(kind==0 ? 0x60000000u : 0xa0000000u));
++}
++int main(int argc,char **argv) {
++    int quick=argc>1 && atoi(argv[1]);
++    for(kind=0;kind<4;kind++) for(prefix=0;prefix<2;prefix++)
++        for(size=1;size<=32;size*=2) {
++            if(quick && size!=1 && size!=32) continue;
++            program();init();
++            HvBlock b={.va=BASE,.pa=BASE,.flags=0,.maker=1};
++            CHECK(!hv_translate_block(&m,&b,text,stop));
++            unsigned links=backward_condition(b.code,hv_translate_last_words());
++            if(HV_LOCAL_COND_LOOPS && prefix && size==1) CHECK(links>0);
++            uint64_t start=ns(CLOCK_MONOTONIC);run(17);uint64_t first=ns(CLOCK_MONOTONIC)-start;run(1);run(128);
++            unsigned reps=quick ? 8192u : (1u<<22)/size;
++            uint64_t t=ns(CLOCK_MONOTONIC),c=ns(CLOCK_THREAD_CPUTIME_ID);
++            run(reps);
++            uint64_t cpu_ns=ns(CLOCK_THREAD_CPUTIME_ID)-c,wall=ns(CLOCK_MONOTONIC)-t;
++            printf("COND kind=%u size=%u prefix=%u enabled=%d links=%u reps=%u wall=%llu cpu=%llu first=%llu\n",
++                kind,size,prefix,HV_LOCAL_COND_LOOPS,links,reps,(unsigned long long)wall,(unsigned long long)cpu_ns,(unsigned long long)first);
++            hv_machine_free(&m);
++        }
++    puts("PASS conditional guest loops");
++    return 0;
++}
