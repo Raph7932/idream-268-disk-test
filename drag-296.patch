@@ -1,0 +1,960 @@
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -1069,7 +1069,11 @@
+             continue;
+         }
+         /* Someone asked the CPU to leave (the 1 ms kicker, a device, an invalidation): service devices now. */
+-        int kicked = __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED) != 0;
++        /* Most dispatcher returns have no pending kick. Leave the line
++           read-only then. A kick racing a zero observation remains set
++           for the next check. Only the consumer ever clears this bit. */
++        int kicked = __atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) &&
++                     __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED);
+         if (kicked && m->big_lock_on) {
+             /* Give another CPU its turn. Whatever it does in between may touch
+                what this CPU's exclusive monitor watches, so the monitor clears. */
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -346,7 +346,11 @@
+        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
+        still starting up: its window server never drew. */
+     uint64_t cntvoff;
++    /* Set once before workers start. Host scheduling only, never serialized. */
++    void (*drag_work)(int event);
+ } HvMachine;
++
++enum { HV_DRAG_TICK, HV_DRAG_DRAW, HV_DRAG_SWAP };
+
+ static inline int hv_jit_metadata_compact_supported(const HvJitRegion *jit) {
+     uintptr_t base = (uintptr_t)jit->base;
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -790,7 +790,27 @@
+ static void translate_pcrel(Emit *e, uint32_t insn, uint64_t pc) {
+     int64_t imm = sext(((insn >> 5) & 0x7ffff) << 2 | ((insn >> 29) & 3), 21);
+     uint64_t value = (insn >> 31) ? (pc & ~0xfffull) + ((uint64_t)imm << 12) : pc + imm;
+-    put_const_to(e, insn & 0x1f, value);
++    int rd = insn & 0x1f;
++    /* Keep an ADR result in its scratch register for an adjacent copied
++       instruction. The architectural slot is still written immediately.
++       A group address or recovery copy may own scratch registers. */
++    int forward = hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP && !hv_knob[HV_K_TEST3] &&
++                  !e->nogroup && !e->in_cold && !e->u_prev;
++    if (!forward) {
++        put_const_to(e, rd, value);
++        return;
++    }
++    if (e->copy_next != e->cur_i)
++        e->copy_guest[6] = e->copy_guest[7] = e->copy_guest[15] = 0;
++    e->copy_next = e->cur_i + 1;
++    put_const_to(e, rd, value);
++    if (rd != 31 && is_stolen(rd)) {
++        for (int j = 0; j < 3; ++j) {
++            int r = candidates[j];
++            if (r == 15 || e->copy_guest[r] == rd + 1) e->copy_guest[r] = 0;
++        }
++        e->copy_guest[15] = (uint8_t)(rd + 1);
++    }
+ }
+
+ /* Bits 54..48 take bit 55's value. Guest pointers are never signed, so for a
+@@ -1032,6 +1052,50 @@
+             put(e, bare);
+             put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
+         }
++        if (superblocks() && go_on(e, pc)) return 0;
++        put_branch_exit(e, pc + 4, 1);
++        return 1;
++    }
++    /* A backward CBZ/CBNZ or TBZ/TBNZ can use the same checked local
++       edge as a native-register branch. Keep x15 free for the request
++       check and use x7 if the value is not already in x6 or x7. */
++    int local_try = hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP && !hv_knob[HV_K_TEST3] &&
++                    !e->nogroup && !e->in_cold && !e->flat && !e->m->trace &&
++                    !e->m->stats_interval && (tb ? e->m->bit_loops : HV_LOCAL_COND_LOOPS) &&
++                    target < pc && (pc - target) % 4 == 0 && (pc - target) / 4 <= e->cur_i &&
++                    target != e->m->stop_pc && target != e->m->stop_pc2 &&
++                    !((pc ^ target) >> HV_TLB_PAGE_BITS) && hoist_check(e, target, pc);
++    if (local_try) {
++        uint32_t i = e->cur_i - (uint32_t)((pc - target) / 4);
++        uint32_t word = i ? e->after[i - 1] : 0;
++        local_try = e->clean_entry[i] && word < e->n &&
++                    e->n - word + 2 < (tb ? 8192u : (1u << 18));
++        for (uint32_t k = 0; local_try && k < e->ngrp; ++k) {
++            const Group *g = &e->grp[k];
++            if (g->live && g->first < i && i <= g->end) local_try = 0;
++        }
++    }
++    if (local_try) {
++        int s = 7;
++        int cached = 0;
++        if (e->copy_next == e->cur_i) {
++            for (int j = 0; j < 2; ++j) {
++                int r = candidates[j];
++                if (e->copy_guest[r] == rt + 1) { s = r; cached = 1; break; }
++            }
++        }
++        if (!cached) put(e, LDR_X(s, 28, slot_of(rt)));
++        uint32_t test = (bare & ~0x1fu) | (uint32_t)s;
++        put_hoisted_check(e, test, target, pc);
++        int local = tb ? id_local_branch(e, test, pc, target)
++                       : id_local_cond_loop(e, test, pc, target);
++        if (!local) {
++            put(e, test);
++            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = 2});
++        }
++        /* The request check overwrites x15 on both paths. Do not carry
++           any scratch facts across the branch. */
++        e->copy_next = ~0u;
+         if (superblocks() && go_on(e, pc)) return 0;
+         put_branch_exit(e, pc + 4, 1);
+         return 1;
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -849,6 +849,15 @@
+         if (p->metal) {
+             uint32_t *copy = malloc(hdr[1]);
+             ring_read(p, table, size, rd, copy, hdr[1]);
++            /* Guest CPU, before ownership of the copy passes to Metal.
++               Skip optional channel barriers exactly as the replay worker does. */
++            if (p->m->drag_work && hv_self && hv_self->m == p->m) {
++                uint32_t op = hdr[0] & 0xffff, offset = 12 + (hdr[0] >> 16) * 8;
++                if ((op == 0x43 || op == 0x45 || op == 0x37) && hdr[1] >= offset + 12)
++                    p->m->drag_work(HV_DRAG_DRAW);
++                else if (op == 8 && hdr[1] >= offset + 16 && copy[offset/4] == 0)
++                    p->m->drag_work(HV_DRAG_SWAP);
++            }
+             hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
+         } else {
+             last = hdr[2], any = 1;
+--- a/devices/vmapple.c
++++ b/devices/vmapple.c
+@@ -248,12 +248,19 @@
+     HvVmapple *b = m->tick_opaque;
+     uint64_t deadline = hv_timer_update(b->gic, cpu);
+     if (cpu->index != 0) return deadline; /* the others only have their own timers to look after */
++    /* Do not put a queued drag behind network, graphics retries or block
++       completions. Use the normal USB path exactly once under dev_mu.
++       An arrival after an empty check still gets the regular poll. */
++    int early_usb = b->usb &&
++        (__atomic_load_n(&b->usb->panel_head, __ATOMIC_RELAXED) != __atomic_load_n(&b->usb->panel_tail, __ATOMIC_ACQUIRE) ||
++         __atomic_load_n(&b->usb->abs_head, __ATOMIC_RELAXED) != __atomic_load_n(&b->usb->abs_tail, __ATOMIC_ACQUIRE));
++    if (early_usb) hv_xhci_poll(b->usb);
+     hv_pl031_tick(b->rtc);
+     if (b->poll) b->poll();
+     hv_pvg_lite_poll(b->pvg);
+     hv_virtio_blk_poll(b->root_blk);
+     hv_virtio_blk_poll(b->aux_blk);
+-    hv_xhci_poll(b->usb);
++    if (!early_usb) hv_xhci_poll(b->usb);
+     hv_virtio_input_poll(b->keyboard);
+     hv_virtio_input_poll(b->mouse);
+     hv_virtio_snd_poll(b->snd);
+@@ -265,7 +272,10 @@
+
+ /* Devices and the GIC are shared by the CPUs: one at a time. */
+ static uint64_t tick(HvMachine *m, HvCpu *cpu) {
+-    if (cpu->index != 0) return hv_timer_update(((HvVmapple *)m->tick_opaque)->gic, cpu); /* its own timer: the GIC's lock only */
++    if (cpu->index != 0) {
++        if (m->drag_work) m->drag_work(HV_DRAG_TICK);
++        return hv_timer_update(((HvVmapple *)m->tick_opaque)->gic, cpu);
++    }
+     hv_dev_lock(m);
+     uint64_t deadline = tick_locked(m, cpu);
+     hv_dev_unlock(m);
+@@ -408,7 +418,12 @@
+     free(b->balloon);
+     if (b->keyboard) { pthread_mutex_destroy(&b->keyboard->mu); free(b->keyboard); }
+     if (b->mouse) { pthread_mutex_destroy(&b->mouse->mu); free(b->mouse); }
+-    if (b->usb) { pthread_mutex_destroy(&b->usb->mu); free(b->usb->cam_buf); free(b->usb); }
++    if (b->usb) {
++        hv_xhci_panel_cadence_enable(b->usb, 0);
++        pthread_mutex_destroy(&b->usb->mu);
++        free(b->usb->cam_buf);
++        free(b->usb);
++    }
+     if (b->gic) { pthread_mutex_destroy(&b->gic->mu); free(b->gic); }
+     free(b->net);
+     free(b->pcie);
+--- a/devices/xhci.c
++++ b/devices/xhci.c
+@@ -774,6 +774,80 @@
+    Keep this data out of HvXhci and the serialized input format. Samples are
+    independent, so reports straddling the measurement boundary can differ. */
+ static uint64_t panel_counts[5]; /* accepted, full IN, truncated IN, overflow, queued behind */
++static uint64_t panel_cadence[HV_PANEL_CADENCE_WORDS];
++/* One controller is measured at a time. Sidecar state is not snapshot data.
++   Always acquire the controller mutex before this mutex. */
++static pthread_mutex_t panel_meter_mu = PTHREAD_MUTEX_INITIALIZER;
++static HvXhci *panel_meter_owner;
++static uint8_t panel_meter_move[64];
++static uint64_t panel_meter_last_ns;
++
++void hv_xhci_panel_cadence(uint64_t *out, int capacity) {
++    if (!out || capacity < HV_PANEL_CADENCE_WORDS) return;
++    for (int i = 0; i < HV_PANEL_CADENCE_WORDS; ++i)
++        out[i] = __atomic_load_n(&panel_cadence[i], __ATOMIC_RELAXED);
++}
++
++void hv_xhci_panel_cadence_enable(HvXhci *x, int enabled) {
++    if (!x) return;
++    pthread_mutex_lock(&x->mu);
++    pthread_mutex_lock(&panel_meter_mu);
++    if (enabled || panel_meter_owner == x) {
++        __atomic_store_n(&panel_meter_owner, enabled ? x : NULL, __ATOMIC_RELEASE);
++        memset(panel_meter_move, 0, sizeof panel_meter_move);
++        panel_meter_last_ns = 0;
++    }
++    pthread_mutex_unlock(&panel_meter_mu);
++    pthread_mutex_unlock(&x->mu);
++}
++
++/* Called with x->mu held. */
++static void panel_meter_reset_locked(HvXhci *x, int detach) {
++    if (__atomic_load_n(&panel_meter_owner, __ATOMIC_ACQUIRE) != x) return;
++    pthread_mutex_lock(&panel_meter_mu);
++    if (panel_meter_owner == x) {
++        if (detach) __atomic_store_n(&panel_meter_owner, NULL, __ATOMIC_RELEASE);
++        memset(panel_meter_move, 0, sizeof panel_meter_move);
++        panel_meter_last_ns = 0;
++    }
++    pthread_mutex_unlock(&panel_meter_mu);
++}
++
++static void panel_meter_mark(HvXhci *x, unsigned slot, int move) {
++    if (__atomic_load_n(&panel_meter_owner, __ATOMIC_ACQUIRE) != x) return;
++    pthread_mutex_lock(&panel_meter_mu);
++    if (panel_meter_owner == x) panel_meter_move[slot] = !!move;
++    pthread_mutex_unlock(&panel_meter_mu);
++}
++
++/* Called under x->mu at the guest buffer write. Never examine report content.
++   A boundary or short read breaks the sequence. Back-to-back completions
++   retain their actual timing, including bursts from a guest that caught up. */
++static void panel_delivered_move(HvXhci *x, unsigned slot, int full) {
++    if (__atomic_load_n(&panel_meter_owner, __ATOMIC_ACQUIRE) != x) return;
++    pthread_mutex_lock(&panel_meter_mu);
++    if (panel_meter_owner != x) goto done;
++    if (!full || !panel_meter_move[slot]) { panel_meter_last_ns = 0; goto done; }
++    __atomic_add_fetch(&panel_cadence[0], 1, __ATOMIC_RELAXED);
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts)) { panel_meter_last_ns = 0; goto done; }
++    uint64_t now = (uint64_t)ts.tv_sec * 1000000000 + (uint64_t)ts.tv_nsec;
++    if (panel_meter_last_ns && now >= panel_meter_last_ns) {
++        static const uint32_t limits_us[] = {
++            1000,2000,4000,6000,8000,10000,12000,16000,
++            20000,25000,33000,50000,75000,100000,250000,1000000
++        };
++        uint64_t us = (now - panel_meter_last_ns + 999) / 1000;
++        unsigned bin = 0;
++        while (bin < sizeof limits_us / sizeof *limits_us && us > limits_us[bin]) ++bin;
++        __atomic_add_fetch(&panel_cadence[1], 1, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&panel_cadence[2], us, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&panel_cadence[3 + bin], 1, __ATOMIC_RELAXED);
++    }
++    panel_meter_last_ns = now;
++done:
++    pthread_mutex_unlock(&panel_meter_mu);
++}
+ void henge_vm_panel_counts(uint64_t *out, int capacity) {
+     if (!out || capacity < 5) return;
+     for (int i = 0; i < 5; ++i)
+@@ -859,7 +933,9 @@
+             if (((trb[3] >> 10) & 0x3f) != TRB_NORMAL) continue;
+             uint32_t want = trb[2] & 0x1ffff;
+             uint32_t n = want < 64 ? want : 64;
+-            wr(x, ((uint64_t)trb[1] << 32) | trb[0], x->panel[x->panel_head % 64], n);
++            unsigned at_panel = x->panel_head % 64;
++            wr(x, ((uint64_t)trb[1] << 32) | trb[0], x->panel[at_panel], n);
++            panel_delivered_move(x, at_panel, n == 64);
+             __atomic_add_fetch(&x->panel_head,1,__ATOMIC_RELEASE);
+             __atomic_add_fetch(&panel_counts[n == 64 ? 1 : 2],1,__ATOMIC_RELAXED);
+             transfer_event(x,at,n < want ? CC_SHORT_PACKET : CC_SUCCESS,want-n,slot,dci);
+@@ -1204,6 +1280,7 @@
+     x->portsc[4] = PORT_PP | (5u << PORT_PLS_SHIFT);
+     pthread_mutex_lock(&x->mu);
+     x->panel_head = x->panel_tail = 0;
++    panel_meter_reset_locked(x, 1);
+     x->portsc[5] = PORT_PP | (5u << PORT_PLS_SHIFT);
+     midi_stage_set(0);
+     midi_reads_reset();
+@@ -1758,11 +1835,12 @@
+     return 1;
+ }
+
+-void hv_xhci_panel(HvXhci *x, int enabled, const uint8_t *frame) {
++static void panel_enqueue(HvXhci *x, int enabled, const uint8_t *frame, int move) {
+     if (!x) return;
+     pthread_mutex_lock(&x->mu);
+     if (!enabled) {
+         __atomic_store_n(&x->panel_head,x->panel_tail,__ATOMIC_RELEASE);
++        panel_meter_reset_locked(x, 0);
+         memset(x->panel_last,0,64);
+     } else if (frame && frame[0] == 1 && frame[63] <= 10) {
+         __atomic_add_fetch(&panel_counts[0],1,__ATOMIC_RELAXED);
+@@ -1771,14 +1849,25 @@
+         if (x->panel_tail - x->panel_head >= 64) {
+             __atomic_add_fetch(&panel_counts[3],1,__ATOMIC_RELAXED);
+             __atomic_add_fetch(&x->panel_head,1,__ATOMIC_RELEASE);
++            panel_meter_reset_locked(x, 0);
+         }
+         memcpy(x->panel_last,frame,64);
+-        memcpy(x->panel[x->panel_tail % 64],frame,64);
++        unsigned at = x->panel_tail % 64;
++        memcpy(x->panel[at],frame,64);
++        panel_meter_mark(x, at, move);
+         __atomic_add_fetch(&x->panel_tail,1,__ATOMIC_RELEASE);
+     }
+     __atomic_store_n(&x->panel_requested,!!enabled,__ATOMIC_RELEASE);
+     pthread_mutex_unlock(&x->mu);
+     if (x->m) hv_machine_wake(x->m);
++}
++
++void hv_xhci_panel(HvXhci *x, int enabled, const uint8_t *frame) {
++    panel_enqueue(x, enabled, frame, 0);
++}
++
++void hv_xhci_panel_move(HvXhci *x, int enabled, const uint8_t *frame) {
++    panel_enqueue(x, enabled, frame, 1);
+ }
+
+ unsigned hv_xhci_midi(HvXhci *x, int enabled, const IDMidiEvent *events, unsigned n, int panic) {
+--- a/devices/xhci.h
++++ b/devices/xhci.h
+@@ -123,6 +123,14 @@
+ /* Process totals for the native panel. No coordinates or IDs. */
+ void henge_vm_panel_counts(uint64_t *out, int capacity);
+ void hv_xhci_panel(HvXhci *x, int enabled, const uint8_t *frame);
++/* Mark a single-contact move without changing the USB report. */
++void hv_xhci_panel_move(HvXhci *x, int enabled, const uint8_t *frame);
++#define HV_PANEL_CADENCE_WORDS 20
++/* [0] full move reads, [1] consecutive move gaps, [2] summed gap in us,
++   [3..19] gap histogram with inclusive upper bounds in ms
++   1,2,4,6,8,10,12,16,20,25,33,50,75,100,250,1000,overflow. */
++void hv_xhci_panel_cadence(uint64_t *out, int capacity);
++void hv_xhci_panel_cadence_enable(HvXhci *x, int enabled);
+ void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
+ /* The same, by Linux input key code (what the host UI produces). */
+ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -135,10 +135,8 @@
+     }
+ }
+
+-/* CPU 0 services the panel, graphics and USB. Only this worker may
+-   temporarily raise its own class. Never change a user-selected class,
+-   a GCD worker, the kicker or the other guest CPUs. The CPU thread owns
+-   its QoS state. Input merely publishes a short, renewable deadline. */
++/* CPU 0 services the panel and USB. Graphics doorbells can come from
++   other CPUs. Each eligible worker changes only its own class. */
+ static _Atomic int input_priority;
+ static _Atomic uint64_t input_stamp, priority_polls;
+ static __thread int priority_eligible, priority_raised;
+@@ -153,6 +151,13 @@
+ }
+ uint64_t hv_vm_priority_polls(void) {
+     return atomic_load_explicit(&priority_polls, memory_order_relaxed);
++}
++static void set_worker_priority(int want, uint64_t now) {
++    if (want != priority_raised && now >= retry_qos) {
++        if (pthread_set_qos_class_self_np(want ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0) == 0)
++            priority_raised = want;
++        else retry_qos = now + 2400000;
++    }
+ }
+ static void update_input_priority(void) {
+     if (!priority_eligible) return;
+@@ -165,11 +170,7 @@
+                atomic_load_explicit(&input_priority, memory_order_relaxed);
+     if (!want && stamp)
+         atomic_compare_exchange_strong_explicit(&input_stamp, &stamp, 0, memory_order_relaxed, memory_order_relaxed);
+-    if (want != priority_raised && now >= retry_qos) {
+-        if (pthread_set_qos_class_self_np(want ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0) == 0)
+-            priority_raised = want;
+-        else retry_qos = now + 2400000;
+-    }
++    set_worker_priority(want,now);
+     if (priority_raised && __atomic_load_n(&m.timing_active, __ATOMIC_RELAXED))
+         atomic_fetch_add_explicit(&priority_polls, 1, memory_order_relaxed);
+ }
+@@ -187,6 +188,53 @@
+         }
+     }
+     if (net_on) hv_net_poll();
++}
++
++/* The worker handling a graphics command can change from frame to frame.
++   Keep a per-thread hint for 25 ms. Never raise priority when input is idle.
++   Execute scheduling calls on the owning CPU's tick outside dev_mu. */
++static __thread uint64_t graphics_stamp;
++static _Atomic uint64_t drag_counts[6], drag_epoch;
++void hv_vm_drag_sample(uint64_t out[6], int begin) {
++    for (int i = 0; i < 6; ++i) out[i] = atomic_load_explicit(&drag_counts[i], memory_order_relaxed);
++    if (begin) atomic_fetch_add_explicit(&drag_epoch, 1, memory_order_relaxed);
++}
++static void drag_work(int event) {
++    if (event == HV_DRAG_TICK) {
++        if (!priority_eligible || (!graphics_stamp && !priority_raised)) return;
++        uint64_t input = atomic_load_explicit(&input_stamp, memory_order_relaxed);
++        uint64_t now = mach_absolute_time();
++        int recent = graphics_stamp && now - graphics_stamp < 600000;
++        if (!recent) graphics_stamp = 0;
++        int want = recent && input && now - input < 800000 &&
++                   atomic_load_explicit(&input_priority, memory_order_relaxed);
++        set_worker_priority(want,now);
++        return;
++    }
++    /* Submission notifications run synchronously under dev_mu. */
++    int other = hv_self->index != 0;
++    if (other && priority_eligible && atomic_load_explicit(&input_stamp,memory_order_relaxed))
++        graphics_stamp = mach_absolute_time();
++    if (!__atomic_load_n(&m.timing_active, __ATOMIC_RELAXED)) return;
++    if (event == HV_DRAG_DRAW) {
++        atomic_fetch_add_explicit(&drag_counts[0],1,memory_order_relaxed);
++        if (other) {
++            atomic_fetch_add_explicit(&drag_counts[1],1,memory_order_relaxed);
++            if (priority_raised) atomic_fetch_add_explicit(&drag_counts[2],1,memory_order_relaxed);
++        }
++    } else if (event == HV_DRAG_SWAP) {
++        /* USB reports between primary swaps. The first swap of a sample
++           is a baseline. This cannot count events inside a Mac process. */
++        static uint64_t epoch, reads;
++        uint64_t counts[5], sample = atomic_load_explicit(&drag_epoch, memory_order_relaxed);
++        henge_vm_panel_counts(counts,5);
++        if (sample == epoch && sample && counts[1] >= reads) {
++            uint64_t n = counts[1] - reads;
++            atomic_fetch_add_explicit(&drag_counts[3 + (n > 1 ? 2 : n)],1,memory_order_relaxed);
++        }
++        epoch = sample;
++        reads = counts[1];
++    }
+ }
+
+ static int fail(char *err, size_t n, const char *msg) {
+@@ -386,6 +434,7 @@
+     if (sound_on) hv_audio_attach(board.snd);
+     pause_state = 0;
+     board.poll = board_poll;
++    m.drag_work = TARGET_OS_IPHONE ? drag_work : NULL;
+     if (board.vusb && getenv("HV_VUSB_PROBE")) hv_usb_probe_start(board.vusb);
+     // The setter and publication share this lock: an older preboot target can
+     // never overwrite a monitor change made while the board was being built.
+--- a/host/vm.h
++++ b/host/vm.h
+@@ -51,6 +51,7 @@
+ void hv_vm_set_input_priority(int enabled);
+ void hv_vm_input_activity(void);
+ uint64_t hv_vm_priority_polls(void);
++void hv_vm_drag_sample(uint64_t out[6], int begin);
+ uint64_t hv_vm_active_timer_waits(void);
+
+ /* The boot framebuffer iBoot hands the kernel (XNU's boot_args video info):
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -102,7 +102,7 @@
+     var engine: [UInt64] = []
+
+     private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
+-        guard [5, 14, 15, 27, 32, 40, 45].contains(engine.count), start.engine.count == engine.count,
++        guard [5, 14, 15, 27, 32, 40, 45, 51].contains(engine.count), start.engine.count == engine.count,
+               engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
+         func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
+         func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
+@@ -120,11 +120,15 @@
+         if engine.count >= 15 { report += "\nShared completions \(rate(14))/s" }
+         report += "\nSync buffers \(rate(12))/s · Pending at return \(rate(13))/s"
+         report += String(format: "\nGraphics IRQ %d/s · %.2f ms/s", rate(9), Double(diff(10)) / dt / 1e6)
+-        if engine.count == 45 {
++        if engine.count >= 45 {
+             let n = Double(diff(40))
+             let delay = n > 0 ? String(format: "%.2f ms", Double(diff(41)) / n / 24000) : "—"
+             report += "\nvCPU wake \(delay) · ≥0.5 ms \(rate(42))/s"
+             report += "\nSignals avoided \(rate(43))/s · Priority polls \(rate(44))/s"
++        }
++        if engine.count == 51 {
++            report += "\nDraws \(rate(45))/s · Other CPUs \(rate(46))/s · Boosted there \(rate(47))/s"
++            report += "\nSwaps by touch reads (0/1/2+) · \(diff(48)) / \(diff(49)) / \(diff(50))"
+         }
+         if engine.count >= 40 {
+             report += "\nIRQ groups \(rate(32))/s · Signals saved \(rate(33))/s"
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -495,7 +495,9 @@
+         }
+         out[44] = hv_vm_priority_polls();
+     }
+-    pthread_rwlock_unlock(&api_lock);
++    if (extended && capacity >= 51) hv_vm_drag_sample(out + 45, enable);
++    pthread_rwlock_unlock(&api_lock);
++    if (extended && capacity >= 51) return 51;
+     if (extended && capacity >= 45) return 45;
+     return ok ? (extended ? (capacity >= 40 ? 40 : capacity >= 32 ? 32 : capacity >= 27 ? 27 : capacity >= 15 ? 15 : 14) : 5) : 0;
+ }
+@@ -696,6 +698,22 @@
+     if (enabled && frame) hv_vm_input_activity();
+     HvVmapple *b = hv_vm_board();
+     if (b && b->usb) hv_xhci_panel(b->usb, enabled, frame);
++    pthread_rwlock_unlock(&api_lock);
++}
++void henge_vm_touch_panel_move(int enabled, const uint8_t *frame) {
++    if (!lock_running()) return;
++    if (enabled && frame) hv_vm_input_activity();
++    HvVmapple *b = hv_vm_board();
++    if (b && b->usb) hv_xhci_panel_move(b->usb, enabled, frame);
++    pthread_rwlock_unlock(&api_lock);
++}
++void henge_vm_panel_cadence(uint64_t *out, int capacity) {
++    hv_xhci_panel_cadence(out, capacity);
++}
++void henge_vm_panel_cadence_enable(int enabled) {
++    if (!lock_running()) return;
++    HvVmapple *b = hv_vm_board();
++    if (b && b->usb) hv_xhci_panel_cadence_enable(b->usb, enabled);
+     pthread_rwlock_unlock(&api_lock);
+ }
+ void henge_vm_absolute_cancel(void) {
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -149,7 +149,11 @@
+ void id_midi_host_release(void);
+ /* Process totals for the native panel. No coordinates or IDs. */
+ void henge_vm_panel_counts(uint64_t *out, int capacity);
++/* Twenty process totals for full single-contact move reads and their cadence. */
++void henge_vm_panel_cadence(uint64_t *out, int capacity);
++void henge_vm_panel_cadence_enable(int enabled);
+ void henge_vm_touch_panel(int enabled, const uint8_t *frame);
++void henge_vm_touch_panel_move(int enabled, const uint8_t *frame);
+ uint64_t henge_vm_jit_reserved_bytes(void);
+ uint32_t henge_vm_jit_generation(void);
+ uint64_t henge_vm_content_frames(void);
+--- a/ios/Henge/PanelContacts.swift
++++ b/ios/Henge/PanelContacts.swift
+@@ -44,7 +44,7 @@
+         }
+         guard changed else { return false }
+         peak = max(peak,live.count)
+-        transmit(lift)
++        transmit(lift, singleMove: phase == 1 && live.count == 1)
+         if !lift.isEmpty {
+             live = live.filter { !lift.contains($0.value.id) }
+             if live.isEmpty && peak == 4 && !moved && ProcessInfo.processInfo.systemUptime - t0 < 0.65 {
+@@ -60,7 +60,7 @@
+         live.removeAll()
+     }
+
+-    private mutating func transmit(_ lift: Set<Int>) {
++    private mutating func transmit(_ lift: Set<Int>, singleMove: Bool = false) {
+         let contacts = live.values.sorted { $0.id < $1.id }
+         var bytes = [UInt8](repeating: 0, count: 64)
+         bytes[0] = 1
+@@ -83,7 +83,10 @@
+         bytes[63] = UInt8(contacts.count+1)
+         scan = max(scan+1, Int(ProcessInfo.processInfo.systemUptime*10_000))
+         put(61,scan)
+-        bytes.withUnsafeBufferPointer { henge_vm_touch_panel(1,$0.baseAddress) }
++        bytes.withUnsafeBufferPointer {
++            if singleMove { henge_vm_touch_panel_move(1,$0.baseAddress) }
++            else { henge_vm_touch_panel(1,$0.baseAddress) }
++        }
+         if lift.isEmpty { return }
+         for (i,f) in contacts.enumerated() where lift.contains(f.id) { bytes[1+i*6] = 4 }
+         if contacts.count == lift.count { bytes[1+contacts.count*6] = 4 }
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -864,7 +864,7 @@
+                     Toggle("Prioritize input at 120 Hz", isOn: $inputPriority)
+                         .disabled(sampleAfter != nil || motionID != nil)
+                         .onChange(of: inputPriority) { GuestRefresh.setInputPriority($0) }
+-                    Text("Give the Mac CPU handling USB and graphics a brief priority boost during touch and pointer movement at Nominal or Fair.")
++                    Text("Briefly boost the USB worker and CPUs submitting graphics during movement at Nominal or Fair. Other CPUs shows draws outside CPU 0. Each swap counts full USB touch reports since the last swap.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Precise Mac timers", isOn: $deadlineAssist)
+                         .disabled(sampleAfter != nil || motionID != nil)
+@@ -1449,7 +1449,7 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
+-                    var engine = [UInt64](repeating: 0, count: 45)
++                    var engine = [UInt64](repeating: 0, count: 51)
+                     let begin: Int32 = sampleStart == nil ? 1 : 0
+                     let valid = engine.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
+--- a/ios/Henge/Trackpad.swift
++++ b/ios/Henge/Trackpad.swift
+@@ -6,6 +6,7 @@
+ @MainActor enum PanelPacing {
+     private static var started: TimeInterval?
+     private static var base = [UInt64]()
++    private static var cadenceBase = [UInt64]()
+     private static var moves = 0
+     private static var samples = 0
+     private static var last: TimeInterval?
+@@ -19,16 +20,30 @@
+         return values
+     }
+
++    private static func cadence() -> [UInt64] {
++        var values = [UInt64](repeating: 0, count: 20)
++        values.withUnsafeMutableBufferPointer { p in
++            henge_vm_panel_cadence(p.baseAddress, Int32(p.count))
++        }
++        return values
++    }
++
+     static func begin(_ time: TimeInterval) {
++        cancel()
++        henge_vm_panel_cadence_enable(1)
+         started = time
+         base = counts()
++        cadenceBase = cadence()
+         moves = 0
+         samples = 0
+         last = nil
+         gaps.removeAll(keepingCapacity: true)
+         gaps.reserveCapacity(1600)
+     }
+-    static func cancel() { started = nil }
++    static func cancel() {
++        if started != nil { henge_vm_panel_cadence_enable(0) }
++        started = nil
++    }
+     static func move(_ fingers: Set<UITouch>, event: UIEvent?) {
+         guard let start = started, fingers.count == 1,
+               let t = fingers.first, t.type == .direct else { return }
+@@ -42,8 +57,8 @@
+         samples += max(1, event?.coalescedTouches(for: t)?.count ?? 1)
+     }
+     static func finish(_ time: TimeInterval) -> String {
+-        defer { cancel() }
+         guard let start = started else { return "" }
++        cancel()
+         let dt = time - start
+         guard dt >= 10, dt < 12 else { return "" }
+         let end = counts()
+@@ -57,8 +72,32 @@
+             text += String(format: "\nMove gaps %.1f ms median · %.1f ms P95",
+                            sorted[(sorted.count - 1) / 2], sorted[(95 * sorted.count + 99) / 100 - 1])
+         }
+-        return text + "\nUSB queued \(rate(d[0]))/s · Full reads \(rate(d[1]))/s" +
++        text += "\nUSB queued \(rate(d[0]))/s · Full reads \(rate(d[1]))/s" +
+             "\nBehind \(d[4]) · Overflow \(d[3]) · Short \(d[2])"
++        let endCadence = cadence()
++        if endCadence.indices.allSatisfy({ endCadence[$0] >= cadenceBase[$0] }) {
++            let c = endCadence.indices.map { endCadence[$0] - cadenceBase[$0] }
++            text += "\nUSB moves \(rate(c[0]))/s"
++            if c[1] > 0 {
++                let bounds = [1,2,4,6,8,10,12,16,20,25,33,50,75,100,250,1000]
++                let bins = Array(c[3...])
++                let total = bins.reduce(UInt64(0), +)
++                func percentile(_ percent: UInt64) -> String {
++                    let target = (total * percent + 99) / 100
++                    var count: UInt64 = 0
++                    for (i, n) in bins.enumerated() {
++                        count += n
++                        if count >= target { return i < bounds.count ? "≤\(bounds[i])" : ">1000" }
++                    }
++                    return "—"
++                }
++                if total > 0 {
++                    text += String(format: "\nUSB move gaps %.1f ms mean", Double(c[2]) / Double(c[1]) / 1000)
++                    text += " · \(percentile(50)) ms P50 · \(percentile(95)) ms P95"
++                }
++            }
++        }
++        return text
+     }
+ }
+
+--- /dev/null
++++ b/tests/cpu296_programs.S
+@@ -0,0 +1,60 @@
++// Mode 9 uses write-through scratch copies for these backward edges.
++#include "harness.h"
++
++    .text
++    .p2align 14
++    .globl _cpu296_programs_begin
++    .globl _cpu296_programs_finish
++_cpu296_programs_begin:
++
++PROGRAM scratch_edges
++    mov x0, #0
++    mov x6, #13
++    ldr x9, [sp]
++1:  add x0, x0, x6
++    sub x6, x6, #1
++    cbnz x6, 1b
++    mov w7, #12
++    ldr x9, [sp]
++2:  eor x1, x1, x7
++    sub w7, w7, #1
++    cbnz w7, 2b
++    mov x15, #1023
++    ldr x9, [sp]
++3:  add x2, x2, x15
++    lsr x15, x15, #1
++    tbnz x15, #1, 3b
++    mov x28, #9
++    ldr x9, [sp]
++4:  eor x3, x3, x28
++    sub x28, x28, #1
++    cbnz x28, 4b
++    // x18 is platform-owned on Darwin. Keep its test outside the native loops.
++    mov x18, #6
++    mov x5, x18
++END scratch_edges
++
++    .p2align 14
++PROGRAM scratch_adr
++    adr x6, 1f
++    add x6, x6, #8
++    adr x7, 2f
++    eor x7, x7, x6
++    adr x15, 1f
++    add x15, x15, #16
++    adr x28, 2f
++    add x28, x28, x15
++    adr x18, 1f
++    add x18, x18, x28
++    mov x0, x18
++    mov x1, x28
++    mov x2, x15
++    mov x3, x7
++    b 3f
++1:  nop
++2:  nop
++3:  nop
++END scratch_adr
++
++    .p2align 14
++_cpu296_programs_finish:
+--- a/tests/scheduler_probe.py
++++ b/tests/scheduler_probe.py
+@@ -28,7 +28,10 @@
+ typedef int pthread_cond_t;
+ typedef struct { int wake_mu,wake_cv,wake_pending,measure_wait; uint64_t wake_stamp,wake_merged; } HvPerCpu;
+ typedef struct {int timing_active,stats_interval;struct{int kick_src[2];} stats;} Machine;
+-typedef struct {Machine *m;int exit_req;HvPerCpu *pc_state;} HvCpu;
++typedef struct {Machine *m;int exit_req;HvPerCpu *pc_state;int index;} HvCpu;
++enum { HV_DRAG_TICK, HV_DRAG_DRAW, HV_DRAG_SWAP };
++static uint64_t delivered;
++static void henge_vm_panel_counts(uint64_t *out, int n) {assert(n==5);out[1]=delivered;}
+ static Machine m;
+ static HvCpu *hv_self;
+ static int sends,signals,qos_calls,qos,deny,precise_timers;
+@@ -47,9 +50,10 @@
+ code += block('core/machine.c', 'void hv_cpu_wake(').replace('__asm__ volatile("sev" ::: "memory")', 'sends++')
+ code += block('host/vm.c', 'static _Atomic int input_priority;', '\n/* Host-side device work').split('/* Host-side')[0].replace('__thread ', '')
+ code += block('host/vm.c', 'void hv_vm_set_precise_timers(')
++code += block('host/vm.c', 'static __thread uint64_t graphics_stamp;', '\nstatic int fail(').split('static int fail(')[0].replace('__thread ', '')
+ code += r'''
+ int main(void) {
+-    HvPerCpu p={0}; HvCpu cpu={&m,0,&p};
++    HvPerCpu p={0}; HvCpu cpu={&m,0,&p,0};
+     m.timing_active=1;
+     for (unsigned i=0;i<100000;i++) {
+         int local=(i%3)==0;
+@@ -85,6 +89,39 @@
+     hv_vm_set_input_priority(0);update_input_priority();assert(qos==2 && qos_calls==5);
+     hv_vm_input_activity();update_input_priority();assert(qos_calls==5);
+     puts("PASS 295 300000 wake requests, timer profiles and bounded input priority");
++    uint64_t values[6];
++    hv_self=&cpu;
++    hv_vm_drag_sample(values,1);
++    drag_work(HV_DRAG_DRAW);
++    assert(!graphics_stamp);
++    hv_vm_set_input_priority(1); hv_vm_input_activity();
++    cpu.index=2; drag_work(HV_DRAG_TICK); assert(!priority_raised);
++    drag_work(HV_DRAG_DRAW); assert(!priority_raised);
++    drag_work(HV_DRAG_TICK); assert(priority_raised);
++    now+=599999; drag_work(HV_DRAG_TICK); assert(priority_raised);
++    drag_work(HV_DRAG_DRAW);
++    now+=200001; drag_work(HV_DRAG_TICK); assert(!priority_raised);
++    hv_vm_input_activity(); drag_work(HV_DRAG_TICK); assert(priority_raised);
++    now+=400000; drag_work(HV_DRAG_TICK); assert(!priority_raised);
++    for (int i=0; i<10000; ++i) {
++        now+=200000; hv_vm_input_activity();
++        drag_work(HV_DRAG_SWAP);
++        drag_work(HV_DRAG_TICK);
++        assert(priority_raised);
++        delivered+=(i+1)%3;
++    }
++    hv_vm_drag_sample(values,0);
++    assert(values[0]==3 && values[1]==2 && values[2]==1);
++    assert(values[3]==3333 && values[4]==3333 && values[5]==3333);
++    hv_vm_set_input_priority(0);drag_work(HV_DRAG_TICK);assert(!priority_raised);
++    hv_vm_drag_sample(values,1); delivered+=100;
++    drag_work(HV_DRAG_SWAP);hv_vm_drag_sample(values,0);assert(values[5]==3333);
++    priority_eligible=0;
++    hv_vm_set_input_priority(1); hv_vm_input_activity();drag_work(HV_DRAG_DRAW);drag_work(HV_DRAG_TICK);
++    assert(!priority_raised);
++    m.timing_active=0; drag_work(HV_DRAG_DRAW); drag_work(HV_DRAG_SWAP);
++    hv_vm_drag_sample(values,0);assert(values[0]==4 && values[3]==3333);
++    puts("PASS 296 graphics worker leases and USB reads across 10000 primary swaps");
+     return 0;
+ }
+ '''
+--- /dev/null
++++ b/tests/test_cpu296.c
+@@ -0,0 +1,78 @@
++/* Native versus JIT regression for scratch-register edges and ADR forwarding. */
++#include "harness.h"
++#include "translate.h"
++#include <stdlib.h>
++
++DECLARE_PROGRAM(scratch_edges);
++DECLARE_PROGRAM(scratch_adr);
++extern const char cpu296_programs_begin[], cpu296_programs_finish[];
++
++/* Check the emitted hot code as well as executing the programs below.
++   The branch must go backwards and immediately follow the exit request
++   check. This catches a test that silently falls back to a dispatcher exit. */
++static int check_edge(HvMachine *m, int bit_test) {
++    const uint32_t code[] = {
++        0xf94003e9u,                         /* ldr x9, [sp] */
++        bit_test ? 0xd10005efu : 0xd10004c6u, /* sub x15, x15, #1 / x6, x6, #1 */
++        bit_test ? 0x3707ffefu : 0xb5ffffe6u,  /* tbnz x15, #0, -1 / cbnz x6, -1 */
++    };
++    HvBlock block = {.va = 0x10000, .pa = 0x10000};
++    if (hv_translate_emit(m, &block, code, 3) != 0) return 1;
++    uint32_t words = hv_translate_last_words();
++    if (hv_translate_place(m, &block) != 0) return 1;
++    for (uint32_t i = 2; i < words; ++i) {
++        uint32_t w = block.code[i];
++        uint32_t op = w & 0x7e000000u;
++        int back = bit_test ? op == 0x36000000u && (w & (1u << 18))
++                            : op == 0x34000000u && (w & (1u << 23));
++        if (!back || (w & 31) != (bit_test ? 7u : 6u)) continue;
++        uint32_t req = 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15;
++        if (block.code[i - 2] == req && (block.code[i - 1] & 0xff00001fu) == 0x3500000fu)
++            return 0;
++    }
++    fprintf(stderr, "missing checked local %s edge\n", bit_test ? "TB" : "CB");
++    return 1;
++}
++
++int main(void) {
++    static const TestProgram programs[] = {TEST_PROGRAM(scratch_edges), TEST_PROGRAM(scratch_adr)};
++    static HvMachine m;
++    static HvCpu init, native, jit;
++    uint8_t *stack = aligned_alloc(16384, 65536);
++    if (!stack) return 1;
++    memset(stack, 0, 65536);
++    int failed = 0;
++    for (int mode = 0; mode < 4; ++mode) {
++        /* This harness uses hv_machine_init, so set its knobs explicitly.
++           Modes include the plain fallback and flat emission. */
++        hv_knob[HV_K_GROUPS] = mode == 0 ? 0 : HV_GROUPS_REUSE_STARTUP;
++        hv_knob[HV_K_HOIST] = 1;
++        hv_knob[HV_K_SUPERBLOCKS] = 1;
++        hv_knob[HV_K_TEST2] = mode == 3;
++        hv_knob[HV_K_TEST3] = 0;
++        if (hv_machine_init(&m, 4 << 20) != 0) return 1;
++        m.bit_loops = mode == 2;
++        if (mode == 1 || mode == 2) {
++            failed += check_edge(&m, 0);
++            if (mode == 2) failed += check_edge(&m, 1);
++        }
++        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)cpu296_programs_begin,
++                           cpu296_programs_finish - cpu296_programs_begin, (void *)cpu296_programs_begin, 1);
++        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
++        for (unsigned i = 0; i < sizeof programs / sizeof programs[0]; ++i) {
++            for (unsigned seed = 0; seed < 2; ++seed) {
++                memset(&init, 0, sizeof init);
++                seed_cpu(&init, seed + 1, (uint64_t)(uintptr_t)stack + 32768);
++                init.nzcv = seed ? 0xa0000000 : 0;
++                run_native(&programs[i], &init, &native, NULL);
++                int bad = run_jit(&m, &programs[i], &init, &jit, NULL);
++                if (!bad) bad = compare_cpus(programs[i].name, &native, &jit);
++                if (bad) ++failed;
++            }
++        }
++        hv_machine_free(&m);
++    }
++    free(stack);
++    printf("scratch edges and ADR, four emission modes: %d failures\n", failed);
++    return failed != 0;
++}
+--- a/tests/test_input_delivery.c
++++ b/tests/test_input_delivery.c
+@@ -286,6 +286,53 @@
+     puts("PASS 285 real xHCI posted transfers, unplug, release, reconnect and HID isolation");
+ }
+
++static void panel_cadence(void) {
++    memset(guest, 0, sizeof guest);
++    HvXhci x = {.m = &machine, .usbcmd = 1};
++    pthread_mutex_init(&x.mu, NULL);
++    x.portsc[4] = 1; /* already connected */
++    x.slots[1].dev = 4;
++    x.slots[1].ep_running[3] = 1;
++    x.slots[1].ep[3].dequeue = 0x1000;
++    x.slots[1].ep[3].ccs = 1;
++    for (unsigned i = 0; i < 9; ++i) {
++        uint32_t trb[4] = {0x2000 + 64 * i, 0, i == 4 ? 16 : 64, 1 << 10 | 1};
++        memcpy((uint8_t *)guest + 16 * i, trb, sizeof trb);
++    }
++    uint64_t before[HV_PANEL_CADENCE_WORDS], after[HV_PANEL_CADENCE_WORDS];
++    hv_xhci_panel_cadence(before, HV_PANEL_CADENCE_WORDS);
++    hv_xhci_panel_cadence_enable(&x, 1);
++    uint8_t frame[64] = {1};
++    /* Two moves, an edge, a move, a short move, then two moves.
++       The two gaps must not cross either the edge or the short read. */
++    for (unsigned i = 0; i < 7; ++i) {
++        frame[1] = (uint8_t)i;
++        if (i == 2) hv_xhci_panel(&x, 1, frame);
++        else hv_xhci_panel_move(&x, 1, frame);
++    }
++    hv_xhci_poll(&x);
++    assert(x.panel_head == x.panel_tail);
++    for (unsigned i = 0; i < 7; ++i) {
++        const uint8_t *out = (const uint8_t *)guest + 0x1000 + 64 * i;
++        assert(out[0] == 1 && out[1] == i);
++    }
++    hv_xhci_panel_cadence_enable(&x, 0);
++    hv_xhci_panel_move(&x, 1, frame);
++    hv_xhci_poll(&x); /* disabled measurement */
++    hv_xhci_panel_cadence_enable(&x, 1);
++    hv_xhci_panel_move(&x, 1, frame);
++    hv_xhci_poll(&x); /* first move in a new window */
++    hv_xhci_panel_cadence_enable(&x, 0);
++    hv_xhci_panel_cadence(after, HV_PANEL_CADENCE_WORDS);
++    assert(after[0] - before[0] == 6);
++    assert(after[1] - before[1] == 2);
++    uint64_t gaps = 0;
++    for (int i = 3; i < HV_PANEL_CADENCE_WORDS; ++i) gaps += after[i] - before[i];
++    assert(gaps == 2);
++    pthread_mutex_destroy(&x.mu);
++    puts("PASS panel cadence counts full moves, breaks on edges and short reads, and resets between windows");
++}
++
+ int main(void) {
+     assert(!hv_machine_add_ram(&machine, 0x1000, sizeof(guest), guest, 0));
+     machine.stats_interval = 1;
+@@ -295,6 +342,7 @@
+     saved_input_validation();
+     absolute_pointer_reports();
+     midi_reports();
++    panel_cadence();
+     hv_machine_free(&machine);
+     puts("input delivery: identical mouse events, 3 -> 1 wakes; two-finger movement: one wake, all seven USB reports delivered");
+     return 0;
+--- a/tests/usb_midi_probe.py
++++ b/tests/usb_midi_probe.py
+@@ -63,7 +63,14 @@
+              'static void transfer_event(', 'static int ring_peek(', 'static void ring_advance(',
+              'static void midi_read_posted('):
+     code += function(name)
+-code += source[source.index('static uint64_t out_ctx('):source.index('static void run_ep_in(')]
++helpers = source[source.index('static uint64_t out_ctx('):source.index('static void run_ep_in(')]
++# The MIDI harness does not use the panel clock. Its production implementation
++# is tested with the native input-delivery target.
++start = helpers.index('static uint64_t panel_cadence[')
++end = helpers.index('void henge_vm_panel_counts(', start)
++code += helpers[:start] + helpers[end:]
++code += 'static void panel_delivered_move(HvXhci *x, unsigned slot, int full) { (void)x; (void)slot; (void)full; }\n'
++code += 'static void panel_meter_reset_locked(HvXhci *x, int detach) { (void)x; (void)detach; }\n'
+ for name in ('static int tp_build_report(HvXhci *x, uint8_t *out) {', 'static void run_ep_in(',
+              'static void init_ring_from_ctx(', 'static int address_device(',
+              'static int configure_endpoints(', 'static void reset(', 'unsigned hv_xhci_midi(',

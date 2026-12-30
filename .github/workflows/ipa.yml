@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-295-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-296-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -147,6 +147,12 @@ jobs:
           grep -Fq 'hv_xhci_midi_status' devices/xhci.c
           grep -Fq 'id_local_cond_loop(' core/translate.c
           grep -Fq 'Monitor view' ios/Henge/Accessories.swift
+          echo '2e58327af7ef3a85b75981b0e918741a1fee547dfa0c3003a8045a671caf8c4c  ../Recipe/drag-296.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/drag-296.patch
+          grep -Fq 'hv_vm_drag_sample(' host/vm.c
+          grep -Fq 'panel_delivered_move(' devices/xhci.c
+          grep -Fq 'HV_DRAG_DRAW' devices/pvg_lite.c
+          grep -Fq 'Swaps by touch reads' ios/Henge/BootDisplay.swift
           grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
           grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
           test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
@@ -509,6 +515,17 @@ jobs:
           for label in ["vCPU wake 0.10 ms", "Signals avoided 64/s", "Priority polls 1200/s", "IRQ groups 32/s"] {
               precondition(wakes.contains(label),wakes)
           }
+          var d0 = s0
+          var d1 = s1
+          d0.engine += [UInt64](repeating: 0, count: 6)
+          d1.engine += [9000,7600,6400,12,30,500]
+          let dragReport = d1.summary(since: d0)
+          for label in ["Draws 900/s", "Other CPUs 760/s", "Boosted there 640/s", "12 / 30 / 500", "Priority polls 1200/s"] {
+              precondition(dragReport.contains(label), dragReport)
+          }
+          d0.engine[50] = 501
+          precondition(!d1.summary(since: d0).contains("Swaps by touch reads"))
+          print("PASS 296 per-swap touch and graphics scheduling metrics")
           s0.engine[44] = 12001
           precondition(!s1.summary(since: s0).contains("Priority polls"))
           print("PASS 295 vCPU scheduling counters and earlier samples")
@@ -884,9 +901,10 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 295' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 296' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
+          plutil -insert IDreamDragPatch -string "2e58327af7ef3a85b75981b0e918741a1fee547dfa0c3003a8045a671caf8c4c" ios/Henge/Info.plist
           plutil -insert IDreamWindowAccessPatch -string "31a7143f6e3139c93f62186fee6b8eae118b188c93a3b9676b968ffb0c69ba38" ios/Henge/Info.plist
           plutil -insert IDreamWindowGroupPatch -string "f8725d29e1c55f22a95ec57d7d32b6ab03de0a386ef439f344ce3fc8174c4164" ios/Henge/Info.plist
           plutil -insert IDreamFrameGapsPatch -string "f61065e4c3fd91aa1cf6098e5d007937850d46a5ae73cb3b87220666aaa8669e" ios/Henge/Info.plist
@@ -983,6 +1001,12 @@ jobs:
           grep -Fq 'hv_xhci_midi_status' devices/xhci.c
           grep -Fq 'id_local_cond_loop(' core/translate.c
           grep -Fq 'Monitor view' ios/Henge/Accessories.swift
+          echo '2e58327af7ef3a85b75981b0e918741a1fee547dfa0c3003a8045a671caf8c4c  ../Recipe/drag-296.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/drag-296.patch
+          grep -Fq 'hv_vm_drag_sample(' host/vm.c
+          grep -Fq 'panel_delivered_move(' devices/xhci.c
+          grep -Fq 'HV_DRAG_DRAW' devices/pvg_lite.c
+          grep -Fq 'Swaps by touch reads' ios/Henge/BootDisplay.swift
           grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
           grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
           test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
@@ -1014,6 +1038,10 @@ jobs:
           grep -Fq '__atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);' devices/pvg_lite.c
           echo "PASS guest-timed display, unchanged refresh mode and event 4"
           make -s -j3 build/test_bench build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
+          make -s -j3 build/test_cpu296
+          build/test_cpu296
+          env HV_JIT_SPLIT=1 build/test_cpu296
+          echo "PASS 296 CPU loops and register forwarding in both JIT mappings"
           make -s -j3 -C ../Baseline build/test_bench
       - name: Test translations and memory
         working-directory: Checked
@@ -1398,11 +1426,12 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 295
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 296
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
-          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 295
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 296
+          test "$(plutil -extract IDreamDragPatch raw "$APP/Info.plist")" = 2e58327af7ef3a85b75981b0e918741a1fee547dfa0c3003a8045a671caf8c4c
           test "$(plutil -extract IDreamWindowAccessPatch raw "$APP/Info.plist")" = 31a7143f6e3139c93f62186fee6b8eae118b188c93a3b9676b968ffb0c69ba38
           test "$(plutil -extract IDreamWindowGroupPatch raw "$APP/Info.plist")" = f8725d29e1c55f22a95ec57d7d32b6ab03de0a386ef439f344ce3fc8174c4164
           test "$(plutil -extract IDreamFrameGapsPatch raw "$APP/Info.plist")" = f61065e4c3fd91aa1cf6098e5d007937850d46a5ae73cb3b87220666aaa8669e
@@ -1417,7 +1446,7 @@ jobs:
           test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$APP/Info.plist")" = true
           xcrun otool -L "$APP/Henge" > "$RUNNER_TEMP/linked-libraries"
           grep -Fq 'CoreMIDI.framework/CoreMIDI' "$RUNNER_TEMP/linked-libraries"
-          echo "PASS 295 device package, CoreMIDI, monitor scene and source identity"
+          echo "PASS 296 device package, CoreMIDI, monitor scene and source identity"
           test "$(plutil -extract IDreamGraphicsPatch raw "$APP/Info.plist")" = 7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1
