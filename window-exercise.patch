@@ -1,0 +1,115 @@
+--- /dev/null
++++ b/tests/probe.sh
+@@ -0,0 +1,112 @@
++#!/bin/sh
++# Guest-only timing of one temporary AppKit window. No capture or external input.
++PATH=/usr/bin:/bin:/usr/sbin:/sbin
++export PATH LC_ALL=C
++if [ "$(uname -s)" != Darwin ]; then echo "Run inside the Mac in iDream."; exit 2; fi
++echo "Leave the blue window alone for about 25 seconds. No Details button needed."
++osascript -l JavaScript 2>/dev/null <<'SCRIPT' | awk '
++$1=="D" && NF==7 && $2~/^[012]$/ && $3~/^[0-9]+$/ && $3>0 && $3<=1000 &&
++$4~/^[0-9]+$/ && $4<=1000 && $5~/^[0-9]+\.[0-9]+$/ && $6~/^[0-9]+\.[0-9]+$/ &&
++$7~/^[0-9]+$/ && $7<=100 && $5<=5000 && $6<=5000 && !seen[$2]++ {
++    line[$2]=sprintf("%3d calls/s   %3d moves/s   %5.2f   %5.2f   %3d%%",$3,$4,$5,$6,$7)
++    count++
++}
++END {
++    if(count!=3) { print "Incomplete window test. Keep current settings."; exit 1 }
++    print "Window     Mac callbacks and requests    median     P95    late"
++    print "Still    "line[0]
++    print "Small    "line[1]
++    print "Large    "line[2]
++    print "Move times in ms include scripting overhead. Still measures the timer alone."
++    print "Late means over 8.33 ms. These are Mac requests. Use Details for fresh FPS."
++}'
++ObjC.import('AppKit')
++ObjC.import('QuartzCore')
++var panel, bounds, win=null, link=null, sink, timer, loop, edge, dist, y
++var broken=false, last=-1, current=0, start=0, result='NONE'
++var samples=[[],[],[]], pass
++function tick(t) {
++    if (broken || !isFinite(t) || t<=0 || pass.length>5000) { broken=true;return }
++    if (!start) start=t
++    var elapsed=t-start
++    var x=Math.round(edge+dist*(1-Math.abs(1-((elapsed%3.2)/1.6))))
++    var changed=current!==0 && x!==last
++    var where=$.NSMakePoint(x,y)
++    var a=Number(timer.systemUptime)
++    if(changed)win.setFrameOrigin(where)
++    var b=Number(timer.systemUptime)
++    if(!isFinite(a) || !isFinite(b) || b<a || b-a>4) {broken=true;return}
++    last=x
++    if(elapsed>=0.65 && elapsed<3.85)pass.push([t,changed,(b-a)*1000])
++}
++function run(which) {
++    current=which; last=-1;start=0;pass=[]
++    var w=Math.floor(bounds.size.width*(which===1?0.27:0.54))
++    var h=Math.floor(bounds.size.height*(which===1?0.24:0.48))
++    var maxWidth=Math.floor(bounds.size.width*0.54)
++    dist=Math.floor(bounds.size.width*0.92)-maxWidth
++    edge=Math.round(bounds.origin.x+(bounds.size.width-w-dist)/2)
++    y=Math.round(bounds.origin.y+(bounds.size.height-h)/2)
++    var rect=$.NSMakeRect(edge,y,w,h)
++    win=$.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(rect,1,2,false)
++    win.title='iDream  |  Window timing'
++    win.ignoresMouseEvents=true
++    win.backgroundColor=$.NSColor.systemBlueColor
++    win.orderFrontRegardless
++    try {
++        link=panel.displayLinkWithTargetSelector(sink,'tick:')
++        link.addToRunLoopForMode(loop,$.NSDefaultRunLoopMode)
++        loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(4.05))
++    } finally {
++        if(link)link.invalidate
++        link=null
++        win.orderOut(null)
++        win=null
++    }
++    if(broken || pass.length<30 || pass[pass.length-1][0]-pass[0][0]<2.85)throw Error()
++    samples[which].push(pass)
++}
++function report(which) {
++    var span=0, gaps=0, moves=0, late=0, cost=[]
++    if(samples[which].length!==2)throw Error()
++    for(var j=0;j<2;j++){
++        var s=samples[which][j]
++        for(var i=1;i<s.length;i++){
++            var dt=s[i][0]-s[i-1][0]
++            if(!(dt>0) || dt>0.25)throw Error()
++            gaps++;span+=dt
++            if(s[i][1])moves++
++            if(!which || s[i][1]){
++                cost.push(s[i][2])
++                if(s[i][2]>1000/120)late++
++            }
++        }
++    }
++    cost.sort(function(a,b){return a-b})
++    if(cost.length<30 || !(span>0) || cost[cost.length-1]<=0)throw Error()
++    function pct(v){return cost[Math.ceil(cost.length*v)-1].toFixed(2)}
++    return ['D',which,Math.round(gaps/span),Math.round(moves/span),
++            pct(0.50),pct(0.95),Math.round(100*late/cost.length)].join(' ')
++}
++try {
++    var app=$.NSApplication.sharedApplication
++    panel=$.NSScreen.screens.objectAtIndex(0)
++    bounds=panel.visibleFrame
++    if(!(bounds.size.width>=600 && bounds.size.height>=420))throw Error()
++    timer=$.NSProcessInfo.processInfo
++    loop=$.NSRunLoop.currentRunLoop
++    ObjC.registerSubclass({name:'DreamDragTimingProbe',
++        methods:{'tick:':{types:['void',['id']],implementation:function(sender){
++            try { tick(Number(sender.timestamp)) } catch(ignored){broken=true}
++        }}}})
++    sink=$.DreamDragTimingProbe.alloc.init
++    var order=[0,1,2,2,1,0]
++    for(var k=0;k<order.length;k++)run(order[k])
++    result=[report(0),report(1),report(2)].join('\n')
++} catch(ignored){ result='NONE' }
++finally {
++    try { if(link)link.invalidate } catch(ignored){result='NONE'}
++    try { if(win)win.orderOut(null) } catch(ignored){result='NONE'}
++}
++result
++SCRIPT
