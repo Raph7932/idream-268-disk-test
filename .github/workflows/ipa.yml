@@ -1992,7 +1992,7 @@ jobs:
 
   window-test:
     if: github.event.repository.private == false && inputs.target == 'window-test'
-    runs-on: macos-26
+    runs-on: ${{ inputs.compatibility && 'macos-15-intel' || 'macos-26' }}
     timeout-minutes: 7
     steps:
       - name: Check out the pinned recipe
