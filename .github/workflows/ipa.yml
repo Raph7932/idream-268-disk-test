@@ -24,6 +24,7 @@ on:
           - benchmark-15
           - memory-15
           - memory-26
+          - cross-package
         default: both
 
 permissions:
@@ -35,8 +36,8 @@ concurrency:
 
 jobs:
   package:
-    if: github.event.repository.private == false && (inputs.target == 'package' || inputs.target == 'both')
-    runs-on: ${{ inputs.compatibility && 'macos-26' || 'xcode-27' }}
+    if: github.event.repository.private == false && (inputs.target == 'package' || inputs.target == 'both' || (inputs.target == 'cross-package' && inputs.compatibility))
+    runs-on: ${{ inputs.target == 'cross-package' && 'macos-15-intel' || inputs.compatibility && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 55
     env:
       HUSK: ${{ github.workspace }}/Husk
@@ -64,6 +65,14 @@ jobs:
           ref: 4710df853a6b4b691e1a954e183441cdc6063617
           persist-credentials: false
           path: Husk
+      - name: Choose iOS SDK for the Intel host
+        if: inputs.target == 'cross-package'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -d /Applications/Xcode_26.3.app/Contents/Developer
+          echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Cross build for iPhoneOS arm64. Host ARM64 execution checks are separate."
       - name: Apply and check disk patch
         working-directory: Henge
         run: |
@@ -748,7 +757,11 @@ jobs:
           TIMERS
           } > "$RUNNER_TEMP/Timers.c"
           xcrun --sdk macosx clang -O2 -arch arm64 "$RUNNER_TEMP/Timers.c" -o "$RUNNER_TEMP/Timers"
-          "$RUNNER_TEMP/Timers"
+          if [ "$(uname -m)" = arm64 ]; then
+            "$RUNNER_TEMP/Timers"
+          else
+            xcrun lipo "$RUNNER_TEMP/Timers" -verify_arch arm64
+          fi
           cp ios/Henge/EngineTuning.swift "$RUNNER_TEMP/Tuning.swift"
           cat >> "$RUNNER_TEMP/Tuning.swift" <<'SWIFT'
 
@@ -864,6 +877,7 @@ jobs:
           plutil -insert IDreamInputTest -string "touch-v1" ios/Henge/Info.plist
           plutil -replace CFBundleDisplayName -string "iDream Touch" ios/Henge/Info.plist
       - name: Compile both ARM64 engines
+        if: inputs.target != 'cross-package'
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
@@ -971,6 +985,7 @@ jobs:
           make -s -j3 build/test_bench build/test_jit build/test_jit_metadata build/test_mem build/test_mmu build/test_exc
           make -s -j3 -C ../Baseline build/test_bench
       - name: Test translations and memory
+        if: inputs.target != 'cross-package'
         working-directory: Checked
         run: |
           set -euo pipefail
@@ -1060,6 +1075,7 @@ jobs:
           done
           echo "PASS 20 reuse + startup suites with rollback control"
       - name: Compare warm loops and translation churn
+        if: inputs.target != 'cross-package'
         run: |
           set -euo pipefail
           ulimit -s 65520
@@ -1083,6 +1099,7 @@ jobs:
                   print(f"ARM64 {kind} {key} base={av:.5f} current={bv:.5f} delta={100*(bv/av-1):+.2f}%" if av else kind+" zero baseline")
           PY
       - name: Compare three modes on ARM64
+        if: inputs.target != 'cross-package'
         working-directory: Checked
         run: |
           set -euo pipefail
@@ -1178,6 +1195,7 @@ jobs:
           print("PASS 283 paired ARM comparison against 282")
           PY
       - name: Test interrupt controller and devices
+        if: inputs.target != 'cross-package'
         working-directory: Checked
         run: |
           set -euo pipefail
@@ -1185,18 +1203,67 @@ jobs:
           make -s -j3 build/test_devices
           build/test_devices
           echo "PASS ARM64 device checks"
+      - name: Check identical CPU code and cross-compile the changed graphics device
+        if: inputs.target == 'cross-package'
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          shasum -a 256 -c - <<'ENGINE'
+          1e0dc16f8999912e25d40ccdb7e129d7ecd20d2bc37c7320392a3af5c25e0540  core/classify.c
+          cf65299f3b1251e71d3438efda73cd84ccd74b0cee832ad9db4c203aa31604eb  core/classify.h
+          5dcbc6248c1f53a2d15cbad7ec93919abbd15394e3f62500f7e1b513978cf56e  core/cpu.h
+          c42f1eb3e4562aaac0bed432deef642e88d717044d8b3523e3f6cd012900e501  core/dispatch.c
+          804fcf2d3f40a6570d60d328619bc578582322f141927443a386490d57fa1219  core/dispatch.h
+          173839c06f24eb63294a0510a9dec59107a395073af4c5963886818faa73edf1  core/exception.c
+          a5ff1bb56c6917f4ccca13d99b07b2a5d131dbeb6227bdb1ada05286baeaaa4d  core/exception.h
+          d5ce1626e933eb367c0302c33be0fc6aadb0d42b9144ac80ac76c29a6d47aaa0  core/idream_clock_wait.h
+          daf8095c1fc827ad86b37f0ee6241fb27f346ad36b24ddcb900195f7f13c056c  core/idream_deadline.h
+          642048029692fe3af7de8072676b99cf532be078e97e2ea033855725af7e3119  core/idream_park.h
+          9d69ace4d0868eb180d6d824e65ec3fe932b9640e24e755b321f8ff43f28c117  core/machine.c
+          d9bf9e880f1fa7f909fa8ef89dabc65f2cf66038636fd4d524d1f40e6e17bdce  core/machine.h
+          62e5859ee24c80a11cb168f59f79a58b965c2a8532a92c26c3704191217ec383  core/memop.c
+          ee87bb86821df4c96273b6d6484be29f4da4614f739380c8c71bdd907ee02743  core/memop.h
+          0285b14c2fc0cde534d386ec3f363e3d4af72ac8b15f19d01ab6c022e7a61c78  core/mmu.c
+          8d1aacc2c2dd58a94be6efedbae80cb5d1972e1c68b538ff2cf3a540a1e1389f  core/mmu.h
+          5db780d885bd6ddcf789aaf326d5c1e4870f1064f3e2f77c4b9e277608d8b0b3  core/operands.c
+          d93d4dd1e47ed9e97a3a8d39d71ddbfd845eff28dca71350a2cc58a24147ff9e  core/operands.h
+          86c1f9a29bea2ef22cc81443450b1a4e3017cb673d777c9c849648dd12c24b2d  core/sysreg.c
+          c285302a69b10cb7dfa957094a260e0938166e6bf75f78bd1ad777af58597624  core/sysreg.h
+          f9a9d5d5ce0b55508f02c73be930fa38d7638ee5ab721cb9e5842b534ea92cf2  core/translate.c
+          4ec73ad66a80f0b6cbc2522556e9e673e7118ec2fb1ace666c657fc56bb195b2  core/translate.h
+          c9349b32000062a1e6ceccf6a3b970d0f64c2185057861240bdfc6c2afe83a1a  devices/gicv3.c
+          894a765c12922867a017c7e06fef24da97a675401150984f51da0196be50b4c8  devices/timer.c
+          460dea40e48cf127f4bf1787f31bfd67f91cc8eeb1b7fffd0acf13589fd2bd15  devices/virtio_input.c
+          f1cce387ed2cfec82b914d60bb3317e1d42048193331712c990520d0dbeb2f9d  devices/xhci.c
+          cd67dcdc1ebdca49ef2de3c7b1d713e4a3a3caac295abd5e493c4a6ee9bd0bad  devices/xhci.h
+          cf9e2282a2eecd8b9e6eb5e951c9ae2788f9cdb60bd06105eb5f9c48118cd199  host/enter.S
+          b074ff0c1d24f7111353d1665f6f3b89d596c2e6fb39abe9d21c9400acce2b9e  host/vm.c
+          ENGINE
+          xcrun --sdk iphoneos clang -std=c11 -arch arm64 -miphoneos-version-min=17.0 -O2 -Idevices -Ihost -Icore -c devices/pvg_lite.c -o build/graphics-check.o
+          xcrun lipo build/graphics-check.o -verify_arch arm64
+          echo 'PASS 294 unchanged guest CPU sources and iPhoneOS graphics cross compilation'
       - name: Check MIDI, routing, wait order and invalidations
-        working-directory: Checked
+        working-directory: ${{ inputs.target == 'cross-package' && 'Henge' || 'Checked' }}
         run: |
           set -euo pipefail
           ulimit -s 65520
           python3 tests/accessory_probe.py build/devices-under-test.inc
           xcrun clang -std=c11 -O2 -Idevices -Ibuild tests/test_accessory.c -o build/test_accessory
           HV_HZ=120 build/test_accessory
-          make -s -j3 test-input-delivery test-display-routing
+          if [ "$(uname -m)" = arm64 ]; then
+            make -s -j3 test-input-delivery test-display-routing
+          else
+            make -s -j3 test-display-routing
+          fi
           xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios17.0 -fblocks -fobjc-arc -Idevices -Icore -Ihost ios/Henge/Native/USBMIDIBridge.m
-          echo "PASS 285 USB controller, extended display routing, timing and Apple SDK"
+          if [ "$(uname -m)" = arm64 ]; then
+            echo "PASS 285 USB controller, extended display routing, timing and Apple SDK"
+          else
+            echo "PASS 294 portable MIDI, display routing, completion order and Apple SDK"
+          fi
       - name: Validate the optional direct bit-test loop path
+        if: inputs.target != 'cross-package'
         working-directory: Checked
         run: |
           set -euo pipefail
@@ -1240,6 +1307,7 @@ jobs:
           done
           echo 'PASS 288 optional bit-test and control, 20 suites and 8 path checks'
       - name: Test timer scheduling on ARM64
+        if: inputs.target != 'cross-package'
         working-directory: Checked
         run: |
           set -euo pipefail
@@ -1258,6 +1326,7 @@ jobs:
           xcrun clang -std=c11 -DID_NO_ADDRESS_WAIT -Icore -Ihost -Idevices -fsyntax-only core/dispatch.c core/exception.c core/machine.c
           echo "PASS 287 CPU power, shutdown and portable wait fallback"
       - name: Check forward jumps in a separate copy of the shipping engine
+        if: inputs.target != 'cross-package'
         run: |
           set -euo pipefail
           ulimit -s 65520
