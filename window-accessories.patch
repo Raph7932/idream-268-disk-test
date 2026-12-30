@@ -1,0 +1,1371 @@
+--- a/core/dispatch.c
++++ b/core/dispatch.c
+@@ -508,6 +508,7 @@
+    This measures missed deadlines, without recording guest or host data. */
+ static uint64_t wfi_due_before_park;
+ int hv_idream_address_waits;
++int hv_idream_single_wait;
+ uint64_t henge_vm_elapsed_timers(void) {
+     return __atomic_load_n(&wfi_due_before_park, __ATOMIC_RELAXED);
+ }
+@@ -562,9 +563,31 @@
+             /* Leave idle 10 ms polling and CPU_OFF on their usual path.
+                A deadline beyond the poll is not a real timeout sample. */
+             int armed = deadline && deadline == end;
+-            int direct = armed && __atomic_load_n(&hv_idream_address_waits,__ATOMIC_RELAXED)
+-                       ? id_park_locked(&p->wake_mu,&p->wake_pending,end,&p->adaptive_until) : 0;
++#ifdef HV_WAKE_STAMPS
++            p->measure_wait = __atomic_load_n(&m->timing_active,__ATOMIC_RELAXED);
++            p->wake_stamp = 0;
++#endif
++            int direct = 0;
++            if (armed) {
++                /* At Fair use one interruptible wait with no history,
++                   extra wake stages or changes to the guest deadline. */
++                int adaptive = __atomic_load_n(&hv_idream_address_waits,__ATOMIC_RELAXED);
++                if (adaptive || __atomic_load_n(&hv_idream_single_wait,__ATOMIC_RELAXED)) {
++                    uint64_t single = 0;
++                    direct = id_park_locked(&p->wake_mu,&p->wake_pending,end,
++                                             adaptive ? &p->adaptive_until : &single);
++                }
++            }
+             if (!direct) pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
++#ifdef HV_WAKE_STAMPS
++            p->measure_wait = 0;
++            if (p->wake_stamp && __atomic_load_n(&m->timing_active,__ATOMIC_RELAXED)) {
++                uint64_t elapsed = mach_absolute_time() - p->wake_stamp;
++                __atomic_fetch_add(&p->wake_ticks,elapsed,__ATOMIC_RELAXED);
++                if (elapsed >= 12000) __atomic_fetch_add(&p->wake_half_ms,1,__ATOMIC_RELAXED);
++                __atomic_fetch_add(&p->wake_samples,1,__ATOMIC_RELAXED);
++            }
++#endif
+             if (armed && __atomic_load_n(&m->timing_active,__ATOMIC_RELAXED)) {
+                 if (direct) __atomic_fetch_add(&p->sleep_precise,1,__ATOMIC_RELAXED);
+                 if (direct>1) __atomic_fetch_add(&p->sleep_extra,direct-1,__ATOMIC_RELAXED);
+--- a/core/idream_park.h
++++ b/core/idream_park.h
+@@ -17,9 +17,14 @@
+    Only an armed sleeper writes 2, after the optional spin has finished. */
+ enum { ID_WAKE_IDLE=0, ID_WAKE_PENDING=1, ID_WAKE_ADDRESS=2 };
+ extern int hv_idream_address_waits;
++extern int hv_idream_single_wait;
+
+ static inline void id_signal_locked(int *word, pthread_cond_t *cv) {
+     int old=__atomic_exchange_n(word,ID_WAKE_PENDING,__ATOMIC_RELEASE);
++    /* Only one worker consumes this word. Under wake_mu a pending
++       request already has a signal, or the worker is still running.
++       The worker clears it before every subsequent blocking wait. */
++    if (old==ID_WAKE_PENDING) return;
+ #if ID_CAN_PARK
+     if (old==ID_WAKE_ADDRESS) {
+         if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *)) {
+--- a/core/machine.c
++++ b/core/machine.c
+@@ -376,11 +376,23 @@
+
+ void hv_cpu_wake(HvCpu *cpu) {
+     __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_SEQ_CST);
+-    __asm__ volatile("sev" ::: "memory");
++    /* A local interrupt cannot be racing its own sleeping worker. Keep
++       both exit and pending bits, without disturbing unrelated cores. */
++    int local = cpu == hv_self;
++    if (!local) __asm__ volatile("sev" ::: "memory");
+     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
+     HvPerCpu *p = cpu->pc_state;
+     pthread_mutex_lock(&p->wake_mu);
+-    id_signal_locked(&p->wake_pending,&p->wake_cv);
++#ifdef HV_WAKE_STAMPS
++    if (__atomic_load_n(&cpu->m->timing_active,__ATOMIC_RELAXED)) {
++        if (local || p->wake_pending == ID_WAKE_PENDING)
++            __atomic_fetch_add(&p->wake_merged,1,__ATOMIC_RELAXED);
++        else if (p->measure_wait)
++            p->wake_stamp = mach_absolute_time();
++    }
++#endif
++    if (local) __atomic_store_n(&p->wake_pending, ID_WAKE_PENDING, __ATOMIC_RELEASE);
++    else id_signal_locked(&p->wake_pending,&p->wake_cv);
+     pthread_mutex_unlock(&p->wake_mu);
+ }
+
+--- a/core/machine.h
++++ b/core/machine.h
+@@ -244,6 +244,10 @@
+     uint64_t timer_samples, timer_late_ticks, timer_half_ms, timer_rescues;
+     uint64_t sleep_precise, late_regular, late_regular_ticks, late_precise, late_precise_ticks;
+     uint64_t adaptive_until, sleep_extra;
++    /* Host only. The two transient fields are protected by wake_mu. */
++#define HV_WAKE_STAMPS 1
++    uint64_t wake_stamp, wake_samples, wake_ticks, wake_half_ms, wake_merged;
++    int measure_wait;
+ } HvPerCpu;
+
+ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -963,6 +963,33 @@
+     return 1;
+ }
+
++/* A backward conditional branch may re-enter the same emitted block.
++   Its normal hoisted request check has already run. Enter only at a clean
++   instruction boundary, with no checked memory group or scratch copy live.
++   All other edges retain the ordinary exit and its mapping checks. */
++#ifndef HV_LOCAL_COND_LOOPS
++#define HV_LOCAL_COND_LOOPS 1
++#endif
++static int id_local_cond_loop(Emit *e, uint32_t bare, uint64_t pc, uint64_t target) {
++    if (!HV_LOCAL_COND_LOOPS || e->nogroup || e->in_cold || e->flat || e->no_ijc ||
++        hv_knob[HV_K_GROUPS] != HV_GROUPS_REUSE_STARTUP || hv_knob[HV_K_TEST3] ||
++        e->m->trace || e->m->stats_interval || check_exits_always() || target >= pc ||
++        target == e->m->stop_pc || target == e->m->stop_pc2 || (pc - target) % 4 ||
++        (pc - target) / 4 > e->cur_i || ((pc ^ target) >> HV_TLB_PAGE_BITS)) return 0;
++    uint32_t i = e->cur_i - (uint32_t)((pc - target) / 4);
++    if (!e->clean_entry[i]) return 0;
++    for (uint32_t k = 0; k < e->ngrp; ++k) {
++        const Group *g = &e->grp[k];
++        if (g->live && g->first < i && i <= g->end) return 0;
++    }
++    uint32_t word = i ? e->after[i - 1] : 0;
++    if (word >= e->n || e->n - word >= (1u << 18)) return 0;
++    uint32_t at = e->n;
++    put(e, bare);
++    patch_branch(&e->w[at], (int64_t)word - at);
++    return 1;
++}
++
+ /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
+ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
+     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
+@@ -983,8 +1010,10 @@
+         }
+         int hoist = hoist_check(e, target, pc);
+         if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc);
+-        put(e, 0x54000000u | cond);
+-        put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
++        if (!hoist || !id_local_cond_loop(e, 0x54000000u | cond, pc, target)) {
++            put(e, 0x54000000u | cond);
++            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
++        }
+         if (superblocks() && go_on(e, pc)) return 0;
+         put_branch_exit(e, pc + 4, 1);
+         return 1;
+@@ -997,7 +1026,9 @@
+     if (!is_stolen(rt)) {
+         int hoist = hoist_check(e, target, pc);
+         if (hoist) put_hoisted_check(e, bare, target, pc);
+-        if (!tb || !hoist || !id_local_branch(e, bare, pc, target)) {
++        int local = hoist && (tb ? id_local_branch(e, bare, pc, target)
++                                  : id_local_cond_loop(e, bare, pc, target));
++        if (!local) {
+             put(e, bare);
+             put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
+         }
+@@ -2426,7 +2457,8 @@
+         e->cur_pc = pc;
+         e->cur_i = i;
+         e->u_prev = e->u_live, e->u_live = 0;
+-        if (m->bit_loops || m->forward_links)
++        if (m->bit_loops || m->forward_links ||
++            (HV_LOCAL_COND_LOOPS && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP))
+             e->clean_entry[i] = !e->u_prev && (e->copy_next != i ||
+                 !(e->copy_guest[6] | e->copy_guest[7] | e->copy_guest[15]));
+         uint32_t n0 = e->n;
+--- a/devices/xhci.c
++++ b/devices/xhci.c
+@@ -310,13 +310,23 @@
+     9,4,0,0,0,1,1,0,0,
+     9,0x24,1,0,1,9,0,1,1,
+     9,4,1,0,1,1,3,0,0,
+-    7,0x24,1,0,1,36,0,
++    /* MIDIStreaming header and its two jack descriptors total 22 bytes. */
++    7,0x24,1,0,1,22,0,
+     6,0x24,2,2,1,0,
+     9,0x24,3,1,2,1,1,1,0,
+     9,5,0x81,2,64,0,0,0,0,
+     5,0x25,1,1,2
+ };
+ _Static_assert(sizeof midi_config==72 && sizeof(IDMidiEvent)==4,"USB MIDI layout");
++/* The app hosts one controller. These diagnostic values are not snapshot state. */
++static unsigned midi_stage, midi_reads;
++static void midi_stage_set(unsigned stage) { __atomic_store_n(&midi_stage,stage,__ATOMIC_RELEASE); }
++static void midi_reads_reset(void) { __atomic_store_n(&midi_reads,0,__ATOMIC_RELEASE); }
++static void midi_attached(HvXhci *x) {
++    x->portsc[5]=PORT_PP|PORT_CSC|PORT_CCS|(SPEED_FULL<<PORT_SPEED_SHIFT)|(7u<<PORT_PLS_SHIFT);
++    midi_reads_reset();
++    midi_stage_set(1);
++}
+ static const struct HvXhciDev devs[HV_XHCI_DEVICES] = {
+     {kbd_strings, kbd_device_desc, kbd_config_desc, sizeof kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc},
+     {tp_strings, tp_device_desc, tp_config_desc, sizeof tp_config_desc, tp_report_desc, sizeof tp_report_desc},
+@@ -423,6 +433,14 @@
+
+ static void ring_advance(HvXhciRing *r) {
+     r->dequeue += 16;
++}
++
++static void midi_read_posted(HvXhci *x, int slot) {
++    uint32_t trb[4]; uint64_t at;
++    if (ring_peek(x,&x->slots[slot].ep[3],trb,&at) && ((trb[3]>>10)&63)==TRB_NORMAL) {
++        __atomic_add_fetch(&midi_reads,1,__ATOMIC_RELEASE);
++        if (x->slots[slot].configured) midi_stage_set(4);
++    }
+ }
+
+ /* ---- device contexts (32 bytes each; the output context is at DCBAA[slot]) ---- */
+@@ -553,6 +571,10 @@
+         src = tmp, len = 1;
+     } else if (type == 0x00 && req == 9) { /* SET_CONFIGURATION */
+         x->slots[slot].configured = value & 0xff;
++        if (x->slots[slot].dev == 5) {
++            midi_stage_set(value ? 3 : 2);
++            if (!value) midi_reads_reset();
++        }
+         return 0;
+     } else if (type == 0x81 && req == 10) { /* GET_INTERFACE */
+         tmp[0] = 0;
+@@ -801,6 +823,11 @@
+            if a guest ring is malformed. An empty pipe leaves its read posted. */
+         for (unsigned left=128; left && x->midi.count && ring_peek(x,r,trb,&at); left--) {
+             int type=(trb[3]>>10)&63, ioc=(trb[3]>>5)&1;
++            if (type==TRB_NORMAL && s->configured && __atomic_load_n(&midi_stage,__ATOMIC_ACQUIRE)<4) {
++                if (!__atomic_load_n(&midi_reads,__ATOMIC_RELAXED))
++                    __atomic_store_n(&midi_reads,1,__ATOMIC_RELEASE);
++                midi_stage_set(4);
++            }
+             ring_advance(r);
+             if (type!=TRB_NORMAL) {
+                 if (ioc) transfer_event(x,at,CC_SUCCESS,0,slot,dci);
+@@ -945,7 +972,10 @@
+     int port = slot_ctx[6]; /* root hub port number, dword 1 bits 23:16 */
+     int dev = port - 1;
+     if (dev < 0 || dev >= HV_XHCI_DEVICES) return CC_TRB_ERROR;
++    if (dev == 5 && !(x->portsc[5] & PORT_CCS)) return CC_TRB_ERROR;
+     x->slots[slot].dev = dev;
++    x->slots[slot].configured = 0;
++    if (dev == 5 && !bsr) midi_stage_set(2);
+     uint32_t dw3 = (uint32_t)(bsr ? 1 : 2) << 27 | (uint32_t)(bsr ? 0 : slot); /* default or addressed; address = slot */
+     memcpy(slot_ctx + 12, &dw3, 4);
+     uint32_t e0 = 0;
+@@ -1031,6 +1061,10 @@
+         case TRB_DISABLE_SLOT:
+             if (slot >= 1 && slot <= HV_XHCI_SLOTS) {
+                 if (x->slots[slot].dev == 3 && x->uvc_streaming) { x->uvc_streaming = 0; cam_notify_state(0); }
++                if (x->slots[slot].dev == 5) {
++                    midi_stage_set((x->portsc[5] & PORT_CCS) ? 1 : 0);
++                    midi_reads_reset();
++                }
+                 x->slot_used[slot] = 0;
+                 x->slots[slot].dev = -1;
+                 memset(x->slots[slot].ep_running, 0, sizeof x->slots[slot].ep_running);
+@@ -1079,6 +1113,7 @@
+         }
+         case TRB_RESET_DEVICE: {
+             if (x->slots[slot].dev == 3 && x->uvc_streaming) { x->uvc_streaming = 0; cam_notify_state(0); }
++            if (x->slots[slot].dev == 5) { midi_stage_set(1); midi_reads_reset(); }
+             for (int dci = 2; dci < HV_XHCI_EPS; dci++) x->slots[slot].ep_running[dci] = 0;
+             uint32_t dw3 = (uint32_t)1 << 27; /* default state, address 0 */
+             wr(x, out_ctx(x, slot) + 12, &dw3, 4);
+@@ -1170,6 +1205,9 @@
+     pthread_mutex_lock(&x->mu);
+     x->panel_head = x->panel_tail = 0;
+     x->portsc[5] = PORT_PP | (5u << PORT_PLS_SHIFT);
++    midi_stage_set(0);
++    midi_reads_reset();
++    if (__atomic_load_n(&x->midi_enable,__ATOMIC_ACQUIRE)) midi_attached(x);
+     memset(&x->midi,0,sizeof x->midi);
+     __atomic_store_n(&x->midi_ready,0,__ATOMIC_RELEASE);
+     memset(x->panel_last,0,sizeof x->panel_last);
+@@ -1259,6 +1297,9 @@
+                 return;
+             }
+             if ((v & 1) && !(x->usbcmd & 1)) { /* run */
++                /* Present a pre-enabled device before the guest scans the root hub. */
++                if (__atomic_load_n(&x->midi_enable,__ATOMIC_ACQUIRE) && !(x->portsc[5]&PORT_CCS))
++                    midi_attached(x);
+                 x->usbcmd = (uint32_t)v;
+                 x->usbsts &= ~1u;
+                 for (int p = 0; p < HV_XHCI_PORTS; p++)
+@@ -1339,6 +1380,7 @@
+             if (state == 2) return;
+             if (state != 1) set_ep_state(x, slot, dci, 1);
+             x->slots[slot].ep_running[dci] = 1;
++            if (x->slots[slot].dev==5 && dci==3) midi_read_posted(x,slot);
+             if (dci == 1) run_ep0(x, slot);
+             else run_ep_in(x, slot);
+         }
+@@ -1753,6 +1795,18 @@
+     return sent;
+ }
+
++void hv_xhci_midi_status(HvXhci *x, unsigned out[4]) {
++    if (!out) return;
++    memset(out,0,4*sizeof *out);
++    if (!x) return;
++    out[0]=__atomic_load_n(&midi_stage,__ATOMIC_ACQUIRE);
++    out[1]=__atomic_load_n(&midi_reads,__ATOMIC_ACQUIRE);
++    pthread_mutex_lock(&x->mu);
++    out[2]=x->midi_delivered;
++    out[3]=x->midi.overflow;
++    pthread_mutex_unlock(&x->mu);
++}
++
+ void hv_xhci_poll(HvXhci *x) {
+     if (!x) return;
+     unsigned want_midi=__atomic_load_n(&x->midi_enable,__ATOMIC_ACQUIRE);
+@@ -1761,10 +1815,31 @@
+     if ((x->usbcmd&1) && want_midi!=!!(x->portsc[5]&PORT_CCS)) {
+         /* Give posted reads a chance to collect the final pedal/note releases. */
+         if (want_midi || !have_midi || ++x->midi_closing>64) {
+-            x->portsc[5]=PORT_PP|PORT_CSC|(want_midi
+-                ? (PORT_CCS|(SPEED_FULL<<PORT_SPEED_SHIFT)|(7u<<PORT_PLS_SHIFT))
+-                : (5u<<PORT_PLS_SHIFT));
++            if (want_midi) {
++                midi_attached(x);
++            } else {
++                x->portsc[5]=PORT_PP|PORT_CSC|(5u<<PORT_PLS_SHIFT);
++                midi_stage_set(0);
++                midi_reads_reset();
++                /* A removed device's old slot must not consume a new device's input. */
++                for (int s=1;s<=HV_XHCI_SLOTS;s++) if (x->slots[s].dev==5) {
++                    x->slots[s].dev=-1;
++                    x->slots[s].configured=0;
++                    memset(x->slots[s].ep_running,0,sizeof x->slots[s].ep_running);
++                }
++                pthread_mutex_lock(&x->mu);
++                x->midi.count=x->midi.head=0;
++                __atomic_store_n(&x->midi_ready,0,__ATOMIC_RELEASE);
++                pthread_mutex_unlock(&x->mu);
++            }
+             port_event(x,5);
++        }
++    }
++    /* Restore diagnostic state after loading a snapshot. */
++    if ((x->portsc[5]&PORT_CCS) && __atomic_load_n(&midi_stage,__ATOMIC_ACQUIRE)<2) {
++        for (int s=1;s<=HV_XHCI_SLOTS;s++) if (x->slots[s].dev==5) {
++            if (x->slots[s].configured) midi_stage_set(3);
++            else if (x->slots[s].ep_running[1]) midi_stage_set(2);
+         }
+     }
+     have_midi=have_midi && (x->portsc[5]&PORT_CCS);
+--- a/devices/xhci.h
++++ b/devices/xhci.h
+@@ -117,6 +117,9 @@
+ int hv_xhci_input_state_valid(const HvXhci *x);
+ /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
+ unsigned hv_xhci_midi(HvXhci *x, int enabled, const IDMidiEvent *events, unsigned n, int panic);
++/* Guest stage (0 absent, 1 attached, 2 addressed, 3 configured, 4 IN posted),
++   IN doorbells observed, delivered events, and host queue overflows. */
++void hv_xhci_midi_status(HvXhci *x, unsigned out[4]);
+ /* Process totals for the native panel. No coordinates or IDs. */
+ void henge_vm_panel_counts(uint64_t *out, int capacity);
+ void hv_xhci_panel(HvXhci *x, int enabled, const uint8_t *frame);
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -135,8 +135,48 @@
+     }
+ }
+
++/* CPU 0 services the panel, graphics and USB. Only this worker may
++   temporarily raise its own class. Never change a user-selected class,
++   a GCD worker, the kicker or the other guest CPUs. The CPU thread owns
++   its QoS state. Input merely publishes a short, renewable deadline. */
++static _Atomic int input_priority;
++static _Atomic uint64_t input_stamp, priority_polls;
++static __thread int priority_eligible, priority_raised;
++static __thread uint64_t retry_qos;
++void hv_vm_set_input_priority(int enabled) {
++    atomic_store_explicit(&input_priority, !!enabled, memory_order_relaxed);
++    if (!enabled) atomic_store_explicit(&input_stamp, 0, memory_order_relaxed);
++}
++void hv_vm_input_activity(void) {
++    if (atomic_load_explicit(&input_priority, memory_order_relaxed))
++        atomic_store_explicit(&input_stamp, mach_absolute_time(), memory_order_relaxed);
++}
++uint64_t hv_vm_priority_polls(void) {
++    return atomic_load_explicit(&priority_polls, memory_order_relaxed);
++}
++static void update_input_priority(void) {
++    if (!priority_eligible) return;
++    uint64_t stamp = atomic_load_explicit(&input_stamp, memory_order_relaxed);
++    if (!stamp && !priority_raised) return;
++    uint64_t now = mach_absolute_time();
++    /* Four 120 Hz frames, on this engine's 24 MHz counter. A stalled UI
++       cannot leave the worker promoted, even with no touch-up event. */
++    int want = stamp && now - stamp < 800000 &&
++               atomic_load_explicit(&input_priority, memory_order_relaxed);
++    if (!want && stamp)
++        atomic_compare_exchange_strong_explicit(&input_stamp, &stamp, 0, memory_order_relaxed, memory_order_relaxed);
++    if (want != priority_raised && now >= retry_qos) {
++        if (pthread_set_qos_class_self_np(want ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0) == 0)
++            priority_raised = want;
++        else retry_qos = now + 2400000;
++    }
++    if (priority_raised && __atomic_load_n(&m.timing_active, __ATOMIC_RELAXED))
++        atomic_fetch_add_explicit(&priority_polls, 1, memory_order_relaxed);
++}
++
+ /* Host-side device work on CPU 0's thread each tick. */
+ static void board_poll(void) {
++    update_input_priority();
+     if (extra_poll) extra_poll();
+     if (dt_fixup_on) {
+         /* The identity scan runs on its own thread (dt_fixup.c). Once the guest's
+@@ -395,8 +435,11 @@
+     return atomic_load_explicit(&active_timer_waits,memory_order_relaxed);
+ }
+ void hv_vm_set_precise_timers(int on) {
+-    __atomic_store_n(&hv_idream_address_waits,!!on,__ATOMIC_RELAXED);
+-    atomic_store_explicit(&precise_timers, !!on, memory_order_relaxed);
++    /* 2 is sleeping CPUs only. Keep active polling and generated-code
++       counter hints gated to the original nominal mode. */
++    __atomic_store_n(&hv_idream_single_wait,on==2,__ATOMIC_RELAXED);
++    __atomic_store_n(&hv_idream_address_waits,on==1,__ATOMIC_RELAXED);
++    atomic_store_explicit(&precise_timers, on==1, memory_order_relaxed);
+ }
+
+ /* Only active CPUs need a nudge. Sleeping CPUs already use their exact
+@@ -512,7 +555,10 @@
+     if (q && !strcmp(q, "ui")) c = QOS_CLASS_USER_INTERACTIVE;
+     else if (q && !strcmp(q, "init")) c = QOS_CLASS_USER_INITIATED;
+     else if (q && !strcmp(q, "default")) c = QOS_CLASS_DEFAULT;
+-    if (c != QOS_CLASS_DEFAULT) pthread_set_qos_class_self_np(c, 0);
++    if (c != QOS_CLASS_DEFAULT) {
++        int rc = pthread_set_qos_class_self_np(c, 0);
++        priority_eligible = TARGET_OS_IPHONE && !rc && c == QOS_CLASS_USER_INITIATED;
++    }
+ }
+
+ /* CPUs 1 and up: run whenever PSCI CPU_ON starts them; the machine stops with CPU 0. */
+--- a/host/vm.h
++++ b/host/vm.h
+@@ -48,6 +48,9 @@
+ uint64_t hv_vm_gpu_frames(void);
+ int hv_vm_ncpus(void);
+ void hv_vm_set_precise_timers(int on);
++void hv_vm_set_input_priority(int enabled);
++void hv_vm_input_activity(void);
++uint64_t hv_vm_priority_polls(void);
+ uint64_t hv_vm_active_timer_waits(void);
+
+ /* The boot framebuffer iBoot hands the kernel (XNU's boot_args video info):
+--- a/ios/Henge/Accessories.swift
++++ b/ios/Henge/Accessories.swift
+@@ -1,4 +1,34 @@
+ import SwiftUI
++import UIKit
++
++// The boot task can start while the scene is inactive and before the MIDI
++// switch is set. Own this loop separately, including after a snapshot resume.
++@MainActor
++struct MIDISession: ViewModifier {
++    @AppStorage(AccessoryKey.midi) private var enabled = false
++    func body(content: Content) -> some View {
++        content
++            .task(id: enabled) {
++                guard !Task.isCancelled else { return }
++                guard enabled else { id_midi_host_set(0, 0); return }
++                while !Task.isCancelled {
++                    // Query the running application on every pass. A hosted
++                    // session's initial SwiftUI scene phase may be stale.
++                    if UIApplication.shared.applicationState == .active && henge_vm_state() == 1 {
++                        id_midi_host_set(1, 1)
++                    }
++                    try? await Task.sleep(nanoseconds: 1_000_000_000)
++                }
++            }
++            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
++                if enabled { id_midi_host_set(1, 0) }
++            }
++            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
++                if enabled { id_midi_host_set(1, 1) }
++            }
++            .onDisappear { if enabled { id_midi_host_set(0, 0) } }
++    }
++}
+
+ enum AccessoryKey {
+     static let mode = "henge.extendedMacDisplay"
+@@ -36,7 +66,7 @@
+     static let shared = MonitorSession()
+     @Published private(set) var current: MacPresentation?
+     func begin(_ p: MacPresentation) {
+-        if p.display.extended { current = p }
++        current = p
+     }
+     func end(_ p: MacPresentation) {
+         if current?.id == p.id { current = nil }
+@@ -48,6 +78,10 @@
+ @MainActor
+ private final class MainSceneLease: ObservableObject {
+     private static weak var primary: MainSceneLease?
++    // The VM lives in a separate UIKit hosting controller. Keep the
++    // WindowGroup's own action available to its presented Details sheet.
++    var monitorAction: OpenWindowAction?
++    static var monitor: OpenWindowAction? { primary?.monitorAction }
+     var ownsSession: Bool { Self.primary === self }
+     init() {
+         if Self.primary == nil { Self.primary = self }
+@@ -55,8 +89,12 @@
+ }
+ struct SessionOwnerView: View {
+     @StateObject private var lease = MainSceneLease()
+-    var body: some View {
+-        if lease.ownsSession { RootView() } else { MonitorWindow() }
++    @Environment(\.openWindow) private var openWindow
++    @Environment(\.supportsMultipleWindows) private var canOpen
++    var body: some View {
++        if lease.ownsSession {
++            RootView().onAppear { lease.monitorAction = canOpen ? openWindow : nil }
++        } else { MonitorWindow() }
+     }
+ }
+
+@@ -72,7 +110,7 @@
+                     .id(current.id)
+                     .onDisappear { current.release(surface) }
+             } else {
+-                Label("Start the Mac with Extend enabled in iDream Settings.", systemImage: "display.2")
++                Label("Start the Mac in the main iDream window.", systemImage: "display.2")
+                     .foregroundStyle(.white).padding()
+             }
+         }
+@@ -85,11 +123,22 @@
+     @ObservedObject var display: DisplayRouter
+     @Binding var presented: Bool
+     @AppStorage(AccessoryKey.midi) private var midi = false
++    @AppStorage(AccessoryKey.mode) private var nextMode = 0
+     @Environment(\.supportsMultipleWindows) private var canOpen
+     @Environment(\.openWindow) private var openWindow
+     @State private var monitorState: Int32 = 0
+     @State private var keyboardState: Int32 = 0
+-    @State private var sent: UInt32 = 0
++    @State private var usb = [UInt32](repeating: 0, count: 4)
++
++    private var usbText: String {
++        switch usb[0] {
++        case 1: return "Attached"
++        case 2: return "Addressed"
++        case 3: return "Configured"
++        case 4: return "Reading MIDI"
++        default: return "Disconnected"
++        }
++    }
+
+     private var monitorText: String {
+         switch monitorState {
+@@ -105,23 +154,32 @@
+         case 2: return "Keyboard connected"
+         case -1: return "CoreMIDI unavailable"
+         case -2: return "Reconnect keyboard"
+-        default: return "Waiting for session"
++        default: return "Starting input"
+         }
+     }
+     var body: some View {
+         Section("Monitor & MIDI") {
++            if Device.isPad {
++                LabeledContent("Mac display mode", value: display.extended ? "Extend" : "Move one screen")
++                LabeledContent("Monitor view", value: display.connected ? "Attached" : "No external view")
++                if !display.connected {
++                    if canOpen || MainSceneLease.monitor != nil {
++                        Button("Open monitor window") {
++                            presented = false
++                            let launch = MainSceneLease.monitor ?? openWindow
++                            launch(id: "mac-monitor")
++                        }
++                        Text("If HDMI shows the iPad desktop, move this window to the monitor using the iPad window menu.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    } else {
++                        Text("Check the monitor in iPad Settings under Display & Brightness. Reconnect HDMI with iDream open.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
++                }
++            }
+             if display.extended {
+                 LabeledContent("Second Mac screen", value: monitorText)
+-                LabeledContent("iPad display route", value: display.connected ? "Connected" : "No external view")
+                 if !display.connected {
+-                    if canOpen {
+-                        Button("Open monitor window") {
+-                            presented = false
+-                            openWindow(id: "mac-monitor")
+-                        }
+-                        Text("If the monitor shows an iPad desktop, move this extra window onto it.")
+-                            .font(.footnote).foregroundStyle(.secondary)
+-                    }
+                     Button(display.preview ? "Return to main screen" : "Show second screen on iPad") {
+                         display.showPreview(!display.preview)
+                         presented = false
+@@ -131,15 +189,29 @@
+                 Text("Arrange the screens in Mac System Settings → Displays. The first hand moves the pointer across both screens. The preview uses trackpad mode until you return.")
+                     .font(.footnote).foregroundStyle(.secondary)
+             } else if Device.isPad {
+-                Text("For a second Mac desktop, shut down the Mac and choose Extend in iDream Settings.")
++                if nextMode == 0 {
++                    Button("Extend at next boot · 1080p 60 Hz") { nextMode = 1 }
++                } else {
++                    LabeledContent("Next full boot", value: "Extend")
++                    Button("Keep one Mac screen") { nextMode = 0 }
++                }
++                Text("Move gives macOS one screen. For two, select Extend, shut down macOS and start it again. Resuming a saved session keeps its original screens.")
+                     .font(.footnote).foregroundStyle(.secondary)
+             }
+             Toggle("USB MIDI input", isOn: $midi)
+             if midi {
+-                LabeledContent("iDream MIDI", value: keyboardText)
+-                LabeledContent("USB events delivered", value: String(sent))
++                LabeledContent("iPad MIDI input", value: keyboardText)
++                LabeledContent("iDream MIDI", value: usbText)
++                LabeledContent("USB events delivered", value: String(usb[2]))
++                if usb[3] > 0 { LabeledContent("USB queue overflows", value: String(usb[3])) }
++                Button("Reconnect MIDI input") {
++                    id_midi_host_set(1, 0)
++                    id_midi_host_set(1, 1)
++                }
+                 Button("Release held notes") { id_midi_host_release() }
+-                Text("Select a software instrument in Logic. The count includes controls and release messages.")
++                Text(usb[0] < 3
++                     ? "Leave MIDI on, shut down macOS and start again so it can find iDream MIDI during boot."
++                     : "Select a software instrument in Logic. Play a key and check that the count increases. It includes controls and release messages.")
+                     .font(.footnote).foregroundStyle(.secondary)
+             }
+         }
+@@ -147,7 +219,13 @@
+             while !Task.isCancelled {
+                 monitorState = henge_vm_monitor_status()
+                 keyboardState = id_midi_host_status()
+-                sent = id_midi_host_count()
++                if midi {
++                    var next = [UInt32](repeating: 0, count: 4)
++                    next.withUnsafeMutableBufferPointer { b in
++                        if let p = b.baseAddress { henge_vm_midi_status(p) }
++                    }
++                    if usb != next { usb = next }
++                }
+                 try? await Task.sleep(nanoseconds: 500_000_000)
+             }
+         }
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -102,7 +102,7 @@
+     var engine: [UInt64] = []
+
+     private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
+-        guard [5, 14, 15, 27, 32, 40].contains(engine.count), start.engine.count == engine.count,
++        guard [5, 14, 15, 27, 32, 40, 45].contains(engine.count), start.engine.count == engine.count,
+               engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
+         func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
+         func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
+@@ -120,7 +120,13 @@
+         if engine.count >= 15 { report += "\nShared completions \(rate(14))/s" }
+         report += "\nSync buffers \(rate(12))/s · Pending at return \(rate(13))/s"
+         report += String(format: "\nGraphics IRQ %d/s · %.2f ms/s", rate(9), Double(diff(10)) / dt / 1e6)
+-        if engine.count == 40 {
++        if engine.count == 45 {
++            let n = Double(diff(40))
++            let delay = n > 0 ? String(format: "%.2f ms", Double(diff(41)) / n / 24000) : "—"
++            report += "\nvCPU wake \(delay) · ≥0.5 ms \(rate(42))/s"
++            report += "\nSignals avoided \(rate(43))/s · Priority polls \(rate(44))/s"
++        }
++        if engine.count >= 40 {
+             report += "\nIRQ groups \(rate(32))/s · Signals saved \(rate(33))/s"
+             report += "\nStatus reads timed \(rate(24))/s"
+             let n = Double(diff(34))
+@@ -299,6 +305,13 @@
+     private var lastSwap: UInt64 = 0
+     private var applied = 0
+     private var timerAssist = false
++    private var singleWait = false
++    private var prioritizing = false
++    private static var allowPriority = true
++    static func setInputPriority(_ enabled: Bool) {
++        allowPriority = enabled
++        primary?.adjust()
++    }
+     private static var allowAssist = true
+     static private(set) var timingEpoch: UInt64 = 0
+     static func matchedMode(_ precise: Bool) -> Bool {
+@@ -338,10 +351,18 @@
+     private func adjust() {
+         let target = budget.target
+         let assist = Self.allowAssist && target == 120 && budget.heat == .nominal
+-        if applied != target || assist != timerAssist { Self.timingEpoch &+= 1 }
+-        if assist != timerAssist && Self.primary === self {
++        let single = Self.allowAssist && target == 120 && budget.heat == .fair
++        let prioritize = Self.allowPriority && target == 120 && (budget.heat == .nominal || budget.heat == .fair)
++        if prioritize != prioritizing && Self.primary === self {
++            prioritizing = prioritize
++            henge_vm_input_priority(prioritize ? 1 : 0)
++        }
++        let changed = assist != timerAssist || single != singleWait
++        if applied != target || changed { Self.timingEpoch &+= 1 }
++        if changed && Self.primary === self {
+             timerAssist = assist
+-            henge_vm_precise_timers(assist ? 1 : 0)
++            singleWait = single
++            henge_vm_precise_timers(assist ? 1 : (single ? 2 : 0))
+         }
+         guard applied != target, let link else { return }
+         let rate = Float(target)
+@@ -363,6 +384,7 @@
+         Self.primary = self
+         henge_vm_precise_timers(0)
+         timerAssist = false
++        singleWait = false
+         let clock = CADisplayLink(target: self, selector: #selector(fired))
+         link = clock
+         applied = 0
+@@ -374,8 +396,11 @@
+             Self.timingEpoch &+= 1
+             Self.primary = nil
+             henge_vm_precise_timers(0)
+-        }
++            henge_vm_input_priority(0)
++        }
++        prioritizing = false
+         timerAssist = false
++        singleWait = false
+         link?.invalidate()
+         link = nil
+         if let cursorTarget { henge_vm_cursor_hide(Unmanaged.passUnretained(cursorTarget).toOpaque()) }
+--- a/ios/Henge/DisplayRouter.swift
++++ b/ios/Henge/DisplayRouter.swift
+@@ -12,6 +12,7 @@
+
+     private var targets = DisplayTargetSelection()
+     private var layers: [UUID: CAMetalLayer] = [:]
++    private var externalSurfaces: Set<UUID> = []
+     private var selected: UUID?
+     private var second: UUID?
+     var extended: Bool { monitorMode != 0 }
+@@ -36,6 +37,13 @@
+     }
+     func connect(_ id: UUID, layer: CAMetalLayer, role: DisplayTargetSelection.Role) {
+         let changed = layers[id] !== layer
++        if role == .external && changed {
++            if let previous = layers[id] { henge_vm_cursor_hide(Unmanaged.passUnretained(previous).toOpaque()) }
++            // BootDisplay registers the external pointer plane in Extend mode.
++            // Move also needs it before this layer is handed to Metal.
++            if !extended { henge_vm_cursor_attach(Unmanaged.passUnretained(layer).toOpaque()) }
++            externalSurfaces.insert(id)
++        }
+         layers[id] = layer
+         targets.connect(id, role: role)
+         updateTarget(refreshID: changed ? id : nil)
+@@ -43,6 +51,9 @@
+     func disconnect(_ id: UUID) {
+         targets.disconnect(id)
+         updateTarget()
++        if externalSurfaces.remove(id) != nil, let layer = layers[id] {
++            henge_vm_cursor_hide(Unmanaged.passUnretained(layer).toOpaque())
++        }
+         layers.removeValue(forKey: id)
+     }
+     func refresh(_ id: UUID? = nil) {
+--- a/ios/Henge/ExternalMacDisplay.swift
++++ b/ios/Henge/ExternalMacDisplay.swift
+@@ -5,13 +5,22 @@
+ struct ExternalMacDisplay: View {
+     let presentation: MacPresentation
+     /// The id this display's view connects to the router under; a display scene passes its own.
+-    var surface = UUID()
++    private let surface: UUID?
++    @State private var generatedSurface = UUID()
++    @Environment(\.scenePhase) private var scenePhase
++    @Environment(\.displayScale) private var displayScale
++
++    init(presentation: MacPresentation, surface: UUID? = nil) {
++        self.presentation = presentation
++        self.surface = surface
++    }
+
+     var body: some View {
+         GeometryReader { geometry in
++            let id = surface ?? generatedSurface
+             let aspect: CGFloat = presentation.display.extended ? (16.0 / 9.0) : presentation.aspect
+             let width = min(geometry.size.width, geometry.size.height * aspect)
+-            BootDisplay(display: presentation.display, role: .external, surface: surface)
++            BootDisplay(display: presentation.display, role: .external, surface: id)
+                 .frame(width: width, height: width / aspect)
+                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+         }
+@@ -19,6 +28,15 @@
+         .ignoresSafeArea()
+         .allowsHitTesting(false)
+         .preferredColorScheme(.dark)
++        // A window can move to another screen or return from the background
++        // without replacing its Metal layer. Wake the presenter even if the
++        // guest has not drawn another frame.
++        .onChange(of: scenePhase) { _, phase in
++            if phase == .active { presentation.display.refresh(surface ?? generatedSurface) }
++        }
++        .onChange(of: displayScale) { _, _ in
++            presentation.display.refresh(surface ?? generatedSurface)
++        }
+     }
+ }
+
+--- a/ios/Henge/Native/USBMIDIBridge.m
++++ b/ios/Henge/Native/USBMIDIBridge.m
+@@ -156,8 +156,11 @@
+             disconnectKeyboard(); attached=NO; setStatus(0); return;
+         }
+         if (!attached) { baseline=count; attached=YES; }
++        if (count<baseline) baseline=count;
+         __atomic_store_n(&delivered,count-baseline,__ATOMIC_RELEASE);
+         if (!prepare()) { setStatus(-1); return; }
+-        if (!source) connectKeyboard();
++        /* Re-evaluate even with a source connected. A newly plugged-in Casio
++           may outrank the source selected before the notification arrived. */
++        connectKeyboard();
+     });
+ }
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -35,6 +35,8 @@
+ HENGE_EXPORT HengeDualMapping *henge_ios_jit_get_mapping(void);
+
+ static _Atomic int state;
++static _Atomic int midi_at_boot;
++void henge_vm_set_midi_boot(int enabled) { atomic_store(&midi_at_boot, !!enabled); }
+ static int exit_reason, exit_outcome;
+ static pthread_rwlock_t api_lock = PTHREAD_RWLOCK_INITIALIZER;
+ static _Atomic uint64_t generation;
+@@ -257,6 +259,12 @@
+     fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,
+             jit->size >> 20);
+     if (hv_vm_create(&c, err, errlen) != 0) return failed_start();
++    /* Publish the device before the first guest port scan. A restored
++       controller keeps its saved state and reconciles after resume. */
++    if (!resume && atomic_load(&midi_at_boot)) {
++        HvVmapple *b = hv_vm_board();
++        if (b && b->usb) hv_xhci_midi(b->usb, 1, NULL, 0, 0);
++    }
+     if (resume) {
+         int restored = hv_snapshot_restore(resume, ident, err, errlen);
+         if (restored != 0) {
+@@ -426,6 +434,7 @@
+ void henge_vm_share_waits(int on) { hv_pvg_metal_share_waits(on); }
+ void henge_vm_group_irqs(int on) { hv_pvg_metal_group_irqs(on); }
+ void henge_vm_precise_timers(int on) { hv_vm_set_precise_timers(on); }
++void henge_vm_input_priority(int enabled) { hv_vm_set_input_priority(enabled); }
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable) {
+     if (!lock_running()) return 0;
+     HvMachine *m = hv_vm_machine();
+@@ -475,7 +484,19 @@
+         }
+     }
+     if (extended && capacity >= 40) hv_pvg_probe_windows(pvg, out + 32);
+-    pthread_rwlock_unlock(&api_lock);
++    if (extended && capacity >= 45) {
++        for (int j = 40; j < 44; ++j) out[j] = 0;
++        for (int i = 0; i < m->ncpus && i < HV_MAX_CPUS; ++i) {
++            HvPerCpu *p = &m->percpu[i];
++            out[40] += __atomic_load_n(&p->wake_samples, __ATOMIC_RELAXED);
++            out[41] += __atomic_load_n(&p->wake_ticks, __ATOMIC_RELAXED);
++            out[42] += __atomic_load_n(&p->wake_half_ms, __ATOMIC_RELAXED);
++            out[43] += __atomic_load_n(&p->wake_merged, __ATOMIC_RELAXED);
++        }
++        out[44] = hv_vm_priority_polls();
++    }
++    pthread_rwlock_unlock(&api_lock);
++    if (extended && capacity >= 45) return 45;
+     return ok ? (extended ? (capacity >= 40 ? 40 : capacity >= 32 ? 32 : capacity >= 27 ? 27 : capacity >= 15 ? 15 : 14) : 5) : 0;
+ }
+
+@@ -598,11 +619,13 @@
+ }
+ void henge_vm_mouse_move(int dx, int dy) {
+     if (!lock_running()) return;
++    if (dx || dy) hv_vm_input_activity();
+     hv_vm_mouse_move(dx, dy);
+     pthread_rwlock_unlock(&api_lock);
+ }
+ void henge_vm_mouse_button(int button, int down) {
+     if (!lock_running()) return;
++    if (down) hv_vm_input_activity();
+     hv_vm_mouse_button(button, down);
+     pthread_rwlock_unlock(&api_lock);
+ }
+@@ -645,7 +668,16 @@
+ }
+ void henge_vm_absolute_pointer(int px, int py, int buttons) {
+     if (!lock_running()) return;
++    if (buttons) hv_vm_input_activity();
+     hv_vm_absolute_pointer(px, py, buttons);
++    pthread_rwlock_unlock(&api_lock);
++}
++void henge_vm_midi_status(unsigned out[4]) {
++    if (!out) return;
++    memset(out, 0, 4 * sizeof(*out));
++    if (!lock_running()) return;
++    HvVmapple *b = hv_vm_board();
++    if (b && b->usb) hv_xhci_midi_status(b->usb, out);
+     pthread_rwlock_unlock(&api_lock);
+ }
+ int henge_vm_midi(int enabled, const void *events, unsigned n, int panic, unsigned *sent) {
+@@ -661,6 +693,7 @@
+ }
+ void henge_vm_touch_panel(int enabled, const uint8_t *frame) {
+     if (!lock_running()) return;
++    if (enabled && frame) hv_vm_input_activity();
+     HvVmapple *b = hv_vm_board();
+     if (b && b->usb) hv_xhci_panel(b->usb, enabled, frame);
+     pthread_rwlock_unlock(&api_lock);
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -128,6 +128,7 @@
+ void henge_vm_share_waits(int on);
+ void henge_vm_group_irqs(int on);
+ void henge_vm_precise_timers(int on);
++void henge_vm_input_priority(int enabled);
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable);
+ int henge_vm_screen_times(uint64_t *out, int capacity);
+ uint64_t henge_vm_swap_stamp(uint64_t number);
+@@ -139,6 +140,8 @@
+ void henge_vm_touch_button(int down); /* the pad's full press (a click) */
+ void henge_vm_absolute_pointer(int px, int py, int buttons); /* 0..32767 absolute touch pointer */
+ int henge_touch_link_take(void);
++void henge_vm_set_midi_boot(int enabled);
++void henge_vm_midi_status(unsigned out[4]);
+ int henge_vm_midi(int enabled, const void *events, unsigned n, int panic, unsigned *sent);
+ void id_midi_host_set(int enabled, int active);
+ int id_midi_host_status(void);
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -66,6 +66,7 @@
+
+     @StateObject private var display = DisplayRouter(monitorMode: AccessoryKey.chosenMode)
+     @AppStorage(AccessoryKey.midi) private var midiEnabled = false
++    @AppStorage("henge.inputPriority") private var inputPriority = true
+     @AppStorage("henge.shareMetalWaits") private var shareWaits = true
+     @AppStorage("henge.groupGraphicsIRQs") private var groupGraphicsIRQs = true
+     @AppStorage("henge.deadlineAssist") private var deadlineAssist = true
+@@ -372,12 +373,9 @@
+             PointerLock.set(!needsPointer)
+             if !needsPointer { KeyboardCatcher.restoreFocus() }
+         }
+-        .onChange(of: midiEnabled) { on in
+-            id_midi_host_set(on ? 1 : 0, scenePhase == .active ? 1 : 0)
+-        }
++        .modifier(MIDISession())
+         .onChange(of: scenePhase) { phase in
+             if phase != .active { interruptMotion() }
+-            if midiEnabled { id_midi_host_set(1, phase == .active ? 1 : 0) }
+             let currentMac = runningMac ?? mac
+             guard phase != .active else {
+                 display.refresh()
+@@ -412,6 +410,7 @@
+             henge_vm_share_waits(shareWaits ? 1 : 0)
+             henge_vm_group_irqs(shareWaits && groupGraphicsIRQs ? 1 : 0)
+             GuestRefresh.setTimerAssist(deadlineAssist)
++            GuestRefresh.setInputPriority(inputPriority)
+             PointerLock.captureEnabled = lockMouse
+             UIApplication.shared.isIdleTimerDisabled = true
+             henge_vm_set_cursor_style(Int32(cursorScale), sharpCursor ? 1 : 0)
+@@ -421,7 +420,6 @@
+         .onDisappear {
+             interruptMotion()
+             UIApplication.shared.isIdleTimerDisabled = false
+-            if midiEnabled { id_midi_host_set(0, 0) }
+             henge_vm_touch_panel(0, nil)
+             zoomFollowing?.cancel()
+             StickyKeys.shared.releaseAll()
+@@ -863,10 +861,15 @@
+                     Text("With adaptive cooling, the link requests 30 Hz at rest and under high heat. At Fair, keep a selected 120 Hz while active or turn off the preference to cap it at 60 Hz. iPadOS may set a lower rate.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Show frame rate", isOn: $showFrameMeter)
++                    Toggle("Prioritize input at 120 Hz", isOn: $inputPriority)
++                        .disabled(sampleAfter != nil || motionID != nil)
++                        .onChange(of: inputPriority) { GuestRefresh.setInputPriority($0) }
++                    Text("Give the Mac CPU handling USB and graphics a brief priority boost during touch and pointer movement at Nominal or Fair.")
++                        .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Precise Mac timers", isOn: $deadlineAssist)
+                         .disabled(sampleAfter != nil || motionID != nil)
+                         .onChange(of: deadlineAssist) { GuestRefresh.setTimerAssist($0) }
+-                    Text("At a requested 120 Hz and Nominal temperature, help busy and sleeping Mac CPUs meet their timer deadlines. Turn this off to compare with regular polling and sleep.")
++                    Text("At 120 Hz, help busy and sleeping Mac CPUs meet deadlines at Nominal. At Fair, only sleeping CPUs get a single precise wait. Turn this off for regular polling and sleep.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Share Metal completions", isOn: $shareWaits)
+                         .disabled(sampleAfter != nil || motionID != nil)
+@@ -1254,6 +1257,7 @@
+         CameraForwarder.shared.register()
+         EngineTuning.apply()
+         applyHostHeat(ProcessInfo.processInfo.thermalState)
++        henge_vm_set_midi_boot(midiEnabled ? 1 : 0)
+         henge_vm_set_monitor_mode(Int32(display.monitorMode))
+         henge_vm_set_display(UInt32(liveMac.screen.width), UInt32(liveMac.screen.height))
+         if liveMac.isRetina {
+@@ -1411,13 +1415,11 @@
+             tick += 1
+             let report = tick % 10 == 0
+             if report && state == 1 {
+-                if midiEnabled && scenePhase == .active { id_midi_host_set(1, 1) }
+                 let mode = Int(henge_vm_monitor_mode())
+                 if mode >= 0 && mode != display.monitorMode {
+                     display.adoptMode(mode)
+                     let p = MacPresentation(display: display, aspect: mac.aspect)
+-                    if display.extended { MonitorSession.shared.begin(p) }
+-                    else { MonitorSession.shared.end(p) }
++                    MonitorSession.shared.begin(p)
+                 }
+             }
+             let sampled = ProcessInfo.processInfo.systemUptime
+@@ -1447,7 +1449,7 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
+-                    var engine = [UInt64](repeating: 0, count: 40)
++                    var engine = [UInt64](repeating: 0, count: 45)
+                     let begin: Int32 = sampleStart == nil ? 1 : 0
+                     let valid = engine.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
+--- a/tests/accessory_probe.py
++++ b/tests/accessory_probe.py
+@@ -3,7 +3,7 @@
+ def between(name,a,b):
+     s=Path(name).read_text(encoding='utf-8')
+     return s[s.index(a):s.index(b,s.index(a))]
+-src=between('devices/pvg_lite.c','static uint32_t display_w =','/* Task memory:') + between('devices/xhci.c','static const char *const midi_names','static const struct HvXhciDev devs')
++src=between('devices/pvg_lite.c','static uint32_t display_w =','/* Task memory:') + between('devices/xhci.c','static const char *const midi_names','static unsigned midi_stage')
+ src+=between('devices/pvg_lite.c','void hv_pvg_lite_command(','/* The Metal side, made')
+ src+=between('core/cpu.h','typedef struct HvTlbEntry {','#define HV_TLB_BITS')
+ src+=between('core/machine.h','#define HV_STASHES','typedef struct HvPerCpu {')
+--- a/tests/display_engine_stub.h
++++ b/tests/display_engine_stub.h
+@@ -1,3 +1,5 @@
+ /* The one engine call DisplayRouter makes, so the router can be tested on a Mac without the engine. */
+ void henge_vm_set_display_layer(void *layer);
+ void henge_vm_set_monitor_layer(void *layer);
++void henge_vm_cursor_attach(void *layer);
++void henge_vm_cursor_hide(void *layer);
+--- /dev/null
++++ b/tests/scheduler_probe.py
+@@ -0,0 +1,91 @@
++"""Exercise production scheduling decisions against a deterministic clock and worker."""
++from pathlib import Path
++import sys
++base = Path(__file__).resolve().parents[1]
++def block(path, first, last='\n}'):
++    text = (base / path).read_text(encoding='utf-8')
++    i = text.index(first)
++    return text[i:text.index(last, i) + len(last)] + '\n'
++
++code = r'''
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#define _Atomic
++#define HV_WAKE_STAMPS 1
++#define ID_CAN_PARK 0
++#define QOS_CLASS_USER_INTERACTIVE 1
++#define QOS_CLASS_USER_INITIATED 2
++#define atomic_store_explicit(p,v,f) (*(p)=(v))
++#define atomic_load_explicit(p,f) (*(p))
++#define atomic_fetch_add_explicit(p,v,f) (*(p)+=(v))
++#define atomic_compare_exchange_strong_explicit(p,b,v,f,g) do { if (*(p)==*(b)) *(p)=(v); } while(0)
++#define __atomic_store_n(p,v,m) (*(p)=(v))
++#define __atomic_load_n(p,m) (*(p))
++#define __atomic_fetch_add(p,v,m) (*(p)+=(v))
++static int exchange(int *a,int b){int before=*a;*a=b;return before;}
++#define __atomic_exchange_n(p,v,m) exchange(p,v)
++typedef int pthread_cond_t;
++typedef struct { int wake_mu,wake_cv,wake_pending,measure_wait; uint64_t wake_stamp,wake_merged; } HvPerCpu;
++typedef struct {int timing_active,stats_interval;struct{int kick_src[2];} stats;} Machine;
++typedef struct {Machine *m;int exit_req;HvPerCpu *pc_state;} HvCpu;
++static Machine m;
++static HvCpu *hv_self;
++static int sends,signals,qos_calls,qos,deny,precise_timers;
++static uint64_t now;
++static uint64_t mach_absolute_time(void){return now;}
++static int pthread_set_qos_class_self_np(int q,int rel) {
++    assert(!rel); qos_calls++;
++    if(deny) return -1;
++    qos=q; return 0;
++}
++static void pthread_mutex_lock(int *mu){assert(!*mu);*mu=1;}
++static void pthread_mutex_unlock(int *mu){assert(*mu);*mu=0;}
++static void pthread_cond_signal(int *cv){assert(cv);signals++;}
++'''
++code += block('core/idream_park.h', 'enum { ID_WAKE_IDLE').replace('extern int', 'int')
++code += block('core/machine.c', 'void hv_cpu_wake(').replace('__asm__ volatile("sev" ::: "memory")', 'sends++')
++code += block('host/vm.c', 'static _Atomic int input_priority;', '\n/* Host-side device work').split('/* Host-side')[0].replace('__thread ', '')
++code += block('host/vm.c', 'void hv_vm_set_precise_timers(')
++code += r'''
++int main(void) {
++    HvPerCpu p={0}; HvCpu cpu={&m,0,&p};
++    m.timing_active=1;
++    for (unsigned i=0;i<100000;i++) {
++        int local=(i%3)==0;
++        now=1000000ull+i*2400000ull;
++        p.measure_wait=!local;p.wake_pending=0;p.wake_stamp=0;
++        cpu.exit_req=signals=sends=0;
++        hv_self=local?&cpu:NULL;
++        uint64_t before=p.wake_merged;
++        hv_cpu_wake(&cpu);
++        assert(p.wake_pending==1 && cpu.exit_req && !p.wake_mu);
++        assert(sends==!local && signals==!local && p.wake_stamp==(local?0:now));
++        hv_self=NULL; now+=7; cpu.exit_req=0;hv_cpu_wake(&cpu);
++        assert(cpu.exit_req && sends==2-local && signals==!local);
++        assert(p.wake_stamp==(local?0:now-7) && p.wake_merged-before==1u+local);
++        p.wake_pending=0;hv_cpu_wake(&cpu);assert(signals==2-local);
++        int mode=i%3;hv_vm_set_precise_timers(mode);
++        assert(precise_timers==(mode==1) && hv_idream_single_wait==(mode==2));
++        assert(hv_idream_address_waits==(mode==1));
++    }
++    hv_vm_set_input_priority(1);
++    hv_vm_input_activity();update_input_priority();assert(!qos_calls);
++    priority_eligible=1;
++    update_input_priority(); assert(qos==1 && qos_calls==1);
++    for (int i=0;i<1200;i++) {
++        now+=200000;hv_vm_input_activity();update_input_priority();
++    }
++    now+=799999;update_input_priority();
++    assert(qos==1 && qos_calls==1 && hv_vm_priority_polls()==1202);
++    now++;update_input_priority();assert(qos==2 && qos_calls==2);
++    deny=1;hv_vm_input_activity();update_input_priority();assert(qos==2 && qos_calls==3);
++    deny=0;now+=300000;update_input_priority();assert(qos_calls==3);
++    now+=2400000;hv_vm_input_activity();update_input_priority();assert(qos==1 && qos_calls==4);
++    hv_vm_set_input_priority(0);update_input_priority();assert(qos==2 && qos_calls==5);
++    hv_vm_input_activity();update_input_priority();assert(qos_calls==5);
++    puts("PASS 295 300000 wake requests, timer profiles and bounded input priority");
++    return 0;
++}
++'''
++Path(sys.argv[1]).write_text(code, encoding='utf-8')
+--- a/tests/test_accessory.c
++++ b/tests/test_accessory.c
+@@ -134,7 +134,8 @@
+ }
+ static void check_midi(void) {
+     assert(sizeof midi_device==18 && sizeof midi_config==midi_config[2]);
+-    assert(midi_names[2] && midi_config[4]==2 && midi_config[41]==36 && !midi_config[42]);
++    assert(midi_names[2] && midi_config[4]==2 && midi_config[41]==22 && !midi_config[42]);
++    assert(midi_config[36+22+1]==5); /* next descriptor is the bulk endpoint */
+     unsigned i=0,ds=0;
+     while (i<sizeof midi_config) {
+         assert(midi_config[i]>=2 && midi_config[i]<=sizeof midi_config-i);
+--- a/tests/test_display_router.swift
++++ b/tests/test_display_router.swift
+@@ -11,6 +11,13 @@
+ @_cdecl("henge_vm_set_monitor_layer")
+ func recordMonitorLayer(_ layer: UnsafeMutableRawPointer?) { secondLayer = layer }
+
++nonisolated(unsafe) var attachedPointers: Set<UnsafeMutableRawPointer> = []
++nonisolated(unsafe) var hiddenPointers: Set<UnsafeMutableRawPointer> = []
++@_cdecl("henge_vm_cursor_attach")
++func recordCursorAttach(_ layer: UnsafeMutableRawPointer?) { if let layer { attachedPointers.insert(layer) } }
++@_cdecl("henge_vm_cursor_hide")
++func recordCursorHide(_ layer: UnsafeMutableRawPointer?) { if let layer { hiddenPointers.insert(layer) } }
++
+ @main
+ struct DisplayRouterTests {
+     @MainActor static func main() {
+@@ -22,6 +29,8 @@
+         router.connect(phone, layer: phoneLayer, role: .device)
+         router.connect(monitor, layer: monitorLayer, role: .external)
+         precondition(engineShows(monitorLayer) && router.isExternal)
++        let monitorPointer = Unmanaged.passUnretained(monitorLayer).toOpaque()
++        precondition(attachedPointers.contains(monitorPointer))
+
+         // Two monitors (USB-C and AirPlay): the later one shows the Mac. Disconnecting one
+         // monitor's surface leaves the other showing it, not the phone.
+@@ -34,6 +43,15 @@
+         // The last monitor going gives the Mac back to the phone, and a late repeat changes nothing.
+         router.disconnect(monitor)
+         precondition(engineShows(phoneLayer) && !router.isExternal)
++        precondition(hiddenPointers.contains(monitorPointer))
++        router.disconnect(monitor)
++        precondition(engineShows(phoneLayer) && !router.isExternal)
++        let replacementLayer = CAMetalLayer()
++        router.connect(monitor, layer: monitorLayer, role: .external)
++        router.connect(monitor, layer: replacementLayer, role: .external)
++        precondition(engineShows(replacementLayer) && router.isExternal)
++        precondition(hiddenPointers.contains(monitorPointer))
++        precondition(attachedPointers.contains(Unmanaged.passUnretained(replacementLayer).toOpaque()))
+         router.disconnect(monitor)
+         precondition(engineShows(phoneLayer) && !router.isExternal)
+         let dual = DisplayRouter(monitorMode: 1)
+--- a/tests/test_input_delivery.c
++++ b/tests/test_input_delivery.c
+@@ -274,6 +274,12 @@
+     assert(!memcmp(buf+252,(uint8_t[]){11,191,123,0},4));
+     hv_xhci_midi(&x,1,events,3,0);
+     hv_xhci_poll(&x);
++    assert(x.slots[1].dev==-1 && x.midi.count==3);
++    /* The guest must enumerate a new slot after the physical reconnect. */
++    x.slots[2].dev=5;
++    x.slots[2].ep_running[3]=1;
++    x.slots[2].ep[3]=x.slots[1].ep[3];
++    hv_xhci_poll(&x);
+     assert(!memcmp(buf+256,events,sizeof events) && x.midi_delivered==54);
+     assert(x.panel_head==x.panel_tail && x.tp_rhead==x.tp_rtail && x.rhead==x.rtail);
+     pthread_mutex_destroy(&x.mu);
+--- a/tests/test_legacy_external_display.swift
++++ b/tests/test_legacy_external_display.swift
+@@ -10,6 +10,11 @@
+ nonisolated(unsafe) var secondLayer: UnsafeMutableRawPointer?
+ @_cdecl("henge_vm_set_monitor_layer")
+ func recordMonitorLayer(_ layer: UnsafeMutableRawPointer?) { secondLayer = layer }
++
++@_cdecl("henge_vm_cursor_attach")
++func recordCursorAttach(_ layer: UnsafeMutableRawPointer?) {}
++@_cdecl("henge_vm_cursor_hide")
++func recordCursorHide(_ layer: UnsafeMutableRawPointer?) {}
+
+ /// An external display scene as the app has it: records what it was told. Showing the Mac
+ /// attaches a layer the way the real screen view does; stopping it never detaches, because
+--- /dev/null
++++ b/tests/test_usb_midi.c
+@@ -0,0 +1,63 @@
++/* The local MIDI probe compiles these tests against extracted xHCI functions. */
++static uint8_t *ptr(unsigned a) { return hv_phys_ptr(&machine,a,1); }
++static void trb(unsigned at,unsigned a,unsigned b,unsigned c,unsigned d) {
++    uint32_t words[4]={a,b,c,d|1};
++    memcpy(ptr(at),words,16);
++}
++static void ctl(HvXhci *x,int slot,unsigned request,unsigned value,unsigned want,unsigned split) {
++    unsigned at=(unsigned)x->slots[slot].ep[1].dequeue;
++    memset(ptr(0x3600),0xcc,128);
++    trb(at,request|(value<<16),want<<16,8,TRB_SETUP<<10|64); at+=16;
++    if (want) {
++        trb(at,0x3600,0,split?split:want,TRB_DATA<<10|1u<<16|(split?16:0)); at+=16;
++        if (split) { trb(at,0x3600+split,0,want-split,TRB_NORMAL<<10); at+=16; }
++    }
++    trb(at,0,0,0,TRB_STATUS<<10|32); at+=16;
++    run_ep0(x,slot);
++    assert(x->slots[slot].ep_running[1] && x->slots[slot].ep[1].dequeue==at);
++    assert(*ptr(0x3600+want)==0xcc);
++}
++int main(void) {
++    HvXhci x={.m=&machine};
++    unsigned status[4], slot=6;
++    hv_xhci_midi(&x,1,NULL,0,0);
++    reset(&x);
++    assert((x.portsc[5]&PORT_CCS) && (x.portsc[5]&PORT_CSC));
++    hv_xhci_midi_status(&x,status); assert(status[0]==1 && !status[1]);
++    x.usbcmd=1; x.dcbaap=0x1000;
++    x.intr[0].erstsz=1; x.intr[0].seg_base=0x4000;
++    x.intr[0].seg_size=256; x.intr[0].pcs=1;
++    *(uint64_t *)ptr(0x1000+8*slot)=0x1400;
++    *ptr(0x1100+32+6)=6; *(uint64_t *)ptr(0x1100+64+8)=0x2001;
++    assert(address_device(&x,slot,0x1100,0)==CC_SUCCESS);
++    hv_xhci_midi_status(&x,status); assert(status[0]==2);
++    ctl(&x,slot,0x680,0x0100,18,0);
++    assert(!memcmp(ptr(0x3600),midi_device,18));
++    for (unsigned split=0;split<72;split++) {
++        ctl(&x,slot,0x680,0x0200,72,split);
++        assert(!memcmp(ptr(0x3600),midi_config,72));
++    }
++    assert(midi_config[41]==22 && midi_config[42]==0);
++    ctl(&x,slot,0x900,1,0,0);
++    hv_xhci_midi_status(&x,status); assert(status[0]==3);
++    *(uint32_t *)ptr(0x1104)=9;
++    *(uint64_t *)ptr(0x1100+128+8)=0x3801;
++    assert(configure_endpoints(&x,slot,0x1100,0)==CC_SUCCESS);
++    trb(0x3800,0x3700,0,64,TRB_NORMAL<<10|32);
++    trb(0x3810,0x3780,0,64,TRB_NORMAL<<10|32);
++    midi_read_posted(&x,slot);
++    hv_xhci_midi_status(&x,status); assert(status[0]==4 && status[1]==1 && !status[2]);
++    IDMidiEvent notes[]={{9,0x90,60,96},{8,0x80,60,0}};
++    hv_xhci_midi(&x,1,notes,2,0); hv_xhci_poll(&x);
++    assert(!memcmp(ptr(0x3700),notes,8));
++    hv_xhci_midi_status(&x,status); assert(status[2]==2 && !status[3]);
++    hv_xhci_midi(&x,0,NULL,0,0); hv_xhci_poll(&x);
++    hv_xhci_midi_status(&x,status); assert(!status[0] && x.slots[slot].dev==-1);
++    assert(address_device(&x,slot,0x1100,0)!=CC_SUCCESS);
++    hv_xhci_midi(&x,1,notes,2,0); hv_xhci_poll(&x);
++    assert((x.portsc[5]&PORT_CCS) && x.midi.count==2 && x.slots[slot].dev==-1);
++    reset(&x);
++    hv_xhci_midi_status(&x,status); assert(status[0]==1 && !status[1] && !x.midi.count);
++    puts("PASS USB MIDI enumeration, descriptor splits, guest reads, delivery, unplug and reset");
++    return 0;
++}
+--- /dev/null
++++ b/tests/usb_midi_probe.py
+@@ -0,0 +1,85 @@
++"""Run USB MIDI device tests against the xHCI functions without a guest or Apple SDK.
++
++Use a C compiler on PATH, or set CC to a compiler executable. MSVC requires its
++usual developer environment. The generated harness uses synthetic guest memory.
++"""
++from pathlib import Path
++import os
++import shutil
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++source = (root / 'devices/xhci.c').read_text(encoding='utf-8')
++header = (root / 'devices/xhci.h').read_text(encoding='utf-8')
++
++
++def function(start):
++    pos = source.index(start)
++    return source[pos:source.index('\n}', pos) + 3] + '\n'
++
++
++code = r'''
++#include <stdint.h>
++#include <string.h>
++#include <stdio.h>
++#include <assert.h>
++#include <stdlib.h>
++#undef assert
++#define assert(test) do { if (!(test)) { fprintf(stderr,"FAIL %d %s\n",__LINE__,#test); exit(17); } } while (0)
++#include "idream_midi.h"
++typedef struct { int log; } HvMachine;
++typedef int HvPciDev, pthread_mutex_t;
++typedef void (*hv_xhci_cam_cb)(int);
++#define pthread_mutex_init(mu,a) ((void)0)
++#define pthread_mutex_lock(mu) ((void)0)
++#define pthread_mutex_unlock(mu) ((void)0)
++#define __atomic_store_n(p,v,m) (*(p)=(v))
++#define __atomic_load_n(p,m) (*(p))
++#define __atomic_add_fetch(p,v,m) (*(p)+=(v))
++static HvMachine machine;
++static uint32_t guest[4096];
++static int xlog(void) { return 0; }
++static void *hv_phys_ptr(HvMachine *m,uint64_t pa,unsigned n) {
++    assert(m==&machine && pa>=0x1000 && pa<=0x5000 && n<=0x5000-pa);
++    return (uint8_t *)guest + (pa-0x1000);
++}
++static int hv_phys_read(HvMachine *m,uint64_t pa,void *to,unsigned n) {
++    memcpy(to,hv_phys_ptr(m,pa,n),n); return 0;
++}
++static void hv_phys_write(HvMachine *m,uint64_t pa,const void *v,unsigned n) {
++    memcpy(hv_phys_ptr(m,pa,n),v,n);
++}
++static void hv_machine_wake(HvMachine *m) { assert(m==&machine); }
++'''
++code += header[header.index('#define HV_XHCI_SLOTS'):header.index('} HvXhci;') + len('} HvXhci;')]
++code += source[source.index('/* TRB types.'):source.index('/* ---- the devices')]
++code += source[source.index('static const uint8_t kbd_report_desc'):source.index('static int xlog(')]
++code += '\nstatic void update_irq(HvXhci *x) { (void)x; }\n'
++code += 'static void load_segment(HvXhci *x,struct HvXhciIntr *i) { (void)x; (void)i; abort(); }\n'
++code += 'static uint64_t panel_counts[5];\n'
++for name in ('static void rd(', 'static void wr(', 'static uint32_t rd32(',
++             'static void event_to(', 'static void event(', 'static void port_event(',
++             'static void transfer_event(', 'static int ring_peek(', 'static void ring_advance(',
++             'static void midi_read_posted('):
++    code += function(name)
++code += source[source.index('static uint64_t out_ctx('):source.index('static void run_ep_in(')]
++for name in ('static int tp_build_report(HvXhci *x, uint8_t *out) {', 'static void run_ep_in(',
++             'static void init_ring_from_ctx(', 'static int address_device(',
++             'static int configure_endpoints(', 'static void reset(', 'unsigned hv_xhci_midi(',
++             'void hv_xhci_midi_status(', 'void hv_xhci_poll('):
++    code += function(name)
++code += (root / 'tests/test_usb_midi.c').read_text(encoding='utf-8')
++
++cc = os.environ.get('CC') or shutil.which('cc') or shutil.which('clang') or shutil.which('cl')
++if not cc:
++    raise SystemExit('Set CC to a C compiler executable.')
++with tempfile.TemporaryDirectory(prefix='usb-midi-') as tmp:
++    tmp = Path(tmp)
++    (tmp / 'probe.c').write_text(code, encoding='utf-8')
++    if Path(cc).stem.lower() == 'cl':
++        command = [cc, '/nologo', '/std:c11', '/utf-8', '/O2', '/I' + str(root / 'devices'), 'probe.c']
++    else:
++        command = [cc, '-std=c11', '-O2', '-I', str(root / 'devices'), 'probe.c', '-o', 'probe']
++    subprocess.run(command, cwd=tmp, check=True)
++    subprocess.run([str(tmp / ('probe.exe' if os.name == 'nt' else 'probe'))], cwd=tmp, check=True)
