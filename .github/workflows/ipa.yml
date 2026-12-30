@@ -41,7 +41,7 @@ jobs:
     env:
       HUSK: ${{ github.workspace }}/Husk
       IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
-      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-293-Touch.ipa
+      HENGE_IPA_OUT: ${{ github.workspace }}/out/iDream-0.0.4-294-Touch.ipa
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
@@ -137,6 +137,10 @@ jobs:
           git apply --whitespace=error ../Recipe/frame-gaps.patch
           grep -Fq 'static func presentationGaps(' ios/Henge/MotionPair.swift
           grep -Fq 'presented: { henge_vm_frame_stamp($0) }' ios/Henge/SessionView.swift
+          echo 'f8725d29e1c55f22a95ec57d7d32b6ab03de0a386ef439f344ce3fc8174c4164  ../Recipe/window-group.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/window-group.patch
+          grep -Fq 'hv_pvg_lite_complete_group(l, ready, 1 + count)' devices/pvg_metal.m
+          grep -Fq 'Group graphics interrupts' ios/Henge/SessionView.swift
           grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
           grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
           test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
@@ -250,6 +254,11 @@ jobs:
         working-directory: Henge
         run: |
           set -euo pipefail
+          python3 tests/window_probe.py "$RUNNER_TEMP/window-under-test.inc"
+          xcrun clang -std=c11 -Wall -Wextra -Werror -O2 -Idevices -I"$RUNNER_TEMP" tests/test_window_group.c -o "$RUNNER_TEMP/window"
+          "$RUNNER_TEMP/window"
+          xcrun clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Idevices -I"$RUNNER_TEMP" tests/test_window_group.c -o "$RUNNER_TEMP/window-checked"
+          "$RUNNER_TEMP/window-checked"
           python3 tests/test_matched_motion.py
           python3 tests/replay_stamps.py "$RUNNER_TEMP/swaps.c"
           clang -std=c11 -Wall -Werror -O2 "$RUNNER_TEMP/swaps.c" -o "$RUNNER_TEMP/swaps"
@@ -474,6 +483,17 @@ jobs:
           for label in ["Precise sleeps 500/s", "Precise 0.15 ms", "Regular 1.50 ms", "Timers 120/s", "Draw queue 0.10 ms"] {
               precondition(parks.contains(label),parks)
           }
+          var g0 = p0
+          var g1 = p1
+          g0.engine += [UInt64](repeating: 0, count: 8)
+          g1.engine += [320, 640, 100, 230000000, 60000000, 840000000, 1200, 7]
+          let gResult = g1.summary(since: g0)
+          for label in ["IRQ groups 32/s", "Signals saved 64/s", "100 · 12.0 draws per gap", "To first draw 2.30 ms", "Last to swap 0.60 ms", "Longest gap between draws 8.40 ms", "without draws 7", "Precise sleeps 500/s"] {
+              precondition(gResult.contains(label),gResult)
+          }
+          g0.engine[32] = 321
+          precondition(!g1.summary(since:g0).contains("IRQ groups"))
+          print("PASS 294 grouped IRQ statistics and slow window gaps")
           p0.engine[27] = 6000
           precondition(!p1.summary(since:p0).contains("Precise sleeps"))
           print("PASS 287 sleep statistics, mixed modes and reset")
@@ -826,9 +846,10 @@ jobs:
           find . -name '*.sh' -exec chmod +x {} +
           for plist in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
             /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 0.0.4' "$plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 293' "$plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 294' "$plist"
           done
           plutil -insert IDreamPerformancePatch -string "4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f" ios/Henge/Info.plist
+          plutil -insert IDreamWindowGroupPatch -string "f8725d29e1c55f22a95ec57d7d32b6ab03de0a386ef439f344ce3fc8174c4164" ios/Henge/Info.plist
           plutil -insert IDreamFrameGapsPatch -string "f61065e4c3fd91aa1cf6098e5d007937850d46a5ae73cb3b87220666aaa8669e" ios/Henge/Info.plist
           plutil -insert IDreamCounterPatch -string "9bed73b4d8c4ff72ba87770a65903f0fdda7b9d25eda6e9b12329e375a9a187d" ios/Henge/Info.plist
           plutil -insert IDreamForwardPatch -string "a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36" ios/Henge/Info.plist
@@ -913,6 +934,10 @@ jobs:
           git apply --whitespace=error ../Recipe/frame-gaps.patch
           grep -Fq 'static func presentationGaps(' ios/Henge/MotionPair.swift
           grep -Fq 'presented: { henge_vm_frame_stamp($0) }' ios/Henge/SessionView.swift
+          echo 'f8725d29e1c55f22a95ec57d7d32b6ab03de0a386ef439f344ce3fc8174c4164  ../Recipe/window-group.patch' | shasum -a 256 -c -
+          git apply --whitespace=error ../Recipe/window-group.patch
+          grep -Fq 'hv_pvg_lite_complete_group(l, ready, 1 + count)' devices/pvg_metal.m
+          grep -Fq 'Group graphics interrupts' ios/Henge/SessionView.swift
           grep -Fq 'if (is_stolen(rt)) put(e, STR_X(r, 28, slot_of(rt)))' core/translate.c
           grep -Fq 'remaining > UINT64_MAX - now' devices/timer.c
           test "$(grep -Fc 'id strong[count ? count : 1];' devices/pvg_metal.m)" = 7
@@ -1324,11 +1349,12 @@ jobs:
           ditto -x -k "$HENGE_IPA_OUT" "$RUNNER_TEMP/review"
           APP="$RUNNER_TEMP/review/Payload/Henge.app"
           test "$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")" = com.henge.app
-          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 293
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = 294
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = 0.0.4
           test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphoneos
           test "$(plutil -extract IDreamPerformancePatch raw "$APP/Info.plist")" = 4bc9df8a49b9d6ea60e3f29d66610ca049712cc6cadd6794871b8ca5f2d2309f
-          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 293
+          test "$(plutil -extract CFBundleVersion raw "$APP/PlugIns/HengeJITHelper.appex/Info.plist")" = 294
+          test "$(plutil -extract IDreamWindowGroupPatch raw "$APP/Info.plist")" = f8725d29e1c55f22a95ec57d7d32b6ab03de0a386ef439f344ce3fc8174c4164
           test "$(plutil -extract IDreamFrameGapsPatch raw "$APP/Info.plist")" = f61065e4c3fd91aa1cf6098e5d007937850d46a5ae73cb3b87220666aaa8669e
           test "$(plutil -extract IDreamCounterPatch raw "$APP/Info.plist")" = 9bed73b4d8c4ff72ba87770a65903f0fdda7b9d25eda6e9b12329e375a9a187d
           test "$(plutil -extract IDreamForwardPatch raw "$APP/Info.plist")" = a92ea4f8a60fc153c4ee2e3d5d238128b974dcff383352763ab0ed5d552b8d36
@@ -1341,7 +1367,7 @@ jobs:
           test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$APP/Info.plist")" = true
           xcrun otool -L "$APP/Henge" > "$RUNNER_TEMP/linked-libraries"
           grep -Fq 'CoreMIDI.framework/CoreMIDI' "$RUNNER_TEMP/linked-libraries"
-          echo "PASS 293 device package, CoreMIDI, monitor scene and source identity"
+          echo "PASS 294 device package, CoreMIDI, monitor scene and source identity"
           test "$(plutil -extract IDreamGraphicsPatch raw "$APP/Info.plist")" = 7335d6219b9572cc5abd6afbb97c846724c654e1e8c0871d606fc1721fc060b1
           test "$(plutil -extract IDreamDiskTest raw "$APP/Info.plist")" = flush-order-v1
           test "$(plutil -extract IDreamInputTest raw "$APP/Info.plist")" = touch-v1

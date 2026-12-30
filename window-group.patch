@@ -1,0 +1,563 @@
+--- /dev/null
++++ b/devices/idream_window.h
+@@ -0,0 +1,57 @@
++/* Modified 2026-12-30. Aggregate host submission times only.
++   Partial intervals and samples separated by a pause are discarded. */
++#ifndef IDREAM_WINDOW_H
++#define IDREAM_WINDOW_H
++#include <stdint.h>
++
++typedef struct {
++    uint64_t totals[8];
++    /* The serial replay worker alone owns the interval below. */
++    uint64_t epoch, start, first, previous, widest, draws;
++} IDWindowStats;
++
++static inline void id_window_add(IDWindowStats *w, unsigned i, uint64_t value) {
++    __atomic_fetch_add(&w->totals[i], value, __ATOMIC_RELAXED);
++}
++static inline void id_window_group(IDWindowStats *w, unsigned count) {
++    id_window_add(w, 0, 1);
++    id_window_add(w, 1, count - 1);
++}
++static inline void id_window_read(const IDWindowStats *w, uint64_t out[8]) {
++    for (unsigned i=0; i<8; ++i) out[i] = __atomic_load_n(&w->totals[i], __ATOMIC_RELAXED);
++}
++
++/* Timing is taken at guest submission, before the host queue. Draw here
++   means a guest graphics exec, which can also serve another Mac process.
++   A gap in submissions is not a measurement of GPU idle time. */
++static inline void id_window_command(IDWindowStats *w, uint64_t epoch, uint64_t t, int swap) {
++    if (!epoch || t < epoch) return;
++    if (epoch != w->epoch || t < w->previous) {
++        w->epoch = epoch;
++        w->start = w->previous = w->first = w->draws = w->widest = 0;
++    }
++    if (w->start) {
++        uint64_t gap = t - w->previous;
++        if (!swap) {
++            if (w->first && gap > w->widest) w->widest = gap;
++            if (!w->first) w->first = t;
++            ++w->draws;
++        } else if (t - w->start >= 12500000 && t - w->start <= 100000000) {
++            if (w->draws) {
++                id_window_add(w, 2, 1);
++                id_window_add(w, 3, w->first - w->start);
++                id_window_add(w, 4, t - w->previous);
++                id_window_add(w, 5, w->widest);
++                id_window_add(w, 6, w->draws);
++            } else {
++                id_window_add(w, 7, 1);
++            }
++        }
++    }
++    if (swap) {
++        w->start = t;
++        w->first = w->draws = w->widest = 0;
++    }
++    w->previous = t;
++}
++#endif
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -36,6 +36,7 @@
+ #include <os/lock.h>
+ #include <stdatomic.h>
+ #include "pvg_lite.h"
++#include "idream_window.h"
+ #include <mach/mach_time.h>
+ #include <time.h>
+
+@@ -95,6 +96,7 @@
+     int metal_tried;
+     /* Host-only cumulative counters. The serialized PVG state is separate. */
+     uint64_t probe_since, probe[18], first_pending_ns;
++    IDWindowStats window;
+     IDSwapReturns returns;
+     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
+ };
+@@ -112,7 +114,10 @@
+
+ static uint32_t *guest32(HvPvgLite *p, uint64_t pa) { return hv_phys_ptr(p->m, pa, 4); }
+
+-static uint32_t reg(HvPvgLite *p, uint32_t off) { return p->regs[(off - 0x1000) / 4]; }
++static uint32_t reg(HvPvgLite *p, uint32_t off) {
++    /* The completion thread also reads the channel stamp page. */
++    return __atomic_load_n(&p->regs[(off - 0x1000) / 4], __ATOMIC_RELAXED);
++}
+
+ static void do_root(HvPvgLite *p) {
+     uint64_t buf = (uint64_t)reg(p, 0x1030) << 14;
+@@ -504,26 +509,50 @@
+     return p ? id_read_returns(&p->returns,out,capacity) : 0;
+ }
+
+-/* Publish the completed stamp and signal the interrupt immediately. */
+-void hv_pvg_lite_complete(HvPvgLite *p, uint32_t ch, uint32_t stamp) {
++void hv_pvg_probe_drawing(HvPvgLite *p, uint64_t when, int swap) {
++    id_window_command(&p->window, __atomic_load_n(&p->probe_since, __ATOMIC_RELAXED), when, swap);
++}
++void hv_pvg_probe_windows(HvPvgLite *p, uint64_t out[8]) {
++    id_window_read(&p->window, out);
++}
++
++/* Only combine work already released by the SAME Metal callback. Store
++   every stamp in order, including successive stamps for one channel.
++   A status read racing with the OR sees either the entire mask or none
++   of it. Pend unconditionally, even if an older status was outstanding. */
++void hv_pvg_lite_complete_group(HvPvgLite *p, const IDStamp *ready, unsigned count) {
++    if (!count || count > ID_FENCE_LIMIT + 1) return;
+     uint64_t buf = (uint64_t)reg(p, 0x1030) << 14;
+-    uint32_t *s = buf ? guest32(p, buf + 4 * ch) : NULL;
+-    if (s) __atomic_store_n(s, stamp, __ATOMIC_RELEASE);
++    uint32_t mask = 0;
++    for (unsigned i=0; i<count; ++i) {
++        uint32_t ch = ready[i].channel;
++        if (ch >= MAX_CHANNELS) continue;
++        uint32_t *s = buf ? guest32(p, buf + 4 * ch) : NULL;
++        if (s) __atomic_store_n(s, ready[i].stamp, __ATOMIC_RELEASE);
++        mask |= 1u << ch;
++    }
++    if (!mask) return;
+     /* The interrupt now, from this thread: the GIC wakes the CPU it goes to. Left for
+        CPU 0's next poll this could wait for its timer, up to 10 ms if it is idle, and
+        the guest waits for this between the many batches of work in a frame. */
+     uint64_t irq_start = hv_pvg_probe_start(p);
+     if (irq_start) {
++        if (count > 1) id_window_group(&p->window, count);
+         /* Approximate first outstanding completion to next nonempty guest
+            status read. Multiple stamps can share one acknowledgement. */
+         uint64_t empty = 0;
+         __atomic_compare_exchange_n(&p->first_pending_ns, &empty, irq_start, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+     }
+-    __atomic_fetch_or(&p->status, 1u << ch, __ATOMIC_ACQ_REL);
++    __atomic_fetch_or(&p->status, mask, __ATOMIC_ACQ_REL);
+     hv_gicv3_pend(p->gic, p->gfx_irq);
+     if (p->m->ncpus == 1) hv_machine_wake(p->m);
+     if (irq_start) probe_span(p, irq_start, 4);
++}
++
++void hv_pvg_lite_complete(HvPvgLite *p, uint32_t ch, uint32_t stamp) {
++    const IDStamp one = {ch, stamp, 0};
++    hv_pvg_lite_complete_group(p, &one, 1);
+ }
+
+ void hv_pvg_lite_set_layer(HvPvgLite *p, void *layer) {
+@@ -905,7 +934,8 @@
+ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+     HvPvgLite *p = opaque;
+     (void)size;
+-    if (off >= 0x1000 && off < 0x2000) p->regs[(off - 0x1000) / 4] = (uint32_t)v;
++    if (off >= 0x1000 && off < 0x2000)
++        __atomic_store_n(&p->regs[(off - 0x1000) / 4], (uint32_t)v, __ATOMIC_RELAXED);
+     /* Doorbells are answered here, on the CPU that rang: no waiting for CPU 0 to come by. */
+     if (off == 0x1008) {
+         do_root(p);
+--- a/devices/pvg_lite.h
++++ b/devices/pvg_lite.h
+@@ -6,6 +6,7 @@
+
+ #include "gicv3.h"
+ #include "idream_returns.h"
++#include "idream_fence.h"
+
+ /* HengeVM's own graphics device, for hosts without
+    ParavirtualizedGraphics.framework (iOS). It speaks the protocol of Apple's
+@@ -41,6 +42,7 @@
+ void hv_pvg_metal_cursor_moved(HvPvgMetal *m);
+ void hv_pvg_metal_set_cursor_style(HvPvgMetal *m, int scale, int sharp);
+ void hv_pvg_metal_share_waits(int on);
++void hv_pvg_metal_group_irqs(int on);
+ void hv_pvg_lite_set_cursor_style(HvPvgLite *p, int scale, int sharp);
+ /* Frames go to this CAMetalLayer from now on, drawn by the GPU. Any thread. */
+ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer);
+@@ -74,6 +76,9 @@
+ void hv_pvg_probe_return(HvPvgLite *p,uint64_t start,unsigned path);
+ int hv_pvg_probe_screen(HvPvgLite *p,uint64_t *out,int capacity);
+ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
++void hv_pvg_lite_complete_group(HvPvgLite *p, const IDStamp *ready, unsigned count);
++void hv_pvg_probe_drawing(HvPvgLite *p, uint64_t when, int swap);
++void hv_pvg_probe_windows(HvPvgLite *p, uint64_t out[8]);
+
+ /* Whether the file HV_PVG_TRACE_FILE names exists (tracing asked for while the guest runs): looked at no more than
+    every 100 ms, as it was asked for every command (thousands a second, ~0.5% of busy time on the phone). */
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -151,6 +151,9 @@
+ #include "idream_fence.h"
+ static _Atomic int share_waits=1;
+ void hv_pvg_metal_share_waits(int on) { atomic_store(&share_waits,!!on); }
++/* Opted in by the iPad session. Other clients keep individual interrupts. */
++static _Atomic int group_irqs=0;
++void hv_pvg_metal_group_irqs(int on) { atomic_store(&group_irqs,!!on); }
+ #include "pvg_page_runs.h"
+ #include "pvg_command_copy.h"
+ #define HV_PVG_DEFINE_OBJECT_TABLE
+@@ -2464,15 +2467,27 @@
+         uint64_t copying = readback.count ? hv_pvg_probe_start(l) : 0;
+         for (NSArray *pair in readback) readback_iosurface(pair[0], [pair[1] unsignedLongLongValue]);
+         if (copying) hv_pvg_probe_copy(l, copying);
+-        if (complete) hv_pvg_lite_complete(l, ch, stamp);
+-        if (complete && primaryStart) hv_pvg_probe_return(l,primaryStart,ID_RETURN_FENCE);
++        /* Close only the lane for this completed buffer, after readbacks.
++           No timer, cross-buffer accumulation or additional GPU wait.
++           A late join must use the existing fallback after the lane closes. */
++        int grouped = complete && batch && atomic_load_explicit(&group_irqs,memory_order_relaxed);
++        if (complete && !grouped) {
++            hv_pvg_lite_complete(l, ch, stamp);
++            if (primaryStart) hv_pvg_probe_return(l,primaryStart,ID_RETURN_FENCE);
++        }
+         if (batch) {
+-            IDStamp following[ID_FENCE_LIMIT];
++            IDStamp ready[1 + ID_FENCE_LIMIT];
++            IDStamp *following = ready + 1;
+             os_unfair_lock_lock(&self->completion_lock);
+             unsigned count=id_fence_close(&self->stamps,batch,following);
+             os_unfair_lock_unlock(&self->completion_lock);
++            if (grouped) {
++                ready[0] = (IDStamp){ch,stamp,primaryStart};
++                hv_pvg_lite_complete_group(l, ready, 1 + count);
++                if (primaryStart) hv_pvg_probe_return(l,primaryStart,ID_RETURN_FENCE);
++            }
+             for (unsigned i=0;i<count;i++) {
+-                hv_pvg_lite_complete(l,following[i].channel,following[i].stamp);
++                if (!grouped) hv_pvg_lite_complete(l,following[i].channel,following[i].stamp);
+                 if (following[i].primary_start)
+                     hv_pvg_probe_return(l,following[i].primary_start,ID_RETURN_SHARED);
+             }
+@@ -3307,6 +3322,8 @@
+             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
++            if (posted && n >= 12) hv_pvg_probe_drawing(lite, posted, 0);
++            if (swapStart && n >= 16 && args[0]==0) hv_pvg_probe_drawing(lite, swapStart, 1);
+             if (submitted && n >= 16 && args[0]==0) {
+                 double queued = now_seconds() - submitted;
+                 if (queued > 0 && queued < 60)
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -102,7 +102,7 @@
+     var engine: [UInt64] = []
+
+     private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
+-        guard [5, 14, 15, 27, 32].contains(engine.count), start.engine.count == engine.count,
++        guard [5, 14, 15, 27, 32, 40].contains(engine.count), start.engine.count == engine.count,
+               engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
+         func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
+         func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
+@@ -120,6 +120,18 @@
+         if engine.count >= 15 { report += "\nShared completions \(rate(14))/s" }
+         report += "\nSync buffers \(rate(12))/s · Pending at return \(rate(13))/s"
+         report += String(format: "\nGraphics IRQ %d/s · %.2f ms/s", rate(9), Double(diff(10)) / dt / 1e6)
++        if engine.count == 40 {
++            report += "\nIRQ groups \(rate(32))/s · Signals saved \(rate(33))/s"
++            report += "\nStatus reads timed \(rate(24))/s"
++            let n = Double(diff(34))
++            if n > 0 {
++                func avg(_ i: Int) -> Double { Double(diff(i)) / n / 1e6 }
++                report += String(format: "\nSlow Mac gaps %.0f · %.1f draws per gap", n, Double(diff(38)) / n)
++                report += String(format: "\nTo first draw %.2f ms · Last to swap %.2f ms", avg(35), avg(36))
++                report += String(format: "\nLongest gap between draws %.2f ms avg", avg(37))
++            }
++            if diff(39) > 0 { report += "\nSlow gaps without draws \(diff(39))" }
++        }
+         if engine.count >= 27 {
+             func mean(_ slot: Int, _ units: Double = 1e6) -> String {
+                 guard diff(slot) > 0 else { return "—" }
+@@ -127,7 +139,7 @@
+             }
+             report += "\nTimer lateness \(mean(15, 24000)) · ≥0.5 ms \(rate(17))/s"
+             report += "\nFast exits for timers \(rate(18))/s · Timers \(rate(15))/s"
+-            if engine.count == 32 {
++            if engine.count >= 32 {
+                 report += "\nPrecise sleeps \(rate(27))/s"
+                 report += "\nSleep lateness · Precise \(mean(30, 24000)) · Regular \(mean(28, 24000))"
+             }
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -424,6 +424,7 @@
+    reset by machine initialization only. Counts are summed wall times
+    across workers, including any preemption, not thread CPU times. */
+ void henge_vm_share_waits(int on) { hv_pvg_metal_share_waits(on); }
++void henge_vm_group_irqs(int on) { hv_pvg_metal_group_irqs(on); }
+ void henge_vm_precise_timers(int on) { hv_vm_set_precise_timers(on); }
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable) {
+     if (!lock_running()) return 0;
+@@ -473,8 +474,9 @@
+             out[31] += __atomic_load_n(&p->late_precise_ticks, __ATOMIC_RELAXED);
+         }
+     }
+-    pthread_rwlock_unlock(&api_lock);
+-    return ok ? (extended ? (capacity >= 32 ? 32 : capacity >= 27 ? 27 : capacity >= 15 ? 15 : 14) : 5) : 0;
++    if (extended && capacity >= 40) hv_pvg_probe_windows(pvg, out + 32);
++    pthread_rwlock_unlock(&api_lock);
++    return ok ? (extended ? (capacity >= 40 ? 40 : capacity >= 32 ? 32 : capacity >= 27 ? 27 : capacity >= 15 ? 15 : 14) : 5) : 0;
+ }
+
+ /* Sample just twice during a measurement. Borrow only the existing CPU
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -126,6 +126,7 @@
+ int henge_vm_active_translation(void);
+ int henge_vm_vcpu_times(uint64_t *times, int capacity);
+ void henge_vm_share_waits(int on);
++void henge_vm_group_irqs(int on);
+ void henge_vm_precise_timers(int on);
+ int henge_vm_engine_times(uint64_t *out, int capacity, int enable);
+ int henge_vm_screen_times(uint64_t *out, int capacity);
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -67,6 +67,7 @@
+     @StateObject private var display = DisplayRouter(monitorMode: AccessoryKey.chosenMode)
+     @AppStorage(AccessoryKey.midi) private var midiEnabled = false
+     @AppStorage("henge.shareMetalWaits") private var shareWaits = true
++    @AppStorage("henge.groupGraphicsIRQs") private var groupGraphicsIRQs = true
+     @AppStorage("henge.deadlineAssist") private var deadlineAssist = true
+     @State private var error: String?
+     @State private var state: Int32 = 0
+@@ -409,6 +410,7 @@
+         .onAppear {
+             henge_vm_cursor_separate(separateCursor ? 1 : 0)
+             henge_vm_share_waits(shareWaits ? 1 : 0)
++            henge_vm_group_irqs(shareWaits && groupGraphicsIRQs ? 1 : 0)
+             GuestRefresh.setTimerAssist(deadlineAssist)
+             PointerLock.captureEnabled = lockMouse
+             UIApplication.shared.isIdleTimerDisabled = true
+@@ -868,7 +870,17 @@
+                         .font(.footnote).foregroundStyle(.secondary)
+                     Toggle("Share Metal completions", isOn: $shareWaits)
+                         .disabled(sampleAfter != nil || motionID != nil)
+-                        .onChange(of: shareWaits) { flag in henge_vm_share_waits(flag ? 1 : 0) }
++                        .onChange(of: shareWaits) { flag in
++                            henge_vm_share_waits(flag ? 1 : 0)
++                            henge_vm_group_irqs(flag && groupGraphicsIRQs ? 1 : 0)
++                        }
++                    if shareWaits {
++                        Toggle("Group graphics interrupts", isOn: $groupGraphicsIRQs)
++                            .disabled(sampleAfter != nil || motionID != nil)
++                            .onChange(of: groupGraphicsIRQs) { flag in henge_vm_group_irqs(flag && shareWaits ? 1 : 0) }
++                        Text("Notify the Mac once for commands that finish together. Turn off to compare with individual notifications.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
+                     Toggle("Separate Mac cursor", isOn: $separateCursor)
+                         .disabled(sampleAfter != nil || motionID != nil)
+                     Button(sampleAfter == nil ? "Measure 10 seconds" : "Cancel measurement") {
+@@ -1435,7 +1447,7 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
+-                    var engine = [UInt64](repeating: 0, count: 32)
++                    var engine = [UInt64](repeating: 0, count: 40)
+                     let begin: Int32 = sampleStart == nil ? 1 : 0
+                     let valid = engine.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
+@@ -1450,6 +1462,7 @@
+                     if let first = sampleStart {
+                         sampleReport = snap.summary(since: first, readStamp: { henge_vm_frame_stamp($0) },
+                                                     readSwapStamp: { henge_vm_swap_stamp($0) })
++                        sampleReport += shareWaits && groupGraphicsIRQs ? "\nGraphics interrupts · Grouped" : "\nGraphics interrupts · Individual"
+                         sampleReport += PanelPacing.finish(sampled)
+                         let last = screenReceipt()
+                         sampleReport += "\n" + last.offer
+--- /dev/null
++++ b/tests/test_window_group.c
+@@ -0,0 +1,175 @@
++/* Replay ordered, already complete calls with real atomics and a stub interrupt
++   controller. Exercise racing status reads in addition to sequential equivalence. */
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdatomic.h>
++#include <string.h>
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <pthread.h>
++#endif
++#include "idream_fence.h"
++#include "idream_window.h"
++enum { MAX_CHANNELS=16, ID_RETURN_FENCE=1, ID_RETURN_SHARED=2 };
++typedef struct { int ncpus; unsigned wakes; } Machine;
++typedef struct {
++    uint32_t status, page, slots[MAX_CHANNELS], gfx_irq, signals, gic, timing;
++    uint64_t first_pending_ns, span, receipts, types;
++    IDWindowStats window;
++    Machine *m;
++} HvPvgLite;
++typedef struct { IDFenceBook stamps; int completion_lock; } Host;
++static _Atomic int group_irqs;
++static uint32_t reg(HvPvgLite *p,unsigned off) { assert(off==0x1030); return p->page; }
++static uint32_t *guest32(HvPvgLite *p,uint64_t pa) {
++    assert(pa>=16384 && pa<16448); return &p->slots[(pa-16384)/4];
++}
++static void hv_machine_wake(Machine *m) { ++m->wakes; }
++static void hv_gicv3_pend(unsigned gic,unsigned irq) { assert(irq==49); (void)gic; }
++static uint64_t hv_pvg_probe_start(HvPvgLite *p) { return p->timing; }
++static void probe_span(HvPvgLite *p,uint64_t start,int slot) {
++    assert(slot==4 && start==1); ++p->span;
++}
++static void hv_pvg_probe_return(HvPvgLite *p,uint64_t t,unsigned path) {
++    assert(t && path<=2); p->receipts+=t; p->types+=path;
++}
++static void os_unfair_lock_lock(int *lock) { assert(!*lock); *lock=1; }
++static void os_unfair_lock_unlock(int *lock) { assert(*lock); *lock=0; }
++#include "window-under-test.inc"
++
++static uint32_t rng=1093;
++static uint32_t next_value(void) {
++    rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rng;
++}
++static void compare(void) {
++    Host host={0};
++    Machine m[2]={{1,0},{1,0}};
++    HvPvgLite p[2]={{0}};
++    uint32_t expected[MAX_CHANNELS]={0};
++    uint64_t expectedGroups=0, saved=0, total=0;
++    for (int j=0;j<2;j++) {
++        p[j].m=&m[j]; p[j].page=p[j].timing=1; p[j].gfx_irq=49;
++    }
++    for (unsigned run=0;run<100000;run++) {
++        unsigned n=run%(ID_FENCE_LIMIT+1);
++        if (run%3) n=run%3-1;
++        int bound=run%41!=0, complete=run%37!=0;
++        if (!bound) { complete=1; n=0; }
++        IDStamp s[ID_FENCE_LIMIT+1];
++        unsigned mask=0;
++        uint64_t sum=0, paths=0;
++        for (unsigned i=0;i<=n;i++) {
++            uint32_t c=run%4?1+next_value()%15:4;
++            s[i]=(IDStamp){c,run%9?next_value():UINT32_MAX-i,(i%3)?0:10000000000ULL+i};
++            if (i || complete) {
++                expected[c]=s[i].stamp;
++                mask|=1u<<c;
++                sum+=s[i].primary_start;
++                if (s[i].primary_start) paths+=i?ID_RETURN_SHARED:ID_RETURN_FENCE;
++            }
++        }
++        for (unsigned j=0;j<2;j++) {
++            group_irqs=(int)j;
++            IDFenceLane *b=bound?id_fence_open(&host.stamps,2,4):NULL;
++            if (bound) assert(b);
++            for (unsigned i=1;i<=n;i++)
++                assert(id_fence_share(&host.stamps,2,4,s[i].channel,s[i].stamp,s[i].primary_start));
++            if (n==ID_FENCE_LIMIT) assert(!id_fence_share(&host.stamps,2,4,1,2,3));
++            unsigned pending=1u<<(run%16);
++            p[j].status=pending;
++            p[j].receipts=p[j].types=0;
++            release_ready(&p[j],&host,b,s[0].channel,s[0].stamp,s[0].primary_start,complete);
++            assert(!host.completion_lock && !host.stamps.tail);
++            assert(!id_fence_share(&host.stamps,2,4,1,2,3));
++            assert(p[j].status==(mask|pending));
++            assert(!memcmp(expected,p[j].slots,sizeof expected));
++            assert(p[j].receipts==sum && p[j].types==paths);
++        }
++        total+=complete+n;
++        if (complete && n) { ++expectedGroups; saved+=n; }
++    }
++    uint64_t stats[8];
++    id_window_read(&p[1].window,stats);
++    assert(stats[0]==expectedGroups && stats[1]==saved && !p[0].window.totals[0]);
++    assert(p[0].span==total && p[1].span==total-saved);
++    assert(m[0].wakes==total && m[1].wakes==total-saved);
++    printf("PASS 294 completion equivalence, 100000 trials, %llu stamps, %llu vs %llu signals\n",
++        (unsigned long long)total,(unsigned long long)p[0].span,(unsigned long long)p[1].span);
++}
++static void intervals(void) {
++    IDWindowStats w={0};
++    uint64_t out[8];
++    id_window_command(&w,0,100,1);
++    id_window_command(&w,10,9,1);
++    id_window_command(&w,10,100,0);
++    id_window_command(&w,10,200,1);
++    id_window_command(&w,10,1000200,0);
++    id_window_command(&w,10,9000200,0);
++    id_window_command(&w,10,10000200,0);
++    id_window_command(&w,10,16000200,1);
++    id_window_command(&w,10,24000200,1);
++    id_window_command(&w,10,36500200,1);
++    id_window_command(&w,10,136500201,1);
++    id_window_command(&w,200000000,220000000,1);
++    id_window_command(&w,200000000,210000000,0);
++    id_window_command(&w,200000000,240000000,1);
++    id_window_read(&w,out);
++    assert(out[2]==1 && out[3]==1000000 && out[4]==6000000);
++    assert(out[5]==8000000 && out[6]==3 && out[7]==1);
++    puts("PASS 294 submission gaps, pause, epoch, no draw, stale clock");
++}
++static Machine shared_m={8,0};
++static HvPvgLite shared;
++static _Atomic int finished;
++#ifdef _WIN32
++static DWORD WINAPI producer(LPVOID unused)
++#else
++static void *producer(void *unused)
++#endif
++{
++    (void)unused;
++    for (unsigned i=1;i<=500000;i++) {
++        IDStamp batch[]={{1,i,0},{2,i,0},{3,i,0}};
++        hv_pvg_lite_complete_group(&shared,batch,3);
++    }
++    atomic_store(&finished,1);
++    return 0;
++}
++static void stress(void) {
++    shared.m=&shared_m; shared.gfx_irq=49; shared.page=1;
++#ifdef _WIN32
++    HANDLE thread=CreateThread(NULL,0,producer,NULL,0,NULL);
++    assert(thread);
++#else
++    pthread_t thread;
++    assert(!pthread_create(&thread,NULL,producer,NULL));
++#endif
++    unsigned previous=0,reads=0;
++    for (;;) {
++        int done=atomic_load(&finished);
++        uint32_t mask=__atomic_exchange_n(&shared.status,0,__ATOMIC_ACQ_REL);
++        assert(mask==0 || mask==14);
++        if (mask) {
++            unsigned v=__atomic_load_n(&shared.slots[3],__ATOMIC_ACQUIRE);
++            assert(v>=previous && v>0 && v<=500000);
++            assert(__atomic_load_n(&shared.slots[1],__ATOMIC_ACQUIRE)>=v);
++            assert(__atomic_load_n(&shared.slots[2],__ATOMIC_ACQUIRE)>=v);
++            previous=v; ++reads;
++        }
++        if (done) break;
++    }
++#ifdef _WIN32
++    assert(WaitForSingleObject(thread,30000)==WAIT_OBJECT_0);
++    CloseHandle(thread);
++#else
++    assert(!pthread_join(thread,NULL));
++#endif
++    assert(previous==500000 && !shared_m.wakes && !shared.status);
++    printf("PASS 294 racing status reads, 1500000 stamps, %u nonempty reads\n",reads);
++}
++int main(void) { compare(); intervals(); stress(); return 0; }
+--- /dev/null
++++ b/tests/window_probe.py
+@@ -0,0 +1,20 @@
++"""Compile the production group callback and IRQ publication in a small test VM."""
++from pathlib import Path
++import sys
++s=Path('devices/pvg_lite.c').read_text()
++m=Path('devices/pvg_metal.m').read_text()
++first=s.index('void hv_pvg_lite_complete_group(')
++stop=s.index('\n}',s.index('void hv_pvg_lite_complete(',first))+2
++cb=m.index('        int grouped = complete && batch')
++start=m.index('        for (NSArray *pair in readback)')
++assert start < cb < m.index('        atomic_fetch_sub(&self->inflight')
++body=m[cb:m.index('        atomic_fetch_sub(&self->inflight',cb)]
++assert body.index('os_unfair_lock_unlock')<body.index('hv_pvg_lite_complete_group')
++assert m.count('hv_pvg_lite_complete_group(')==1
++assert 'if (posted && n >= 12) hv_pvg_probe_drawing' in m
++assert 'if (swapStart && n >= 16 && args[0]==0) hv_pvg_probe_drawing' in m
++assert 'if (extended && capacity >= 40) hv_pvg_probe_windows' in Path('ios/Henge/Native/henge-vm.c').read_text()
++Path(sys.argv[1]).write_text(s[first:stop]+'''
++static void release_ready(HvPvgLite *l, Host *self, IDFenceLane *batch,
++                          uint32_t ch, uint32_t stamp, uint64_t primaryStart, int complete) {
++'''+body+'}\n')
