@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/tests/probe.sh
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,125 @@
 +#!/bin/sh
 +# Guest-only timing of one temporary AppKit window. No capture or external input.
 +PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -8,6 +8,9 @@
 +if [ "$(uname -s)" != Darwin ]; then echo "Run inside the Mac in iDream."; exit 2; fi
 +echo "Leave the blue window alone for about 25 seconds. No Details button needed."
 +osascript -l JavaScript 2>/dev/null <<'SCRIPT' | awk '
++$1=="CHECK" && NF==4 && $2~/^[a-z]+$/ && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ {
++    printf "Stopped at %s in pass %d after %d callbacks.\n",$2,$3,$4
++}
 +$1=="D" && NF==7 && $2~/^[012]$/ && $3~/^[0-9]+$/ && $3>0 && $3<=1000 &&
 +$4~/^[0-9]+$/ && $4<=1000 && $5~/^[0-9]+\.[0-9]+$/ && $6~/^[0-9]+\.[0-9]+$/ &&
 +$7~/^[0-9]+$/ && $7<=100 && $5<=5000 && $6<=5000 && !seen[$2]++ {
@@ -27,22 +30,26 @@
 +ObjC.import('QuartzCore')
 +var panel, bounds, win=null, link=null, sink, timer, loop, edge, dist, y
 +var broken=false, last=-1, current=0, start=0, result='NONE'
++var stage='start', attempt=0, callbacks=0
++function clock(){return Number($.CACurrentMediaTime())}
 +var samples=[[],[],[]], pass
 +function tick(t) {
++    callbacks++
 +    if (broken || !isFinite(t) || t<=0 || pass.length>5000) { broken=true;return }
 +    if (!start) start=t
 +    var elapsed=t-start
 +    var x=Math.round(edge+dist*(1-Math.abs(1-((elapsed%3.2)/1.6))))
 +    var changed=current!==0 && x!==last
 +    var where=$.NSMakePoint(x,y)
-+    var a=Number(timer.systemUptime)
++    var a=clock()
 +    if(changed)win.setFrameOrigin(where)
-+    var b=Number(timer.systemUptime)
++    var b=clock()
 +    if(!isFinite(a) || !isFinite(b) || b<a || b-a>4) {broken=true;return}
 +    last=x
 +    if(elapsed>=0.65 && elapsed<3.85)pass.push([t,changed,(b-a)*1000])
 +}
 +function run(which) {
++    attempt++;callbacks=0;stage='window'
 +    current=which; last=-1;start=0;pass=[]
 +    var w=Math.floor(bounds.size.width*(which===1?0.27:0.54))
 +    var h=Math.floor(bounds.size.height*(which===1?0.24:0.48))
@@ -57,6 +64,7 @@
 +    win.backgroundColor=$.NSColor.systemBlueColor
 +    win.orderFrontRegardless
 +    try {
++        stage='displaylink'
 +        link=panel.displayLinkWithTargetSelector(sink,'tick:')
 +        link.addToRunLoopForMode(loop,$.NSDefaultRunLoopMode)
 +        loop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(4.05))
@@ -66,10 +74,12 @@
 +        win.orderOut(null)
 +        win=null
 +    }
++    stage=broken?'timing':'coverage'
 +    if(broken || pass.length<30 || pass[pass.length-1][0]-pass[0][0]<2.85)throw Error()
 +    samples[which].push(pass)
 +}
 +function report(which) {
++    stage='continuity'
 +    var span=0, gaps=0, moves=0, late=0, cost=[]
 +    if(samples[which].length!==2)throw Error()
 +    for(var j=0;j<2;j++){
@@ -86,17 +96,20 @@
 +        }
 +    }
 +    cost.sort(function(a,b){return a-b})
-+    if(cost.length<30 || !(span>0) || cost[cost.length-1]<=0)throw Error()
++    stage='resolution'
++    if(cost.length<30 || !(span>0) || (which && cost[cost.length-1]<=0))throw Error()
 +    function pct(v){return cost[Math.ceil(cost.length*v)-1].toFixed(2)}
 +    return ['D',which,Math.round(gaps/span),Math.round(moves/span),
 +            pct(0.50),pct(0.95),Math.round(100*late/cost.length)].join(' ')
 +}
 +try {
 +    var app=$.NSApplication.sharedApplication
++    stage='screen'
 +    panel=$.NSScreen.screens.objectAtIndex(0)
 +    bounds=panel.visibleFrame
 +    if(!(bounds.size.width>=600 && bounds.size.height>=420))throw Error()
-+    timer=$.NSProcessInfo.processInfo
++    stage='clock'
++    if(!(clock()>0))throw Error()
 +    loop=$.NSRunLoop.currentRunLoop
 +    ObjC.registerSubclass({name:'DreamDragTimingProbe',
 +        methods:{'tick:':{types:['void',['id']],implementation:function(sender){
@@ -106,7 +119,7 @@
 +    var order=[0,1,2,2,1,0]
 +    for(var k=0;k<order.length;k++)run(order[k])
 +    result=[report(0),report(1),report(2)].join('\n')
-+} catch(ignored){ result='NONE' }
++} catch(ignored){ result=['CHECK',stage,attempt,callbacks].join(' ') }
 +finally {
 +    try { if(link)link.invalidate } catch(ignored){result='NONE'}
 +    try { if(win)win.orderOut(null) } catch(ignored){result='NONE'}

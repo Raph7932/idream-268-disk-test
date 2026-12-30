@@ -2077,9 +2077,9 @@ jobs:
         working-directory: Henge
         run: |
           set -euo pipefail
-          echo '77a58935a020971d8fb5916fbab7e6a4e67863854ef89edac2b67bd0f2a6869c  ../Recipe/window-exercise.patch' | shasum -a 256 -c -
+          echo 'f6dbd5db5a24aea3258eaf46b492ff60a1595b13e6fea171ae2cb911c50d104b  ../Recipe/window-exercise.patch' | shasum -a 256 -c -
           git apply --whitespace=error ../Recipe/window-exercise.patch
-          echo 'c18fad24935daffdb3d43677923c1bc87420c195e17dced6507d4f8ec1749cbb  tests/probe.sh' | shasum -a 256 -c -
+          echo '746e7297267438646d760502ffeb743c1a62e4b4a09a881f6166f4b74b685283  tests/probe.sh' | shasum -a 256 -c -
           sh -n tests/probe.sh
           sh tests/probe.sh | tee "$RUNNER_TEMP/appkit-test"
           grep -q '^Still ' "$RUNNER_TEMP/appkit-test"
