@@ -1,0 +1,862 @@
+--- a/core/translate.c
++++ b/core/translate.c
+@@ -1,3 +1,4 @@
++/* Modified 2027-01-01. Match scratch assignments to live write-through copies. */
+ /* Modified 2026-12-30. Guest clock deadline hint. */
+ /* Modified 2026-12-30. Resolve safe short forward branches at emission. */
+ /* Modified 2026-12-30. Preserve guest x15 and EL0 timer permissions. */
+@@ -726,10 +727,30 @@
+         if (k == n) {
+             guest_of[n] = stolen[f];
+             scratch_of[n] = !keep_a && is_free(stolen[f]) ? stolen[f] : pick(&used);
+-            regs[n] = scratch_of[n];
+             n++;
+         }
+     }
++    /* ADR, previous arithmetic and checked loads can leave a valid copy
++       in a different scratch than the default assignment. Prefer it in
++       straight-line mode 9 code. Swap assignments, never register values.
++       Stay within the free scratch set, excluding an active address in
++       x6. Borrowed registers and all recovery paths keep the old plan. */
++    if (forward && hv_knob[HV_K_GROUPS] == HV_GROUPS_REUSE_STARTUP &&
++        n <= 3 - keep_a && (e->copy_guest[6] | e->copy_guest[7] | e->copy_guest[15])) {
++        for (int k = 0; k < n; ++k) {
++            int old = scratch_of[k];
++            if (e->copy_guest[old] == guest_of[k] + 1) continue;
++            for (int j = keep_a; j < 3; ++j) {
++                int r = candidates[j];
++                if (e->copy_guest[r] != guest_of[k] + 1) continue;
++                for (int i = 0; i < n; ++i)
++                    if (scratch_of[i] == r) scratch_of[i] = old;
++                scratch_of[k] = r;
++                break;
++            }
++        }
++    }
++    for (int k = 0; k < n; ++k) regs[k] = scratch_of[k];
+     spill(e, regs, n);
+     /* All copied forms only write Rd but for MOVK and BFM (BFI, BFXIL), so what is in Rd alone
+        needs no loading first. */
+--- /dev/null
++++ b/devices/idream_frame.h
+@@ -0,0 +1,64 @@
++/* Host-only. Correlate one primary swap's completion callback with
++   the next graphics submission. The Metal replay queue owns this state
++   except for the atomic ticket and UI-readable cumulative totals. */
++#ifndef IDREAM_FRAME_H
++#define IDREAM_FRAME_H
++#include "idream_window.h"
++#define ID_FRAME_DONE (UINT64_C(1) << 63)
++typedef struct {
++    uint64_t ticket, high_water, totals[8];
++    unsigned owner, first_cpu;
++} IDFrameStats;
++
++/* Every return path already carries the exact submission stamp. Use it
++   as the ticket only if strictly increasing across ALL measured epochs.
++   Exchanges retire previous requests, so concurrent, duplicate and stale
++   callbacks cannot satisfy another frame. Never wait on a GPU callback. */
++static inline int id_frame_return(IDFrameStats *s, uint64_t start, uint64_t end) {
++    if (!start || end < start || end >= ID_FRAME_DONE) return 0;
++    return __atomic_compare_exchange_n(&s->ticket, &start, ID_FRAME_DONE | end,
++                                       0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++}
++static inline void id_frame_add(IDFrameStats *s, int i, uint64_t v) {
++    __atomic_fetch_add(&s->totals[i],v,__ATOMIC_RELAXED);
++}
++static inline void id_frame_read(const IDFrameStats *s, uint64_t out[8]) {
++    for (int i=0;i<8;++i) out[i]=__atomic_load_n(&s->totals[i],__ATOMIC_RELAXED);
++}
++/* Feed the same events as the existing interval counter. CPU numbers
++   start at one here. Zero indicates that the sender was not a vCPU. */
++static inline void id_frame_event(IDFrameStats *s, IDWindowStats *w, uint64_t epoch,
++                                  uint64_t t, int swap, unsigned cpu) {
++    if (!epoch || t<epoch) return;
++    if (epoch!=w->epoch || t<w->previous) {
++        __atomic_store_n(&s->ticket,0,__ATOMIC_RELEASE);
++        s->owner=s->first_cpu=0;
++    }
++    if (swap) {
++        uint64_t token=(t>s->high_water && t<ID_FRAME_DONE) ? t : 0;
++        if (token) s->high_water=token;
++        uint64_t old=__atomic_exchange_n(&s->ticket,token,__ATOMIC_ACQ_REL);
++        if (epoch==w->epoch && t>=w->previous && w->start && w->first &&
++            t-w->start>=12500000 && t-w->start<=100000000) {
++            uint64_t end=old & ~ID_FRAME_DONE;
++            if ((old & ID_FRAME_DONE) && end>=w->start && end<=t) {
++                uint64_t after=end<w->first ? w->first-end : 0;
++                id_frame_add(s,0,1);
++                id_frame_add(s,1,w->first-w->start-after);
++                id_frame_add(s,2,after);
++                id_frame_add(s,3,after>8333333);
++                id_frame_add(s,4,end>w->first);
++            } else id_frame_add(s,5,1);
++            if (s->owner && s->first_cpu) {
++                id_frame_add(s,6,1);
++                id_frame_add(s,7,s->owner!=s->first_cpu);
++            }
++        }
++        s->owner=cpu;
++        s->first_cpu=0;
++    } else if (!w->first) {
++        s->first_cpu=cpu;
++    }
++    id_window_command(w,epoch,t,swap);
++}
++#endif
+--- a/devices/pvg_lite.c
++++ b/devices/pvg_lite.c
+@@ -36,7 +36,7 @@
+ #include <os/lock.h>
+ #include <stdatomic.h>
+ #include "pvg_lite.h"
+-#include "idream_window.h"
++#include "idream_frame.h"
+ #include <mach/mach_time.h>
+ #include <time.h>
+
+@@ -97,6 +97,7 @@
+     /* Host-only cumulative counters. The serialized PVG state is separate. */
+     uint64_t probe_since, probe[18], first_pending_ns;
+     IDWindowStats window;
++    IDFrameStats frame;
+     IDSwapReturns returns;
+     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
+ };
+@@ -504,13 +505,21 @@
+     uint64_t now=clock_gettime_nsec_np(CLOCK_MONOTONIC);
+     uint64_t since=__atomic_load_n(&p->probe_since,__ATOMIC_RELAXED);
+     id_record_return(&p->returns,since,start,now,path);
++    if (since && start>=since && path<ID_RETURN_PATHS) id_frame_return(&p->frame,start,now);
+ }
+ int hv_pvg_probe_screen(HvPvgLite *p,uint64_t *out,int capacity) {
+     return p ? id_read_returns(&p->returns,out,capacity) : 0;
+ }
+
+-void hv_pvg_probe_drawing(HvPvgLite *p, uint64_t when, int swap) {
+-    id_window_command(&p->window, __atomic_load_n(&p->probe_since, __ATOMIC_RELAXED), when, swap);
++unsigned hv_pvg_probe_cpu(HvPvgLite *p) {
++    return hv_self && hv_self->m==p->m ? (unsigned)hv_self->index+1 : 0;
++}
++void hv_pvg_probe_drawing(HvPvgLite *p, uint64_t when, int swap, unsigned cpu) {
++    uint64_t since=__atomic_load_n(&p->probe_since,__ATOMIC_RELAXED);
++    id_frame_event(&p->frame,&p->window,since,when,swap,cpu);
++}
++void hv_pvg_probe_frame(HvPvgLite *p, uint64_t out[8]) {
++    id_frame_read(&p->frame,out);
+ }
+ void hv_pvg_probe_windows(HvPvgLite *p, uint64_t out[8]) {
+     id_window_read(&p->window, out);
+--- a/devices/pvg_lite.h
++++ b/devices/pvg_lite.h
+@@ -77,7 +77,9 @@
+ int hv_pvg_probe_screen(HvPvgLite *p,uint64_t *out,int capacity);
+ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
+ void hv_pvg_lite_complete_group(HvPvgLite *p, const IDStamp *ready, unsigned count);
+-void hv_pvg_probe_drawing(HvPvgLite *p, uint64_t when, int swap);
++unsigned hv_pvg_probe_cpu(HvPvgLite *p);
++void hv_pvg_probe_drawing(HvPvgLite *p, uint64_t when, int swap, unsigned cpu);
++void hv_pvg_probe_frame(HvPvgLite *p, uint64_t out[8]);
+ void hv_pvg_probe_windows(HvPvgLite *p, uint64_t out[8]);
+
+ /* Whether the file HV_PVG_TRACE_FILE names exists (tracing asked for while the guest runs): looked at no more than
+--- a/devices/pvg_metal.m
++++ b/devices/pvg_metal.m
+@@ -3316,14 +3316,15 @@
+     uint32_t type = cmd[0] & 0xffff;
+     const uint64_t swapStart = type == 8 ? hv_pvg_probe_start(lite) : 0;
+     const uint64_t posted = (type == 0x43 || type == 0x45 || type == 0x37) ? hv_pvg_probe_start(lite) : 0;
++    const unsigned submitCPU = (posted || swapStart) ? hv_pvg_probe_cpu(lite) : 0;
+     dispatch_async(r->worker, ^{
+         @autoreleasepool {
+             if (posted) hv_pvg_probe_worker(lite, posted);
+             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
+-            if (posted && n >= 12) hv_pvg_probe_drawing(lite, posted, 0);
+-            if (swapStart && n >= 16 && args[0]==0) hv_pvg_probe_drawing(lite, swapStart, 1);
++            if (posted && n >= 12) hv_pvg_probe_drawing(lite, posted, 0, submitCPU);
++            if (swapStart && n >= 16 && args[0]==0) hv_pvg_probe_drawing(lite, swapStart, 1, submitCPU);
+             if (submitted && n >= 16 && args[0]==0) {
+                 double queued = now_seconds() - submitted;
+                 if (queued > 0 && queued < 60)
+--- a/ios/Henge/Accessories.swift
++++ b/ios/Henge/Accessories.swift
+@@ -127,7 +127,7 @@
+     @Environment(\.supportsMultipleWindows) private var canOpen
+     @Environment(\.openWindow) private var openWindow
+     @State private var monitorState: Int32 = 0
+-    @State private var keyboardState: Int32 = 0
++    @State private var input = IDMidiHostReport()
+     @State private var usb = [UInt32](repeating: 0, count: 4)
+
+     private var usbText: String {
+@@ -149,12 +149,19 @@
+         }
+     }
+     private var keyboardText: String {
+-        switch keyboardState {
++        switch input.state {
+         case 1: return "Waiting for keyboard"
+         case 2: return "Keyboard connected"
+-        case -1: return "CoreMIDI unavailable"
+-        case -2: return "Reconnect keyboard"
++        case -1: return input.failures & 2 != 0 ? "MIDI client failed" : "Input port failed"
++        case -2: return "Connection failed"
+         default: return "Starting input"
++        }
++    }
++    @ViewBuilder
++    private func midiError(_ mask: Int32, _ name: String, _ code: Int32) -> some View {
++        if input.failures & mask != 0 {
++            Text(name + (code == 0 ? " returned an empty handle" : " · OSStatus " + String(code)))
++                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+         }
+     }
+     var body: some View {
+@@ -201,6 +208,18 @@
+             Toggle("USB MIDI input", isOn: $midi)
+             if midi {
+                 LabeledContent("iPad MIDI input", value: keyboardText)
++                if input.state != 0 {
++                    midiError(1, "MIDIClientCreateWithBlock", input.blockClient)
++                    midiError(2, "MIDIClientCreate", input.basicClient)
++                    midiError(4, "MIDIInputPortCreateWithProtocol", input.umpPort)
++                    midiError(8, "MIDIInputPortCreateWithBlock", input.bytePort)
++                    midiError(16, "MIDIPortConnectSource", input.connect)
++                    if input.state != -1 {
++                        LabeledContent("Input port", value: input.failures & 4 != 0 ? "MIDI 1 compatibility" : "MIDI 1 UMP")
++                        LabeledContent("iPad MIDI sources", value: String(input.sources))
++                    }
++                }
++                LabeledContent("Keyboard note-ons", value: String(input.notes))
+                 LabeledContent("iDream MIDI", value: usbText)
+                 LabeledContent("USB events delivered", value: String(usb[2]))
+                 if usb[3] > 0 { LabeledContent("USB queue overflows", value: String(usb[3])) }
+@@ -209,17 +228,22 @@
+                     id_midi_host_set(1, 1)
+                 }
+                 Button("Release held notes") { id_midi_host_release() }
+-                Text(usb[0] < 3
+-                     ? "Leave MIDI on, shut down macOS and start again so it can find iDream MIDI during boot."
+-                     : "Select a software instrument in Logic. Play a key and check that the count increases. It includes controls and release messages.")
+-                    .font(.footnote).foregroundStyle(.secondary)
++                Group {
++                    if input.state < 0 {
++                        Text("Reconnect the keyboard and tap Reconnect MIDI input. If it still fails, save the OSStatus codes. USB events can include 48 reset messages without any key presses.")
++                    } else if usb[0] < 3 {
++                        Text("Leave MIDI on, shut down macOS and start again so it can find iDream MIDI during boot.")
++                    } else {
++                        Text("Play a key and check Keyboard note-ons, then try a software instrument in Logic. USB events also include controls and resets.")
++                    }
++                }.font(.footnote).foregroundStyle(.secondary)
+             }
+         }
+         .task {
+             while !Task.isCancelled {
+                 monitorState = henge_vm_monitor_status()
+-                keyboardState = id_midi_host_status()
+                 if midi {
++                    input = id_midi_host_report()
+                     var next = [UInt32](repeating: 0, count: 4)
+                     next.withUnsafeMutableBufferPointer { b in
+                         if let p = b.baseAddress { henge_vm_midi_status(p) }
+--- a/ios/Henge/BootDisplay.swift
++++ b/ios/Henge/BootDisplay.swift
+@@ -102,7 +102,7 @@
+     var engine: [UInt64] = []
+
+     private func engineSummary(since start: FrameSample, seconds dt: Double) -> String {
+-        guard [5, 14, 15, 27, 32, 40, 45, 51].contains(engine.count), start.engine.count == engine.count,
++        guard [5, 14, 15, 27, 32, 40, 45, 51, 59].contains(engine.count), start.engine.count == engine.count,
+               engine.indices.allSatisfy({ engine[$0] >= start.engine[$0] }) else { return "" }
+         func diff(_ i: Int) -> UInt64 { engine[i] - start.engine[i] }
+         func ms(_ i: Int) -> Int { Int((Double(diff(i)) / (1000 * dt)).rounded()) }
+@@ -126,7 +126,7 @@
+             report += "\nvCPU wake \(delay) · ≥0.5 ms \(rate(42))/s"
+             report += "\nSignals avoided \(rate(43))/s · Priority polls \(rate(44))/s"
+         }
+-        if engine.count == 51 {
++        if engine.count >= 51 {
+             report += "\nDraws \(rate(45))/s · Other CPUs \(rate(46))/s · Boosted there \(rate(47))/s"
+             report += "\nSwaps by touch reads (0/1/2+) · \(diff(48)) / \(diff(49)) / \(diff(50))"
+         }
+@@ -138,6 +138,20 @@
+                 func avg(_ i: Int) -> Double { Double(diff(i)) / n / 1e6 }
+                 report += String(format: "\nSlow Mac gaps %.0f · %.1f draws per gap", n, Double(diff(38)) / n)
+                 report += String(format: "\nTo first draw %.2f ms · Last to swap %.2f ms", avg(35), avg(36))
++                if engine.count == 59 {
++                    let pairs = diff(51)
++                    if pairs <= diff(34), diff(56) == diff(34) - pairs,
++                       diff(54) <= pairs, diff(55) <= pairs, diff(58) <= diff(57), diff(57) <= diff(34) {
++                        if pairs > 0 {
++                            let scale = Double(pairs) * 1e6
++                            report += String(format: "\nAfter return %.2f ms · Overlap %.2f ms", Double(diff(53))/scale, Double(diff(52))/scale)
++                            report += "\nOver 8.33 ms \(diff(54))/\(pairs) · Early draws \(diff(55))"
++                        }
++                        report += "\nUnmatched \(diff(56)) · CPU changed \(diff(58))/\(diff(57))"
++                    } else {
++                        report += "\nFrame timing sample incomplete"
++                    }
++                }
+                 report += String(format: "\nLongest gap between draws %.2f ms avg", avg(37))
+             }
+             if diff(39) > 0 { report += "\nSlow gaps without draws \(diff(39))" }
+--- a/ios/Henge/Native/USBMIDIBridge.m
++++ b/ios/Henge/Native/USBMIDIBridge.m
+@@ -16,17 +16,79 @@
+ static IDMidiQueue incoming;
+ static IDMidiSysex sysex;
+ static uintptr_t generation;
++/* The serial MIDI queue owns report. Swift reads a coherent snapshot and
++   never has to wait for CoreMIDI or the VM to return. */
++static IDMidiHostReport report, published;
++static os_unfair_lock meter = OS_UNFAIR_LOCK_INIT;
+ static int status;
+ static unsigned delivered, baseline;
+-static void setStatus(int v) { __atomic_store_n(&status,v,__ATOMIC_RELEASE); }
++static void setStatus(int v) {
++    report.state=v;
++    os_unfair_lock_lock(&meter);
++    published=report;
++    os_unfair_lock_unlock(&meter);
++    __atomic_store_n(&status,v,__ATOMIC_RELEASE);
++}
++IDMidiHostReport id_midi_host_report(void) {
++    os_unfair_lock_lock(&meter);
++    IDMidiHostReport copy=published;
++    os_unfair_lock_unlock(&meter);
++    return copy;
++}
+ int id_midi_host_status(void) { return __atomic_load_n(&status,__ATOMIC_ACQUIRE); }
+ unsigned id_midi_host_count(void) { return __atomic_load_n(&delivered,__ATOMIC_ACQUIRE); }
+
+-static void releaseAll(void) {
++/* Compatibility port only. Running status and SysEx survive packet boundaries,
++   and real-time bytes do not disturb a message in progress. */
++typedef struct { uint8_t status, data, have; IDMidiSysex sx; } ByteStream;
++static ByteStream stream;
++static void bytesIn(IDMidiQueue *q, ByteStream *s, const uint8_t *bytes, unsigned count) {
++    for (unsigned i=0;i<count;i++) {
++        uint8_t b=bytes[i];
++        if (b>=0xf8) { id_midi_push(q,(IDMidiEvent){15,b,0,0}); continue; }
++        if (s->sx.active && (b<128 || b==0xf7)) {
++            s->sx.data[s->sx.used++]=b;
++            if (s->sx.used==3 || b==0xf7) {
++                uint8_t len=s->sx.used;
++                id_midi_push(q,(IDMidiEvent){b==0xf7?4+len:4,s->sx.data[0],
++                    len>1?s->sx.data[1]:0,len>2?s->sx.data[2]:0});
++                s->sx.used=0;
++                if (b==0xf7) s->sx.active=0;
++            }
++            continue;
++        }
++        if (b>=128) {
++            *s=(ByteStream){0};
++            if (b==0xf0) { s->sx.active=1; s->sx.data[s->sx.used++]=b; }
++            else if (b==0xf6) id_midi_push(q,(IDMidiEvent){5,b,0,0});
++            else if (b<=0xf3) s->status=b;
++            continue;
++        }
++        if (!s->status) continue;
++        uint8_t st=s->status, cin=st<0xf0 ? st>>4 : (st==0xf2 ? 3 : 2);
++        int single=cin==12 || cin==13 || cin==2;
++        if (!single && !s->have) { s->data=b; s->have=1; continue; }
++        id_midi_push(q,(IDMidiEvent){cin,st,single?b:s->data,single?0:b});
++        s->have=0;
++        if (st>=0xf0) s->status=0;
++    }
++}
++static unsigned noteOns(const IDMidiEvent *events, unsigned n) {
++    unsigned total=0;
++    for (unsigned i=0;i<n;i++)
++        if (events[i].cin==9 && (events[i].status&0xf0)==0x90 && events[i].data2) ++total;
++    return total;
++}
++
++static void clearInput(void) {
+     os_unfair_lock_lock(&gate);
+     incoming.count=incoming.head=0;
+     sysex=(IDMidiSysex){0};
++    stream=(ByteStream){0};
+     os_unfair_lock_unlock(&gate);
++}
++static void releaseAll(void) {
++    clearInput();
+     if (attached) henge_vm_midi(enabled,NULL,0,1,NULL);
+ }
+
+@@ -59,6 +121,7 @@
+     MIDIEndpointRef best=0;
+     int score=0;
+     ItemCount count=MIDIGetNumberOfSources();
++    report.sources=(uint32_t)count;
+     for (ItemCount i=0;i<count;i++) {
+         MIDIEndpointRef ep=MIDIGetSource(i);
+         MIDIEntityRef entity=0;
+@@ -84,6 +147,9 @@
+     if (source && port) MIDIPortDisconnectSource(port,source);
+     if (source) releaseAll();
+     source=0;
++    report.notes=0;
++    report.failures &= ~16;
++    report.connect=0;
+ }
+
+ static void connectKeyboard(void) {
+@@ -92,20 +158,72 @@
+     if (source==next) { setStatus(source ? 2 : 1); return; }
+     disconnectKeyboard();
+     if (!next) { setStatus(1); return; }
+-    if (MIDIPortConnectSource(port,next,(void *)generation)!=noErr) { setStatus(-2); return; }
++    report.connect=MIDIPortConnectSource(port,next,(void *)generation);
++    if (report.connect!=noErr) {
++        report.failures |= 16;
++        os_unfair_lock_lock(&gate);
++        ++generation;
++        os_unfair_lock_unlock(&gate);
++        clearInput();
++        setStatus(-2);
++        return;
++    }
+     source=next;
+     setStatus(2);
+ }
+
++/* Apple's MIDIClientDispose documentation warns that disposing the last
++   client can prevent recreation for the remainder of the process. Keep
++   one client. Connections and input ports remain foreground-only. */
+ static BOOL prepare(void) {
+-    if (!client && MIDIClientCreateWithBlock(CFSTR("iDream input"),&client,
+-        ^(const MIDINotification *n) {
+-            if (n->messageID==kMIDIMsgObjectAdded || n->messageID==kMIDIMsgObjectRemoved ||
+-                n->messageID==kMIDIMsgSetupChanged || n->messageID==kMIDIMsgPropertyChanged)
+-                dispatch_async(io,^{ connectKeyboard(); });
+-        })!=noErr) return NO;
+-    if (!port && MIDIInputPortCreateWithProtocol(client,CFSTR("Keyboard"),kMIDIProtocol_1_0,&port,
+-        ^(const MIDIEventList *list, void *ref){ receive(list,ref); })!=noErr) return NO;
++    if (!client) {
++        MIDIClientRef made=0;
++        report.failures=0;
++        report.blockClient=MIDIClientCreateWithBlock(CFSTR("iDream input"),&made,
++            ^(const MIDINotification *n) {
++                if (n->messageID==kMIDIMsgObjectAdded || n->messageID==kMIDIMsgObjectRemoved ||
++                    n->messageID==kMIDIMsgSetupChanged || n->messageID==kMIDIMsgPropertyChanged)
++                    dispatch_async(io,^{ connectKeyboard(); });
++            });
++        if (report.blockClient!=noErr || !made) {
++            report.failures |= 1;
++            made=0;
++            /* The existing foreground poll still handles plug and unplug. */
++            report.basicClient=MIDIClientCreate(CFSTR("iDream input"),NULL,NULL,&made);
++            if (report.basicClient!=noErr || !made) { report.failures |= 2; return NO; }
++        }
++        client=made;
++    }
++    if (port) return YES;
++    report.failures &= 3;
++    MIDIPortRef made=0;
++    report.umpPort=MIDIInputPortCreateWithProtocol(client,CFSTR("Keyboard"),kMIDIProtocol_1_0,&made,
++        ^(const MIDIEventList *list, void *ref){ receive(list,ref); });
++    if (report.umpPort!=noErr || !made) {
++        report.failures |= 4;
++        made=0;
++        /* Use the older public MIDI 1.0 API only if the UMP port failed. */
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        report.bytePort=MIDIInputPortCreateWithBlock(client,CFSTR("Keyboard MIDI 1"),&made,
++            ^(const MIDIPacketList *list,void *ref) {
++                if (!list) return;
++                const MIDIPacket *p=&list->packet[0];
++                os_unfair_lock_lock(&gate);
++                if (ref && (uintptr_t)ref==generation) {
++                    for (UInt32 i=0;i<list->numPackets;i++) {
++                        bytesIn(&incoming,&stream,p->data,p->length);
++                        p=MIDIPacketNext(p);
++                    }
++                }
++                unsigned pending=incoming.count;
++                os_unfair_lock_unlock(&gate);
++                if (pending) dispatch_source_merge_data(flush,1);
++            });
++#pragma clang diagnostic pop
++        if (report.bytePort!=noErr || !made) { report.failures |= 8; return NO; }
++    }
++    port=made;
+     return YES;
+ }
+
+@@ -121,7 +239,11 @@
+             os_unfair_lock_lock(&gate);
+             unsigned n=id_midi_take(&incoming,events,128), left=incoming.count;
+             os_unfair_lock_unlock(&gate);
+-            if (n) henge_vm_midi(1,events,n,0,NULL);
++            if (n) {
++                unsigned notes=noteOns(events,n);
++                if (notes) { report.notes+=notes; setStatus(2); }
++                henge_vm_midi(1,events,n,0,NULL);
++            }
+             if (left) dispatch_source_merge_data(flush,1);
+         });
+         dispatch_resume(flush);
+@@ -142,7 +264,8 @@
+         if (!enabled || !active) {
+             disconnectKeyboard();
+             if (port) { MIDIPortDispose(port); port=0; }
+-            if (client) { MIDIClientDispose(client); client=0; }
++            report.sources=0;
++            report.failures &= 3;
+             if (!enabled) {
+                 henge_vm_midi(0,NULL,0,0,NULL);
+                 attached=NO;
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -496,7 +496,9 @@
+         out[44] = hv_vm_priority_polls();
+     }
+     if (extended && capacity >= 51) hv_vm_drag_sample(out + 45, enable);
+-    pthread_rwlock_unlock(&api_lock);
++    if (extended && capacity >= 59) hv_pvg_probe_frame(pvg, out + 51);
++    pthread_rwlock_unlock(&api_lock);
++    if (extended && capacity >= 59) return 59;
+     if (extended && capacity >= 51) return 51;
+     if (extended && capacity >= 45) return 45;
+     return ok ? (extended ? (capacity >= 40 ? 40 : capacity >= 32 ? 32 : capacity >= 27 ? 27 : capacity >= 15 ? 15 : 14) : 5) : 0;
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -146,6 +146,13 @@
+ void id_midi_host_set(int enabled, int active);
+ int id_midi_host_status(void);
+ unsigned id_midi_host_count(void);
++/* Nonzero fields in failures correspond to the five calls below, in order.
++   A zero OSStatus on a failed create means no object was returned. */
++typedef struct {
++    int32_t state, failures, blockClient, basicClient, umpPort, bytePort, connect;
++    uint32_t sources, notes;
++} IDMidiHostReport;
++IDMidiHostReport id_midi_host_report(void);
+ void id_midi_host_release(void);
+ /* Process totals for the native panel. No coordinates or IDs. */
+ void henge_vm_panel_counts(uint64_t *out, int capacity);
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -1449,7 +1449,7 @@
+                     let n = cores.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_vcpu_times(p.baseAddress, Int32(p.count)))
+                     }
+-                    var engine = [UInt64](repeating: 0, count: 51)
++                    var engine = [UInt64](repeating: 0, count: 59)
+                     let begin: Int32 = sampleStart == nil ? 1 : 0
+                     let valid = engine.withUnsafeMutableBufferPointer { p in
+                         Int(henge_vm_engine_times(p.baseAddress, Int32(p.count), begin))
+--- /dev/null
++++ b/tests/297cpu_programs.S
+@@ -0,0 +1,38 @@
++// Exercise scratch assignment collisions, partial writes and group ownership.
++#include "harness.h"
++    .text
++    .p2align 14
++    .globl _alias297_begin
++    .globl _alias297_finish
++_alias297_begin:
++PROGRAM alias297
++    adr x6, 1f
++    add x15, x6, #5
++    eor x3, x6, x15
++    movk x6, #0x7625, lsl #32
++    bfi x15, x6, #9, #13
++    adds w28, w15, w6
++    adc x7, x28, x6
++    madd x15, x6, x7, x28
++    eor x4, x6, x15
++    cbnz x0, 1f
++    adr x7, 1f
++    add x7, x7, x15
++1:  add x5, x7, x6
++    eor x15, x28, x15
++END alias297
++
++    .p2align 14
++PROGRAM group297
++    // Warm steady-state passes can keep the checked stack address in x6.
++    ldp x6, x7, [sp]
++    add x7, x6, x7
++    eor x6, x6, x7
++    ldr x15, [sp, #16]
++    add x28, x15, x6
++    ldr x1, [sp, #24]
++    add x2, x7, x28
++    eor x6, x6, x15
++END group297
++    .p2align 14
++_alias297_finish:
+--- /dev/null
++++ b/tests/midi_host_297.py
+@@ -0,0 +1,106 @@
++"""Exercise the real MIDI 1 decoder and prepare logic with simulated CoreMIDI returns."""
++import os
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++native = root / "ios/Henge/Native"
++src = (native / "USBMIDIBridge.m").read_text(encoding="utf-8")
++assert "MIDIClientDispose(" not in src
++assert "MIDIPortDispose(port)" in src and "MIDIPortDisconnectSource(port,source)" in src
++decoder = src[src.index("typedef struct { uint8_t status"):src.index("static void clearInput")]
++prepare = src[src.index("static BOOL prepare"):src.index("static void startQueue")]
++# Apple blocks are typechecked by the separate iOS SDK build. Test the
++# handle validation and sequencing here without starting a MIDI server.
++while "^(" in prepare:
++    start = prepare.index("^(")
++    i = prepare.index("{", start) + 1
++    depth = 1
++    while depth:
++        depth += (prepare[i] == "{") - (prepare[i] == "}")
++        i += 1
++    prepare = prepare[:start] + "NULL" + prepare[i:]
++prepare = re.sub(r"^#pragma.*$", "", prepare, flags=re.M)
++code = r"""
++#include "idream_midi.h"
++#include "henge-vm.h"
++#include <assert.h>
++typedef int BOOL;
++typedef uint32_t MIDIClientRef, MIDIPortRef;
++enum { NO=0, YES=1, noErr=0 };
++static IDMidiHostReport report;
++static uint32_t client,port;
++static int codes[4],empty[4],calls[4];
++static int make(int n, uint32_t *ref) {
++    assert(*ref==0);
++    calls[n]++;
++    *ref=empty[n]?0:100+n;
++    return codes[n];
++}
++#define MIDIClientCreateWithBlock(a,b,c) make(0,b)
++#define MIDIClientCreate(a,b,c,d) make(1,d)
++#define MIDIInputPortCreateWithProtocol(a,b,c,d,e) make(2,d)
++#define MIDIInputPortCreateWithBlock(a,b,c,d) make(3,c)
++""" + decoder + prepare + r"""
++int main(void) {
++    for (int mask=0;mask<16;mask++) for (int nulls=0;nulls<16;nulls++) {
++        port=client=0;
++        for(int j=0;j<4;j++) {
++            codes[j]=(mask>>j&1)?(-10830-j):0;
++            empty[j]=nulls>>j&1;
++            calls[j]=0;
++        }
++        int bad=mask|nulls, clientOK=(bad&3)!=3, ok=clientOK && (bad&12)!=12;
++        assert(prepare()==ok);
++        assert(!!port==ok && !!client==clientOK);
++        assert(calls[0]==1 && calls[1]==(bad&1));
++        assert(calls[2]==clientOK && calls[3]==(clientOK && (bad&4)));
++        assert(report.failures==((bad&1 ? bad&3 : 0) | (clientOK && (bad&4) ? bad&12 : 0)));
++        port=0;
++        memset(codes,0,sizeof codes);
++        memset(empty,0,sizeof empty);
++        assert(prepare() && client && port);
++        assert(calls[0]==(clientOK?1:2));
++        assert(prepare() && calls[2]==clientOK+1);
++    }
++    IDMidiQueue q={0};
++    ByteStream s={0};
++    IDMidiEvent out[128];
++    unsigned n;
++    for(int ch=0;ch<16;ch++) {
++        uint8_t b[]={0x90,60,0xf8,88,61,0,62,100,0x80,60,0,0xc0,20,21,
++                     0xd0,66,0xb0,64,127,0xf0,1,0xf8,2,3,0xf7,0xf6,0xf2,2,3};
++        b[0]|=(uint8_t)ch;
++        for(unsigned split=0;split<=sizeof b;split++) {
++            bytesIn(&q,&s,b,split);
++            bytesIn(&q,&s,b+split,(unsigned)sizeof b-split);
++            n=id_midi_take(&q,out,128);
++            assert(n==14 && noteOns(out,n)==2);
++            assert(out[1].status==0x90+ch && out[1].data2==88);
++            assert(out[5].cin==12 && out[6].cin==12 && out[7].cin==13);
++            assert(out[9].status==0xf8 && out[10].cin==4 && out[11].cin==6);
++            assert(out[12].cin==5 && out[13].cin==3);
++        }
++    }
++    id_midi_panic(&q);
++    n=id_midi_take(&q,out,128);
++    assert(n==48 && !noteOns(out,n));
++    return 0;
++}
++"""
++with tempfile.TemporaryDirectory() as d:
++    folder = Path(d)
++    probe = folder / "midi.c"
++    probe.write_text(code, encoding="utf-8")
++    cc = os.environ.get("CC", "cc")
++    if Path(cc).name.lower() in ("cl", "cl.exe"):
++        args = ["/nologo", "/std:c11", "/utf-8", "/I" + str(root / "devices"), "/I" + str(native), "midi.c"]
++        exe = folder / "midi.exe"
++    else:
++        args = ["-std=c11", "-I", root / "devices", "-I", native, probe, "-o", "midi"]
++        exe = folder / "midi"
++    subprocess.run([cc, *args], cwd=d, check=True)
++    subprocess.run([exe], cwd=d, check=True)
++print("PASS 297 MIDI client and port recovery, 256 failure combinations, split packets, note counts and 48 resets")
+--- /dev/null
++++ b/tests/test_297cpu.c
+@@ -0,0 +1,62 @@
++/* Native and translated register state must agree, including both paths
++   of the join after the alias exchange. Verify the fast path is reached. */
++#include "harness.h"
++#include "translate.h"
++#include <stdlib.h>
++
++DECLARE_PROGRAM(alias297);
++DECLARE_PROGRAM(group297);
++extern const char alias297_begin[], alias297_finish[];
++
++static int check_emit(HvMachine *m, int reuse) {
++    const uint32_t code[] = {0x10000006u, 0x910014cfu}; /* adr x6, . / add x15, x6, #5 */
++    HvBlock b = {.va = 0x10000, .pa = 0x10000};
++    if (hv_translate_emit(m, &b, code, 2) != 0) return 1;
++    uint32_t n = hv_translate_last_words();
++    if (hv_translate_place(m, &b) != 0) return 1;
++    int reloads = 0;
++    for (uint32_t i = 0; i < n; ++i) {
++        uint32_t w = b.code[i];
++        if ((w & ~31u) == (0xf9400000u | (HV_CPU_X(6) / 8) << 10 | 28 << 5))
++            ++reloads;
++        if (w == (reuse ? 0x910015e6u : code[1]) && reloads == !reuse) return 0;
++    }
++    fprintf(stderr, "unexpected scratch assignment, reuse=%d reloads=%d\n", reuse, reloads);
++    return 1;
++}
++
++int main(void) {
++    static const TestProgram programs[] = {TEST_PROGRAM(alias297), TEST_PROGRAM(group297)};
++    static HvMachine m;
++    static HvCpu init, native, jit;
++    uint8_t *stack = aligned_alloc(16384, 65536);
++    if (!stack) return 1;
++    for (unsigned i = 0; i < 65536; ++i) stack[i] = (uint8_t)(13 * i + 5);
++    int failed = 0;
++    for (int mode = 0; mode < 4; ++mode) {
++        hv_knob[HV_K_GROUPS] = mode == 0 ? 8 : HV_GROUPS_REUSE_STARTUP;
++        hv_knob[HV_K_HOIST] = hv_knob[HV_K_SUPERBLOCKS] = 1;
++        hv_knob[HV_K_TEST2] = mode == 2;
++        hv_knob[HV_K_TEST3] = mode == 3;
++        if (hv_machine_init(&m, 4 << 20) != 0) return 1;
++        failed += check_emit(&m, mode == 1 || mode == 2);
++        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)alias297_begin,
++                           alias297_finish - alias297_begin, (void *)alias297_begin, 1);
++        hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
++        for (unsigned i = 0; i < sizeof programs / sizeof programs[0]; ++i) {
++            for (unsigned seed = 0; seed < 8; ++seed) {
++                memset(&init, 0, sizeof init);
++                seed_cpu(&init, seed + 1, (uint64_t)(uintptr_t)stack + 32768);
++                init.x[0] = seed & 1;
++                init.nzcv = (seed & 2) ? 0xa0000000 : 0;
++                run_native(&programs[i], &init, &native, NULL);
++                if (run_jit(&m, &programs[i], &init, &jit, NULL) ||
++                    compare_cpus(programs[i].name, &native, &jit)) ++failed;
++            }
++        }
++        hv_machine_free(&m);
++    }
++    free(stack);
++    printf("scratch assignment, 64 native comparisons and 4 emission checks: %d failures\n", failed);
++    return failed != 0;
++}
+--- /dev/null
++++ b/tests/test_frame297.c
+@@ -0,0 +1,93 @@
++/* Check the exact production collector, including stale and racing returns. */
++#include <stdint.h>
++#include <assert.h>
++#include <stdio.h>
++#ifdef _MSC_VER
++#undef __atomic_compare_exchange_n
++#define __atomic_compare_exchange_n(p,e,v,w,a,b) ((uint64_t)InterlockedCompareExchange64((volatile LONG64 *)(p),(LONG64)(v),(LONG64)*(e))==*(e))
++#endif
++#include "idream_frame.h"
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <stdatomic.h>
++typedef struct { IDFrameStats s; IDWindowStats w; _Atomic uint64_t ready; } Context;
++static void *complete(void *p) {
++    Context *c=p;
++    for (uint64_t k=1;k<=40000;k++) {
++        while (atomic_load(&c->ready)<k) {}
++        uint64_t start=100+k*16000000;
++        id_frame_return(&c->s,start,start+1000000);
++        assert(!id_frame_return(&c->s,start,start+7000000));
++    }
++    return NULL;
++}
++static void race(void) {
++    Context c={0};
++    pthread_t thread;
++    assert(!pthread_create(&thread,NULL,complete,&c));
++    for (uint64_t k=1;k<=40001;k++) {
++        uint64_t t=100+k*16000000;
++        id_frame_event(&c.s,&c.w,100,t,1,1);
++        atomic_store(&c.ready,k);
++        id_frame_event(&c.s,&c.w,100,t+11000000,0,1);
++    }
++    assert(!pthread_join(thread,NULL));
++    uint64_t a[8];
++    id_frame_read(&c.s,a);
++    assert(a[0]+a[5]==40000 && a[0]*10000000==a[2] && a[0]*1000000==a[1]);
++    assert(a[3]==a[0] && !a[4] && a[6]==40000 && !a[7]);
++}
++#endif
++int main(void) {
++    IDFrameStats s={0};
++    IDWindowStats w={0};
++    uint64_t a[8],b[8],t=1000,after=0,early=0,miss=0,budget=0,lead=0;
++    id_frame_event(&s,&w,100,t,1,1);
++    for (unsigned i=0;i<500000;i++) {
++        int slow=i%5!=0, lost=i%31==0;
++        uint64_t first=slow?8000000+i%800*10000:3000000;
++        uint64_t latency=i%7?1100000:14000000;
++        if (!lost && latency<first) assert(id_frame_return(&s,t,t+latency));
++        id_frame_event(&s,&w,100,t+first,0,2);
++        if (!lost && latency>=first) assert(id_frame_return(&s,t,t+latency));
++        if (!lost) assert(!id_frame_return(&s,t,t+7500000));
++        if (slow) {
++            if (lost) miss++;
++            else {
++                uint64_t net=first>latency ? first-latency : 0;
++                lead+=first;
++                after+=net;
++                early+=latency>first;
++                budget+=net>8333333;
++            }
++        }
++        uint64_t prev=t;
++        t+=slow?16666667:8333333;
++        id_frame_event(&s,&w,100,t,1,1);
++        assert(!id_frame_return(&s,prev,t));
++    }
++    id_frame_read(&s,a);
++    id_window_read(&w,b);
++    assert(a[0]+miss==400000 && a[1]+a[2]==lead && a[2]==after);
++    assert(a[3]==budget && a[4]==early && a[5]==miss && a[6]==400000 && a[7]==a[6]);
++    assert(b[2]==a[0]+a[5]);
++    assert(!id_frame_return(&s,t,t-1));
++    id_frame_event(&s,&w,t+1,t+3,1,0);
++    assert(!id_frame_return(&s,t,t+4));
++    id_frame_event(&s,&w,t+1,t+3,1,0);
++    assert(!id_frame_return(&s,t+3,t+4));
++    id_frame_event(&s,&w,t+1,t+2,1,0);
++    assert(!id_frame_return(&s,t+2,t+6));
++    id_frame_event(&s,&w,t+1,t+20,1,0);
++    assert(id_frame_return(&s,t+20,t+21));
++    id_frame_event(&s,&w,t+1,t+40,0,0);
++    id_frame_event(&s,&w,t+1,t+100000020,1,0);
++    id_frame_read(&s,a);
++    assert(a[0]+miss==400001 && a[2]==after+19 && a[6]==400000);
++#if defined(__APPLE__)
++    race();
++    puts("PASS 297 asynchronous return race");
++#endif
++    puts("PASS 297 frame timing, 500000 mixed intervals, epochs, duplicates and regressions");
++    return 0;
++}
